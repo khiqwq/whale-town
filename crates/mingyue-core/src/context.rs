@@ -903,12 +903,13 @@ impl HubContext {
 
         if !fresh_listings.is_empty() {
             self.write_market_tape(block, &fresh_listings);
+            let autarky = self.policy.get_bool("autarky");
             let new_buys: Vec<&Value> = fresh_listings
                 .iter()
                 .filter(|x| {
                     x.get("side")
                         .and_then(Value::as_str)
-                        .map_or(false, |s| s.starts_with("BUY"))
+                        .map_or(false, |s| if autarky { s == "BUY_GOODS" } else { s.starts_with("BUY") })
                         && x.get("reserved_for_resident_id")
                             .map_or(true, Value::is_null)
                 })

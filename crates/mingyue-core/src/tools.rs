@@ -1531,6 +1531,9 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     if want.is_empty() {
                         return json!({"error": "要给 slug 或 slugs"});
                     }
+                    let batch_req = ["slugs", "accts", "residents"]
+                        .iter()
+                        .any(|k| args.get(*k).and_then(Value::as_array).is_some());
                     let force_fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
                     let mut out = Vec::new();
                     for s in &want {
@@ -1546,7 +1549,7 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                             continue;
                         };
                         let last_op_at = r0.last_op.as_ref().and_then(|o| o.get("at")).and_then(Value::as_f64).unwrap_or(0.0);
-                        if force_fresh || r0.detail_at == 0.0 || last_op_at > r0.updated_at {
+                        if force_fresh || r0.detail_at == 0.0 || last_op_at > r0.detail_at {
                             ctx.world.want_detail.lock().insert(s.clone());
                             ctx.sweep_one(s).await;
                         }
@@ -1579,7 +1582,7 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         }
                         out.push(d);
                     }
-                    if out.len() == 1 {
+                    if out.len() == 1 && !batch_req {
                         out.remove(0)
                     } else {
                         json!({"residents": out})
