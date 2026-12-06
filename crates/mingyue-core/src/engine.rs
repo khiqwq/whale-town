@@ -1309,11 +1309,11 @@ impl Engine {
 
         if errors.is_empty() && res_opt.is_some() {
             let mut g = self.inner.lock();
-            if let Some(dup) = g
-                .pending
-                .values()
-                .find(|m| m.acct == acct && m.do_sig == do_sig)
-            {
+            if let Some(dup) = g.pending.values().find(|m| {
+                m.acct == acct
+                    && m.do_sig == do_sig
+                    && (!m.running || m.why.trim() == why_str.trim())
+            }) {
                 errors.push(format!(
                     "{acct} 已有同样的工单 {} 在排队/执行，别重复下",
                     dup.wo_id

@@ -1701,14 +1701,29 @@ pub fn compact_listing(x: &Value) -> Value {
 }
 
 pub fn compact_merchant(m: &Value) -> Value {
-    json!({
-        "id": m.get("merchant_order_id"),
-        "block": m.get("block_id"),
-        "item": m.get("item_code"),
-        "qty": m.get("quantity"),
-        "round": m.get("round_no"),
+    let mut out = json!({
+        "id": m.get("merchant_order_id").or_else(|| m.get("id")),
+        "block": m.get("block_id").or_else(|| m.get("block")),
+        "item": m.get("item_code").or_else(|| m.get("item")),
+        "qty": m.get("quantity").or_else(|| m.get("qty")),
+        "round": m.get("round_no").or_else(|| m.get("round")),
         "status": m.get("status"),
         "public": m.get("is_public"),
-        "left_sec": m.get("bidding_remaining_sec"),
-    })
+        "left_sec": m.get("bidding_remaining_sec").or_else(|| m.get("left_sec")),
+    });
+    if let Some(obj) = out.as_object_mut() {
+        for (dst_k, src_keys) in [
+            ("unit_price", &["unit_price", "ceiling_price", "max_unit_price", "base_price", "price"][..]),
+            ("ceiling_price", &["ceiling_price", "max_unit_price"][..]),
+            ("winning_price", &["winning_price", "deal_price", "awarded_price"][..]),
+            ("winner_id", &["winner_id", "winner_resident_id"][..]),
+            ("min_quality", &["min_quality", "quality_tier"][..]),
+            ("fulfill_left_sec", &["fulfill_remaining_sec", "delivery_remaining_sec"][..]),
+        ] {
+            if let Some(val) = src_keys.iter().find_map(|k| m.get(*k).filter(|v| !v.is_null())) {
+                obj.insert(dst_k.to_string(), val.clone());
+            }
+        }
+    }
+    out
 }
