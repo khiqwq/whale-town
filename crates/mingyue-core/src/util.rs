@@ -1,0 +1,355 @@
+//! Low-level zero-idle-CPU primitives (`DirtyTracker`), `blake2b` weak ETag,
+//! Windows `CREATE_NO_WINDOW` subprocess guards, tail JSONL reader, and time helpers.
+
+use blake2::digest::consts::U8;
+use blake2::{Blake2b, Digest};
+use chrono::{Local, TimeZone};
+use serde_json::Value;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::Notify;
+
+type Blake2b64 = Blake2b<U8>;
+
+/// Windows `CREATE_NO_WINDOW` process creation flag (`0x08000000`) to prevent console flashes / DWM surface churn.
+pub const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+
+/// Apply `CREATE_NO_WINDOW` (`0x08000000`) on Windows to a `std::process::Command`.
+#[inline]
+pub fn configure_no_window_std(cmd: &mut std::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply `CREATE_NO_WINDOW` (`0x08000000`) on Windows to a `tokio::process::Command`.
+#[inline]
+pub fn configure_no_window_tokio(cmd: &mut tokio::process::Command) {
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Ensure `SYSTEMROOT` and `USERPROFILE` exist on Windows when launched from stripped MCP environments.
+pub fn ensure_windows_env() {
+    #[cfg(target_os = "windows")]
+    {
+        if std::env::var_os("SYSTEMROOT").is_none() {
+            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+            std::env::set_var("SYSTEMROOT", windir);
+        }
+        if std::env::var_os("USERPROFILE").is_none() {
+            if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+                std::env::set_var("USERPROFILE", format!("{drive}{path}"));
+            }
+        }
+    }
+}
+
+/// Cross-platform home directory lookup (`USERPROFILE` on Windows, `HOME` on Unix, or `MINGYUE_DATA_DIR` on Android).
+pub fn home_dir() -> PathBuf {
+    ensure_windows_env();
+    if let Some(h) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        return PathBuf::from(h);
+    }
+    if let Some(u) = std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()) {
+        return PathBuf::from(u);
+    }
+    if let Some(d) = std::env::var_os("MINGYUE_DATA_DIR").filter(|s| !s.is_empty()) {
+        return PathBuf::from(d);
+    }
+    PathBuf::from(".")
+}
+
+/// Resolve the effective writable data directory:
+/// 1. Explicit `override_dir` or `MINGYUE_DATA_DIR` env var if provided;
+/// 2. `candidate` (Loose Directory Mode — primary recommended workflow!) if writable;
+/// 3. Fallback to `%LOCALAPPDATA%\MingyueHub` / `~/.local/share/mingyue` when launched from a read-only install directory.
+pub fn resolve_writable_data_dir(candidate: PathBuf, override_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(ov) = override_dir {
+        let _ = std::fs::create_dir_all(&ov);
+        return ov;
+    }
+    if let Some(env_dir) = std::env::var_os("MINGYUE_DATA_DIR").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(env_dir);
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+
+    let probe_dir = candidate.join("state");
+    if std::fs::create_dir_all(&probe_dir).is_ok() {
+        let probe_file = probe_dir.join(".write_probe");
+        if std::fs::write(&probe_file, b"ok").is_ok() {
+            let _ = std::fs::remove_file(&probe_file);
+            return candidate;
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(local).join("MingyueHub");
+        let _ = std::fs::create_dir_all(&p);
+        return p;
+    }
+
+    let fallback = home_dir().join(".local").join("share").join("mingyue");
+    let _ = std::fs::create_dir_all(&fallback);
+    fallback
+}
+
+/// Snapshot of the 4 dashboard resource monotonic versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DirtyVersions {
+    pub state: u64,
+    pub comms: u64,
+    pub assets: u64,
+    pub blocks: u64,
+}
+
+impl DirtyVersions {
+    /// Return sorted list of resource names (`"assets"`, `"blocks"`, `"comms"`, `"state"`) that changed since `prev`.
+    pub fn diff_names(&self, prev: &Self) -> Vec<&'static str> {
+        let mut out = Vec::with_capacity(4);
+        if self.assets != prev.assets {
+            out.push("assets");
+        }
+        if self.blocks != prev.blocks {
+            out.push("blocks");
+        }
+        if self.comms != prev.comms {
+            out.push("comms");
+        }
+        if self.state != prev.state {
+            out.push("state");
+        }
+        out
+    }
+}
+
+/// Event-driven, zero-idle-CPU dirty version tracker replacing legacy JSON-polling `ChangeNotifier`.
+#[derive(Debug)]
+pub struct DirtyTracker {
+    state_ver: AtomicU64,
+    comms_ver: AtomicU64,
+    assets_ver: AtomicU64,
+    blocks_ver: AtomicU64,
+    notify: Notify,
+}
+
+impl Default for DirtyTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirtyTracker {
+    pub fn new() -> Self {
+        Self {
+            state_ver: AtomicU64::new(1),
+            comms_ver: AtomicU64::new(1),
+            assets_ver: AtomicU64::new(1),
+            blocks_ver: AtomicU64::new(1),
+            notify: Notify::new(),
+        }
+    }
+
+    #[inline]
+    pub fn versions(&self) -> DirtyVersions {
+        DirtyVersions {
+            state: self.state_ver.load(Ordering::Acquire),
+            comms: self.comms_ver.load(Ordering::Acquire),
+            assets: self.assets_ver.load(Ordering::Acquire),
+            blocks: self.blocks_ver.load(Ordering::Acquire),
+        }
+    }
+
+    #[inline]
+    pub fn bump_state(&self) {
+        self.state_ver.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn bump_comms(&self) {
+        self.comms_ver.fetch_add(1, Ordering::AcqRel);
+        self.state_ver.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn bump_assets(&self) {
+        self.assets_ver.fetch_add(1, Ordering::AcqRel);
+        self.state_ver.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn bump_blocks(&self) {
+        self.blocks_ver.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn bump_all(&self) {
+        self.state_ver.fetch_add(1, Ordering::AcqRel);
+        self.comms_ver.fetch_add(1, Ordering::AcqRel);
+        self.assets_ver.fetch_add(1, Ordering::AcqRel);
+        self.blocks_ver.fetch_add(1, Ordering::AcqRel);
+        self.notify.notify_waiters();
+    }
+
+    #[inline]
+    pub fn notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.notify.notified()
+    }
+}
+
+/// Compute 8-byte `blake2b` weak ETag (`W/"<16-hex>"`), optionally scoped by `scope` (e.g. viewer JSON or cursor).
+pub fn weak_etag(body: &[u8], scope: &[u8]) -> String {
+    let mut hasher = Blake2b64::new();
+    hasher.update(body);
+    if !scope.is_empty() {
+        hasher.update([0u8]);
+        hasher.update(scope);
+    }
+    let digest = hasher.finalize();
+    format!("W/\"{}\"", hex::encode(digest))
+}
+
+/// Compact UTF-8 JSON bytes without extra whitespace.
+pub fn json_compact_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+/// Read UTF-8 JSON file tolerating UTF-8 BOM (`\u{feff}`).
+pub fn read_json_file(path: &Path) -> Option<Value> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    serde_json::from_str(clean).ok()
+}
+
+/// Tail-read at most `tail_bytes` from a `.jsonl` file and parse up to the last `max_lines` valid JSON values.
+pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Value> {
+    let Ok(mut file) = File::open(path) else {
+        return Vec::new();
+    };
+    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if size == 0 {
+        return Vec::new();
+    }
+    if size > tail_bytes {
+        if file.seek(SeekFrom::Start(size - tail_bytes)).is_err() {
+            return Vec::new();
+        }
+    }
+    let mut reader = BufReader::new(file);
+    if size > tail_bytes {
+        // Discard potentially truncated first line
+        let mut discard = Vec::new();
+        let _ = reader.read_until(b'\n', &mut discard);
+    }
+    let mut buf = Vec::new();
+    if reader.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .collect()
+}
+
+/// Current epoch time in fractional seconds.
+#[inline]
+pub fn now_sec() -> f64 {
+    wt_wo::now_epoch_f64()
+}
+
+/// Current epoch time rounded to 3 decimal places (millisecond precision, matching Python `round(time.time(), 3)`).
+#[inline]
+pub fn now_ms_f64() -> f64 {
+    (now_sec() * 1000.0).round() / 1000.0
+}
+
+fn local_dt(epoch_sec: f64) -> chrono::DateTime<Local> {
+    let secs = epoch_sec.floor() as i64;
+    let nsecs = ((epoch_sec - epoch_sec.floor()) * 1_000_000_000.0) as u32;
+    Local
+        .timestamp_opt(secs, nsecs.min(999_999_999))
+        .single()
+        .unwrap_or_else(Local::now)
+}
+
+pub fn fmt_hhmm(epoch_sec: f64) -> String {
+    local_dt(epoch_sec).format("%H:%M").to_string()
+}
+
+pub fn fmt_hhmmss(epoch_sec: f64) -> String {
+    local_dt(epoch_sec).format("%H:%M:%S").to_string()
+}
+
+pub fn fmt_mmdd_hhmm(epoch_sec: f64) -> String {
+    local_dt(epoch_sec).format("%m-%d %H:%M").to_string()
+}
+
+pub fn fmt_ymd(epoch_sec: f64) -> String {
+    local_dt(epoch_sec).format("%Y-%m-%d").to_string()
+}
+
+pub fn fmt_ymd_now() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
+}
+
+pub fn fmt_ymdhms_now() -> String {
+    Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn fmt_ymdhm_now() -> String {
+    Local::now().format("%Y-%m-%d %H:%M").to_string()
+}
+
+/// Locate an executable on `PATH` (cross-platform replacement for `shutil.which`).
+pub fn which_bin(name: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    #[cfg(target_os = "windows")]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string())
+        .split(';')
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.trim().to_string())
+        .collect();
+    #[cfg(not(target_os = "windows"))]
+    let exts: Vec<String> = vec![String::new()];
+
+    for dir in std::env::split_paths(&path_os) {
+        let direct = dir.join(name);
+        if direct.is_file() {
+            return Some(direct);
+        }
+        #[cfg(target_os = "windows")]
+        for ext in &exts {
+            let cand = dir.join(format!("{name}{ext}"));
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = &exts;
+    }
+    None
+}

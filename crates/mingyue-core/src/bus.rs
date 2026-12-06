@@ -1,0 +1,225 @@
+//! Real-time Event Bus (`events.jsonl` with 4MB tail restore, 20MB log rotation,
+//! `tokio::sync::broadcast` zero-polling SSE fan-out, and instant lane wakeup hooks).
+
+use crate::util::{now_ms_f64, read_tail_jsonl};
+use parking_lot::{Mutex, RwLock};
+use serde_json::{json, Value};
+use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use tokio::sync::broadcast;
+
+pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
+pub const MAX_DATA_BYTES: usize = 4096;
+pub const DEFAULT_KEEP_EVENTS: usize = 1000;
+
+/// Callback invoked synchronously when a new event is emitted (used by `Possession` for 0.1ms `wait` wakeup).
+pub type BusListener = Arc<dyn Fn(&Value) + Send + Sync>;
+
+struct BusInner {
+    events: VecDeque<Value>,
+    keep: usize,
+    log_file: Option<PathBuf>,
+    fh: Option<File>,
+    emits: u64,
+}
+
+pub struct Bus {
+    seq: AtomicU64,
+    inner: Mutex<BusInner>,
+    tx: broadcast::Sender<Value>,
+    listeners: RwLock<Vec<BusListener>>,
+}
+
+impl std::fmt::Debug for Bus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Bus")
+            .field("seq", &self.seq())
+            .finish()
+    }
+}
+
+impl Bus {
+    pub fn new(log_file: Option<PathBuf>, keep: usize) -> Self {
+        let keep = keep.max(16);
+        let mut events = VecDeque::with_capacity(keep);
+        let mut max_seq = 0u64;
+
+        if let Some(ref path) = log_file {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            for ev in read_tail_jsonl(path, 4 * 1024 * 1024, keep) {
+                if let Some(s) = ev.get("seq").and_then(Value::as_u64) {
+                    max_seq = max_seq.max(s);
+                }
+                if events.len() >= keep {
+                    events.pop_front();
+                }
+                events.push_back(ev);
+            }
+            Self::rotate_path_if_needed(path, &mut None);
+        }
+
+        let (tx, _) = broadcast::channel(2048);
+        Self {
+            seq: AtomicU64::new(max_seq),
+            inner: Mutex::new(BusInner {
+                events,
+                keep,
+                log_file,
+                fh: None,
+                emits: 0,
+            }),
+            tx,
+            listeners: RwLock::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn add_listener(&self, listener: BusListener) {
+        self.listeners.write().push(listener);
+    }
+
+    fn rotate_path_if_needed(path: &Path, fh: &mut Option<File>) {
+        if let Ok(meta) = fs::metadata(path) {
+            if meta.len() > MAX_LOG_BYTES {
+                *fh = None;
+                let bak = path.with_extension("jsonl.1");
+                let _ = fs::rename(path, bak);
+            }
+        }
+    }
+
+    fn truncate_data(data: Option<Value>) -> Value {
+        let Some(val) = data else {
+            return Value::Null;
+        };
+        if val.is_null() {
+            return Value::Null;
+        }
+        let raw = serde_json::to_string(&val).unwrap_or_default();
+        if raw.len() <= MAX_DATA_BYTES {
+            return val;
+        }
+        if let Some(obj) = val.as_object() {
+            let keys: Vec<String> = obj.keys().take(10).cloned().collect();
+            json!({"_truncated": true, "keys": keys})
+        } else {
+            let clipped: String = raw.chars().take(1000).collect();
+            Value::String(clipped)
+        }
+    }
+
+    /// Emit a structured event onto the bus, append to `events.jsonl`, and fan out to SSE & `Possession` waiters.
+    pub fn emit(
+        &self,
+        kind: &str,
+        text: impl Into<String>,
+        lane: Option<&str>,
+        actor: Option<&str>,
+        slug: Option<&str>,
+        data: Option<Value>,
+    ) -> Value {
+        let text_str = text.into();
+        let trimmed_data = Self::truncate_data(data);
+        let ev = {
+            let mut g = self.inner.lock();
+            let next_seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let ev = json!({
+                "seq": next_seq,
+                "ts": now_ms_f64(),
+                "kind": kind,
+                "lane": lane,
+                "actor": actor,
+                "slug": slug,
+                "text": text_str,
+                "data": trimmed_data,
+            });
+            if g.events.len() >= g.keep {
+                g.events.pop_front();
+            }
+            g.events.push_back(ev.clone());
+
+            if let Some(path) = g.log_file.clone() {
+                g.emits += 1;
+                if g.emits % 200 == 0 {
+                    Self::rotate_path_if_needed(&path, &mut g.fh);
+                }
+                if g.fh.is_none() {
+                    if let Some(parent) = path.parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
+                    g.fh = OpenOptions::new().create(true).append(true).open(&path).ok();
+                }
+                if let Some(ref mut f) = g.fh {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        if writeln!(f, "{line}").and_then(|_| f.flush()).is_err() {
+                            g.fh = None;
+                        }
+                    }
+                }
+            }
+            ev
+        };
+
+        let _ = self.tx.send(ev.clone());
+        for cb in self.listeners.read().iter() {
+            cb(&ev);
+        }
+        ev
+    }
+
+    /// Query buffered events strictly newer than `after_seq`, optionally filtered by `lane` and/or `slug`.
+    pub fn after(
+        &self,
+        after_seq: u64,
+        limit: usize,
+        lane: Option<&str>,
+        slug: Option<&str>,
+    ) -> Vec<Value> {
+        let limit = limit.max(1);
+        let g = self.inner.lock();
+        let filtered: Vec<Value> = g
+            .events
+            .iter()
+            .filter(|e| {
+                let s = e.get("seq").and_then(Value::as_u64).unwrap_or(0);
+                if s <= after_seq {
+                    return false;
+                }
+                if let Some(want_lane) = lane {
+                    if e.get("lane").and_then(Value::as_str) != Some(want_lane) {
+                        return false;
+                    }
+                }
+                if let Some(want_slug) = slug {
+                    if e.get("slug").and_then(Value::as_str) != Some(want_slug) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        let start = filtered.len().saturating_sub(limit);
+        filtered[start..].to_vec()
+    }
+
+    /// Subscribe to real-time events via zero-polling `tokio::sync::broadcast::Receiver`.
+    pub fn subscribe(&self) -> broadcast::Receiver<Value> {
+        self.tx.subscribe()
+    }
+
+    pub fn close(&self) {
+        let mut g = self.inner.lock();
+        g.fh = None;
+    }
+}

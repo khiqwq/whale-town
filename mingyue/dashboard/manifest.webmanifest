@@ -1,0 +1,83 @@
+{
+  "id": "./",
+  "name": "溟月中枢 · 鲸鲸小镇全域指挥台",
+  "short_name": "溟月中枢",
+  "description": "鲸鲸小镇多智能体舰队调度、工单核验、MCP 夺舍与实时像素群岛观景一体端",
+  "lang": "zh-CN",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["window-controls-overlay", "standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#090d13",
+  "theme_color": "#090d13",
+  "categories": ["productivity", "utilities", "games"],
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "screenshots": [
+    {
+      "src": "./pwa-wide.png",
+      "sizes": "1280x720",
+      "type": "image/png",
+      "form_factor": "wide",
+      "label": "桌面分屏：像素群岛实时沙盒与智能体舰队工作台"
+    },
+    {
+      "src": "./pwa-narrow.png",
+      "sizes": "720x1280",
+      "type": "image/png",
+      "form_factor": "narrow",
+      "label": "移动端：全屏海岛视野与三档触控抽屉"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "智能体舰队",
+      "short_name": "舰队",
+      "url": "./?view=fleet",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "指挥协同",
+      "short_name": "指挥",
+      "url": "./?view=command",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "中枢配置中心",
+      "short_name": "设置",
+      "url": "./?view=settings",
+      "icons": [{ "src": "./icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
+  ]
+}

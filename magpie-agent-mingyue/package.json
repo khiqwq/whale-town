@@ -1,0 +1,23 @@
+{
+  "name": "magpie-agent-mingyue",
+  "version": "0.3.0",
+  "description": "溟月中枢（鲸鲸小镇专用 agent）接入 magpie：在 Agents 页给它选 magpie 的模型，大模型请求改走 magpie 网关",
+  "type": "module",
+  "files": [
+    "README.md",
+    "icon.svg",
+    "mingyue.agent.js",
+    "settings.gen.js"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-agent",
+    "whale-town",
+    "llm-gateway"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "agent": "./mingyue.agent.js",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCI+PHJlY3Qgd2lkdGg9IjY0IiBoZWlnaHQ9IjY0IiByeD0iMTQiIGZpbGw9IiMxYjIzNDAiLz48Y2lyY2xlIGN4PSIzMSIgY3k9IjI3IiByPSIxNiIgZmlsbD0iI2YwZGZhMCIvPjxjaXJjbGUgY3g9IjM5IiBjeT0iMjIiIHI9IjE0IiBmaWxsPSIjMWIyMzQwIi8+PHBhdGggZD0iTTYgNDZjNi01IDExLTUgMTcgMHMxMSA1IDE3IDAgMTEtNSAxOCAwdjEySDZ6IiBmaWxsPSIjM2Q3YmJmIi8+PHBhdGggZD0iTTYgNTJjNi00IDExLTQgMTcgMHMxMSA0IDE3IDAgMTEtNCAxOCAwdjZINnoiIGZpbGw9IiM1YWE5ZTYiLz48L3N2Zz4="
+  }
+}

@@ -1,0 +1,32 @@
+//! WhaleTown v1.5 core protocol, declarative VerbRegistry, pooled HTTP client & credential store.
+
+pub mod client;
+pub mod creds;
+pub mod domain;
+pub mod roads;
+pub mod verbs;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub use reqwest::Method;
+
+pub use client::{
+    classify_error, parse_api_error, redact_token, CircuitBreaker, CircuitState, ClientConfig,
+    ErrorClass, ParsedApiError, RawHttpOutcome, WhaleClient, WtApiError, BENIGN_WAKE_CODES,
+    DEFAULT_BASE_URL, MAX_TRANSIENT_WAIT_SEC,
+};
+pub use creds::{AccountCred, CredError, CredentialStore};
+pub use domain::{
+    estimate_eat_recovery, grid_block, grid_block_with_dim, is_base_resource,
+    is_valid_resident_id, lookup_building_cost, lookup_food, lookup_road_repair,
+    picky_eater_multiplier, road_subsidy_per_point, BlockCoord, BuildingCost, FoodSpec,
+    ParsedGridId, QualityTier, RoadRepairSpec, BASE_RESOURCES, BUILDING_COSTS, DEFAULT_GRID_DIM,
+    FOOD_CATALOG, MAX_HUNGER, MIN_SAFE_HUNGER_AFTER_MOVES, MOVE_HUNGER_COST, ROAD_REPAIR_SPECS,
+    WAREHOUSE_UPGRADE_PER_LEVEL,
+};
+pub use roads::{RoadGraph, RoadHop, RoutePlan};
+pub use verbs::{
+    build_http_request, build_http_request_with_dim, global_registry, register_custom_verb,
+    Bookend, LocatedRule, OneOfGroup, OneOfMode, ParamSpec, ParamType, ResidentResolver, VerbArgs,
+    VerbBuildError, VerbCustomHook, VerbRegistry, VerbSpec,
+};

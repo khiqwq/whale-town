@@ -1,0 +1,113 @@
+name: CI & Multi-Platform Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-workspace:
+    name: Test Suite (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Rust workspace unit & integration tests
+        run: cargo test --workspace
+      - name: Setup Node.js for frontend & Magpie checks
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check Dashboard ES module syntax & Magpie plugin tests
+        shell: bash
+        run: |
+          find mingyue/dashboard -name "*.js" -print0 | xargs -0 -n1 node --check
+          node --test magpie-agent-mingyue/mingyue.agent.test.mjs
+
+  build-cross-platform:
+    name: Release Binary (${{ matrix.label }})
+    needs: test-workspace
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: .exe
+          - label: windows-aarch64
+            os: windows-latest
+            target: aarch64-pc-windows-msvc
+            ext: .exe
+          - label: linux-x86_64-musl
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            ext: ""
+          - label: linux-aarch64-musl
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            ext: ""
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            ext: ""
+          - label: android-aarch64
+            os: ubuntu-latest
+            target: aarch64-linux-android
+            ext: ""
+            android: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Install musl cross tools (Linux)
+        if: contains(matrix.target, 'musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools gcc-aarch64-linux-gnu
+      - name: Setup Android NDK (Android ARM64)
+        if: matrix.android == true
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27c
+          add-to-path: true
+      - name: Build stripped LTO release binaries
+        shell: bash
+        run: |
+          if [ "${{ matrix.android }}" = "true" ]; then
+            TOOLCHAIN="${{ steps.ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android28-clang"
+            export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android28-clang"
+            export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
+            cargo build --release --target ${{ matrix.target }} -p mingyue-server --bin mingyue
+          else
+            cargo build --release --target ${{ matrix.target }} -p mingyue-server
+          fi
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mingyue-${{ matrix.label }}
+          path: |
+            target/${{ matrix.target }}/release/mingyue${{ matrix.ext }}
+            target/${{ matrix.target }}/release/mingyue-desktop${{ matrix.ext }}

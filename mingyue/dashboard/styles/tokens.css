@@ -1,0 +1,317 @@
+@layer reset, tokens, base, layout, components;
+
+@layer reset {
+  *, *::before, *::after {
+    box-sizing: border-box;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  h1, h2, h3, h4, p, ul, ol, dl, dd, pre {
+    margin: 0;
+  }
+
+  button, input, select, textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    border: 0;
+    background: none;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+}
+
+@layer tokens {
+  :root {
+    --font-sans: "Inter", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", "Noto Sans SC", system-ui, -apple-system, sans-serif;
+    --font-serif: "Source Han Serif SC", "Noto Serif CJK SC", "Noto Serif SC", "Songti SC", Georgia, serif;
+    --font-mono: "JetBrains Mono", "Cascadia Mono", "SFMono-Regular", Consolas, ui-monospace, monospace;
+
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+    --radius-xl: 16px;
+    --radius-lg: 12px;
+    --radius-md: 9px;
+    --radius-sm: 6px;
+    --radius-pill: 999px;
+
+    --rail-w: 56px;
+    --ws-w: 488px;
+    --hud-h: 52px;
+    --tabbar-h: 0px;
+    --safe-t: env(safe-area-inset-top, 0px);
+    --safe-b: env(safe-area-inset-bottom, 0px);
+    --safe-l: env(safe-area-inset-left, 0px);
+    --safe-r: env(safe-area-inset-right, 0px);
+  }
+
+  /* Obsidian Harbor (Dark Default) — 100% Opaque / High-Density Layered Surfaces (0 backdrop-filter) */
+  :root,
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --sea-abyss: #090d13;
+    --bg-canvas: #0b111a;
+    --bg-rail: #0c121b;
+    --bg-panel: #0f1621;
+    --bg-board: #0b1018;
+    --bg-hud: #111926;
+    --bg-card: #141e2c;
+    --bg-card-alt: #101824;
+    --bg-elevated: #1a2637;
+    --bg-hover: #213046;
+    --bg-input: #0d141e;
+    --scrim: rgba(4, 8, 14, 0.76);
+
+    --border-subtle: rgba(218, 234, 255, 0.075);
+    --border-strong: rgba(218, 234, 255, 0.145);
+    --edge-highlight: rgba(255, 255, 255, 0.055);
+
+    --fg-primary: #eef3f9;
+    --fg-secondary: #9fb0c5;
+    --fg-muted: #6c7e95;
+    --fg-inverse: #0c121b;
+
+    --gold: #ecc978;
+    --gold-soft: rgba(236, 201, 120, 0.13);
+    --gold-line: rgba(236, 201, 120, 0.34);
+    --gold-ink: #1e1606;
+
+    --cyan: #58b4e8;
+    --cyan-soft: rgba(88, 180, 232, 0.13);
+    --cyan-line: rgba(88, 180, 232, 0.32);
+
+    --emerald: #44c78a;
+    --emerald-soft: rgba(68, 199, 138, 0.13);
+    --emerald-line: rgba(68, 199, 138, 0.32);
+
+    --amber: #f0ad56;
+    --amber-soft: rgba(240, 173, 86, 0.14);
+
+    --coral: #ef6d5e;
+    --coral-soft: rgba(239, 109, 94, 0.14);
+    --coral-line: rgba(239, 109, 94, 0.36);
+
+    --violet: #ad85f6;
+    --violet-soft: rgba(173, 133, 246, 0.14);
+
+    --up: #ef6b5b;
+    --up-soft: rgba(239, 107, 91, 0.14);
+    --down: #44c78a;
+    --down-soft: rgba(68, 199, 138, 0.14);
+
+    --shadow-hud: inset 0 1px 0 var(--edge-highlight), 0 8px 24px rgba(2, 6, 12, 0.48);
+    --shadow-card: inset 0 1px 0 var(--edge-highlight), 0 2px 6px rgba(2, 6, 12, 0.22);
+    --shadow-modal: inset 0 1px 0 var(--edge-highlight), 0 20px 56px rgba(2, 5, 10, 0.68);
+  }
+
+  /* Paper Nautical (Light) */
+  html[data-theme="light"] {
+    color-scheme: light;
+    --sea-abyss: #cddbe5;
+    --bg-canvas: #d4e1eb;
+    --bg-rail: #efede6;
+    --bg-panel: #f6f4ee;
+    --bg-board: #f3f0e8;
+    --bg-hud: #fbfaf6;
+    --bg-card: #ffffff;
+    --bg-card-alt: #efece3;
+    --bg-elevated: #e8e3d7;
+    --bg-hover: #dfd8ca;
+    --bg-input: #ffffff;
+    --scrim: rgba(16, 26, 38, 0.48);
+
+    --border-subtle: rgba(22, 36, 54, 0.085);
+    --border-strong: rgba(22, 36, 54, 0.165);
+    --edge-highlight: rgba(255, 255, 255, 0.92);
+
+    --fg-primary: #15202b;
+    --fg-secondary: #485666;
+    --fg-muted: #738293;
+    --fg-inverse: #fbfaf6;
+
+    --gold: #94600d;
+    --gold-soft: rgba(148, 96, 13, 0.11);
+    --gold-line: rgba(148, 96, 13, 0.30);
+    --gold-ink: #fffdf8;
+
+    --cyan: #166699;
+    --cyan-soft: rgba(22, 102, 153, 0.10);
+    --cyan-line: rgba(22, 102, 153, 0.28);
+
+    --emerald: #187d4d;
+    --emerald-soft: rgba(24, 125, 77, 0.11);
+    --emerald-line: rgba(24, 125, 77, 0.28);
+
+    --amber: #a6600a;
+    --amber-soft: rgba(166, 96, 10, 0.11);
+
+    --coral: #c43b2a;
+    --coral-soft: rgba(196, 59, 42, 0.10);
+    --coral-line: rgba(196, 59, 42, 0.30);
+
+    --violet: #6941b6;
+    --violet-soft: rgba(105, 65, 182, 0.10);
+
+    --up: #c83929;
+    --up-soft: rgba(200, 57, 41, 0.11);
+    --down: #187d4d;
+    --down-soft: rgba(24, 125, 77, 0.11);
+
+    --shadow-hud: inset 0 1px 0 var(--edge-highlight), 0 6px 20px rgba(18, 32, 48, 0.10);
+    --shadow-card: 0 1px 2px rgba(18, 32, 48, 0.04), 0 4px 12px rgba(18, 32, 48, 0.035);
+    --shadow-modal: 0 18px 48px rgba(18, 32, 48, 0.20);
+  }
+
+  @media (prefers-color-scheme: light) {
+    html[data-theme="auto"] {
+      color-scheme: light;
+      --sea-abyss: #cddbe5;
+      --bg-canvas: #d4e1eb;
+      --bg-rail: #efede6;
+      --bg-panel: #f6f4ee;
+      --bg-board: #f3f0e8;
+      --bg-hud: #fbfaf6;
+      --bg-card: #ffffff;
+      --bg-card-alt: #efece3;
+      --bg-elevated: #e8e3d7;
+      --bg-hover: #dfd8ca;
+      --bg-input: #ffffff;
+      --scrim: rgba(16, 26, 38, 0.48);
+
+      --border-subtle: rgba(22, 36, 54, 0.085);
+      --border-strong: rgba(22, 36, 54, 0.165);
+      --edge-highlight: rgba(255, 255, 255, 0.92);
+
+      --fg-primary: #15202b;
+      --fg-secondary: #485666;
+      --fg-muted: #738293;
+      --fg-inverse: #fbfaf6;
+
+      --gold: #94600d;
+      --gold-soft: rgba(148, 96, 13, 0.11);
+      --gold-line: rgba(148, 96, 13, 0.30);
+      --gold-ink: #fffdf8;
+
+      --cyan: #166699;
+      --cyan-soft: rgba(22, 102, 153, 0.10);
+      --cyan-line: rgba(22, 102, 153, 0.28);
+
+      --emerald: #187d4d;
+      --emerald-soft: rgba(24, 125, 77, 0.11);
+      --emerald-line: rgba(24, 125, 77, 0.28);
+
+      --amber: #a6600a;
+      --amber-soft: rgba(166, 96, 10, 0.11);
+
+      --coral: #c43b2a;
+      --coral-soft: rgba(196, 59, 42, 0.10);
+      --coral-line: rgba(196, 59, 42, 0.30);
+
+      --violet: #6941b6;
+      --violet-soft: rgba(105, 65, 182, 0.10);
+
+      --up: #c83929;
+      --up-soft: rgba(200, 57, 41, 0.11);
+      --down: #187d4d;
+      --down-soft: rgba(24, 125, 77, 0.11);
+
+      --shadow-hud: inset 0 1px 0 var(--edge-highlight), 0 6px 20px rgba(18, 32, 48, 0.10);
+      --shadow-card: 0 1px 2px rgba(18, 32, 48, 0.04), 0 4px 12px rgba(18, 32, 48, 0.035);
+      --shadow-modal: 0 18px 48px rgba(18, 32, 48, 0.20);
+    }
+  }
+}
+
+@layer base {
+  body {
+    background: var(--sea-abyss);
+    color: var(--fg-primary);
+    font: 13.5px/1.58 var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  button:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+    border-radius: 6px;
+  }
+
+  ::selection {
+    background: var(--gold-soft);
+    color: var(--fg-primary);
+  }
+
+  .px, img.px {
+    image-rendering: pixelated;
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 0.92em;
+  }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    font-variant-numeric: tabular-nums;
+    color: var(--cyan);
+    background: var(--cyan-soft);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+
+  kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    line-height: 1.4;
+    padding: 1px 5px;
+    border-radius: 5px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--fg-secondary);
+  }
+
+  /* Pause all CSS animations when window loses focus or tab is hidden */
+  html.is-blurred *,
+  html.is-blurred *::before,
+  html.is-blurred *::after,
+  html.window-blurred *,
+  html.window-blurred *::before,
+  html.window-blurred *::after {
+    animation-play-state: paused !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+}

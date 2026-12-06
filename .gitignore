@@ -1,0 +1,55 @@
+# =============================================================================
+# WhaleTown · Mingyue Hub (.gitignore)
+# Protects private credentials, API keys, signing keys, local overrides & state.
+# =============================================================================
+
+# Secrets & Account Credentials (whitelist-only in credentials/!)
+mingyue.secrets.json
+credentials/*
+!credentials/README.md
+.retired_old_residents_backup/
+*.keystore
+*.jks
+*.pem
+*.key
+.env
+.env.*
+
+# Local Personal Configuration & Backups (use mingyue.example.json as template)
+mingyue.json
+mingyue.json.bak*
+
+# Runtime State, Logs & Scratch Artifacts
+state/
+logs/
+backup/
+tmp/
+.hb/
+.dsh-fix/
+.claude/
+
+# Build & Packaging Outputs (Rust / Windows EXE / Android APK)
+/target/
+/target-*/
+/dist/
+/release/
+*.apk
+*.aab
+*.msi
+*.prev.exe
+platforms/android-app/build/
+platforms/android-app/.gradle/
+platforms/android-app/local.properties
+
+# Python & Node Caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+node_modules/
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+*.swp
+*.bak*

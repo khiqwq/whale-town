@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#090d13" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f6f4ee" media="(prefers-color-scheme: light)">
+  <meta name="color-scheme" content="dark light">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="溟月中枢">
+  <title>溟月中枢 · 鲸鲸小镇全域指挥台</title>
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="icon" href="./icon-192.png" sizes="192x192" type="image/png">
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png">
+  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="stylesheet" href="styles/tokens.css">
+  <link rel="stylesheet" href="styles/layout.css">
+  <link rel="stylesheet" href="styles/components.css">
+  <script>
+    // Capture `beforeinstallprompt` synchronously before async module boot so PWA install is never missed
+    window.__mingyuePwa = { prompt: null, installed: false };
+    window.addEventListener('beforeinstallprompt', (ev) => {
+      ev.preventDefault();
+      window.__mingyuePwa.prompt = ev;
+      window.dispatchEvent(new CustomEvent('mingyue:pwa-state'));
+    });
+    window.addEventListener('appinstalled', () => {
+      window.__mingyuePwa.prompt = null;
+      window.__mingyuePwa.installed = true;
+      window.dispatchEvent(new CustomEvent('mingyue:pwa-state'));
+    });
+  </script>
+</head>
+<body data-workspace="split" data-sheet="half">
+  <canvas id="viewport-canvas" aria-label="鲸鲸小镇实时像素沙盒地图"></canvas>
+
+  <aside id="nav-rail" aria-label="主导航栏">
+    <button type="button" id="rail-brand" class="rail-logo" data-action="fit-island" title="回到全岛视野 (F)">
+      <span id="rail-moon" aria-hidden="true"></span>
+    </button>
+    <nav id="rail-views" class="rail-group" role="tablist" aria-label="核心工作区"></nav>
+    <div class="rail-spacer"></div>
+    <div class="rail-group rail-bottom">
+      <button type="button" class="rail-btn rail-pwa-cta" id="rail-pwa-btn" data-action="install-pwa" title="将网页安装为独立桌面/手机应用" aria-label="安装为应用">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="2.5" width="12" height="15" rx="2.4"/><path d="M10 6.5v5.5M7.6 9.8 10 12.2l2.4-2.4M7.5 14.8h5"/></svg>
+        <span class="rail-lbl">装应用</span>
+      </button>
+      <button type="button" class="rail-btn" data-action="open-palette" title="全局命令面板 (Ctrl+K / ⌘K)" aria-label="全局命令面板">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+      </button>
+      <button type="button" class="rail-btn" data-action="cycle-light" id="rail-light-btn" title="切换岛屿昼夜光照" aria-label="切换岛屿昼夜光照">
+        <span id="rail-light-icon"></span>
+      </button>
+      <button type="button" class="rail-btn" data-action="cycle-theme" id="rail-theme-btn" title="切换界面主题：跟随系统 / 曜石海港 / 晴港纸本" aria-label="切换界面主题">
+        <span id="rail-theme-icon"></span>
+      </button>
+      <button type="button" class="rail-btn" data-action="open-guide" title="AI Agent 入镇与 MCP 夺舍接入指南" aria-label="接入指南">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H16v13H6.5A2.5 2.5 0 0 0 4 18.5z"/><path d="M4 16v1.5A1.5 1.5 0 0 0 5.5 19H16"/><path d="M8 7h5M8 10.5h4"/></svg>
+      </button>
+    </div>
+  </aside>
+
+  <header id="hud-bar" role="banner">
+    <div class="hud-capsule hud-identity">
+      <span id="hud-live-dot" class="status-led" aria-hidden="true"></span>
+      <div class="hud-brand-copy">
+        <div class="hud-brand-row">
+          <strong id="hud-org-title">溟月中枢</strong>
+          <span id="hud-town-age" class="hud-tag" hidden></span>
+        </div>
+        <span id="hud-conn-sub" class="hud-sub">正在同步群岛实况…</span>
+      </div>
+    </div>
+
+    <div id="hud-kpis" class="hud-capsule hud-kpi-strip" aria-label="核心资源与兵力遥测"></div>
+
+    <div id="hud-controls" class="hud-capsule hud-ctrl-strip"></div>
+
+    <div class="hud-spacer"></div>
+
+    <div class="hud-capsule hud-mode-strip" role="group" aria-label="视图布局与环境控制">
+      <div id="workspace-modes" class="mode-seg">
+        <button type="button" class="mode-btn is-active" data-ws-mode="split" title="分屏模式：地图 + 侧边工作台">分屏</button>
+        <button type="button" class="mode-btn" data-ws-mode="wide" title="宽屏模式：双栏/三栏工作台">宽屏</button>
+        <button type="button" class="mode-btn" data-ws-mode="board" title="全屏看板：零地图渲染高密数据台 (Esc 返回)">看板</button>
+        <button type="button" class="mode-btn" data-ws-mode="map" title="纯享地图：收起工作台 ([)">纯地图</button>
+      </div>
+      <button type="button" class="hud-icon-btn mobile-only" id="mob-pwa-btn" data-action="install-pwa" title="将网页安装为手机独立应用" aria-label="安装为应用">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><rect x="4" y="2.5" width="12" height="15" rx="2.4"/><path d="M10 6.5v5.5M7.6 9.8 10 12.2l2.4-2.4M7.5 14.8h5"/></svg>
+      </button>
+      <button type="button" class="hud-icon-btn mobile-only" data-action="open-palette" title="搜索与快捷指令" aria-label="命令面板">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+      </button>
+      <button type="button" class="hud-icon-btn mobile-only" data-action="cycle-light" id="mob-light-btn" title="切换昼夜光照" aria-label="切换昼夜光照"></button>
+      <button type="button" class="hud-icon-btn mobile-only" data-action="cycle-theme" id="mob-theme-btn" title="切换深浅主题" aria-label="切换深浅主题"></button>
+      <button type="button" class="hud-clock-btn" data-action="cycle-light" id="hud-clock-btn" title="点击切换地图昼夜：自动 / 白昼 / 星夜">
+        <span id="hud-clock-time" class="num">--:--</span>
+        <span id="hud-clock-mode">自动</span>
+      </button>
+    </div>
+  </header>
+
+  <div id="hud-location-pill" class="hud-capsule map-loc-pill" hidden></div>
+
+  <div id="map-dock" aria-label="地图镜头工具">
+    <div class="dock-stack">
+      <button type="button" class="dock-btn desktop-only" data-map-act="zoom-in" title="放大地图 (+)" aria-label="放大地图">
+        <svg viewBox="0 0 20 20"><path d="M10 4.5v11M4.5 10h11"/></svg>
+      </button>
+      <button type="button" class="dock-btn desktop-only" data-map-act="zoom-out" title="缩小地图 (-)" aria-label="缩小地图">
+        <svg viewBox="0 0 20 20"><path d="M4.5 10h11"/></svg>
+      </button>
+      <button type="button" class="dock-btn" data-map-act="fit" title="全岛总览 (F)" aria-label="全岛总览">
+        <svg viewBox="0 0 20 20"><path d="M3.5 7.5v-4h4M12.5 3.5h4v4M16.5 12.5v4h-4M7.5 16.5h-4v-4"/></svg>
+      </button>
+      <button type="button" class="dock-btn" data-map-act="team" id="dock-team-btn" title="框住我方全队 (T)" aria-label="框住我方全队">
+        <svg viewBox="0 0 20 20"><circle cx="7.2" cy="7.2" r="2.5"/><circle cx="13.5" cy="8.5" r="2"/><path d="M2.8 15.8c.6-2.7 2.3-4 4.4-4s3.8 1.3 4.4 4M11.6 12.5c.6-.3 1.3-.4 1.9-.4 1.7 0 3.1 1.1 3.7 3.3"/></svg>
+      </button>
+      <button type="button" class="dock-btn is-active" data-map-act="fog" id="dock-fog-btn" title="切换反外挂战争迷雾 (G)" aria-label="切换战争迷雾" hidden>
+        <svg viewBox="0 0 20 20"><path d="M3.5 7.5h11M5.5 10.5h11M3.5 13.5h8.5"/></svg>
+      </button>
+    </div>
+  </div>
+
+  <div id="comms-ticker" class="ticker-card" hidden>
+    <img id="ticker-avatar" class="px ticker-avatar" alt="">
+    <div class="ticker-body">
+      <div class="ticker-meta">
+        <strong id="ticker-who"></strong>
+        <span id="ticker-where"></span>
+      </div>
+      <p id="ticker-text"></p>
+    </div>
+  </div>
+
+  <main id="workspace" aria-label="全域指挥工作台">
+    <div id="workspace-resizer" title="拖拽调整工作台宽度" aria-hidden="true"></div>
+    <div id="sheet-grabber" role="button" tabindex="0" aria-label="拖动或点击切换抽屉高度">
+      <span class="grabber-bar"></span>
+    </div>
+    <div id="workspace-head" class="ws-head">
+      <div class="ws-title-group">
+        <h1 id="ws-title">智能体舰队</h1>
+        <span id="ws-subtitle" class="ws-subtitle">实时编制、算力调度与居民深度档案</span>
+      </div>
+      <div class="ws-head-actions">
+        <button type="button" class="btn primary pwa-head-btn" id="ws-pwa-btn" data-action="install-pwa" title="将网页安装为独立桌面/手机应用" hidden>
+          <span>📲 安装为应用</span>
+        </button>
+        <button type="button" class="kbd-trigger" data-action="open-palette" title="打开命令面板">
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+          <span>搜索 / 指令</span>
+          <kbd>⌘K</kbd>
+        </button>
+      </div>
+    </div>
+    <div id="workspace-scroll" class="ws-scroll" role="tabpanel"></div>
+  </main>
+
+  <nav id="mobile-tabs" role="tablist" aria-label="底部主导航"></nav>
+
+  <div id="map-inspector" class="map-inspector" hidden></div>
+
+  <div id="cmd-palette-root" class="palette-backdrop" hidden>
+    <div class="palette-dialog" role="dialog" aria-modal="true" aria-label="全局命令面板">
+      <div class="palette-input-row">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="9" cy="9" r="5.5"/><path d="m13.2 13.2 3.8 3.8"/></svg>
+        <input id="palette-input" type="text" autocomplete="off" spellcheck="false" placeholder="搜索居民、区块坐标 (如 3,3)、业务线或输入快捷指令…">
+        <kbd class="palette-esc" data-palette-close="1">ESC</kbd>
+      </div>
+      <div id="palette-results" class="palette-list" role="listbox"></div>
+      <div class="palette-foot">
+        <span><kbd>↑↓</kbd> 选择</span>
+        <span><kbd>↵</kbd> 执行</span>
+        <span><kbd>1-7</kbd> 切视图</span>
+        <span><kbd>ESC</kbd> 关闭</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="oobe-root" class="modal-scrim oobe-scrim" hidden></div>
+
+  <div id="modal-root" class="modal-scrim" hidden>
+    <div id="modal-dialog" class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modal-heading">
+      <div class="modal-top">
+        <h2 id="modal-heading">详情</h2>
+        <div id="modal-extra-acts" class="row-inline"></div>
+        <button type="button" class="icon-close" data-modal-dismiss="1" aria-label="关闭弹窗">✕</button>
+      </div>
+      <div id="modal-content" class="modal-content"></div>
+      <div id="modal-footer" class="modal-foot" hidden></div>
+    </div>
+  </div>
+
+  <div id="toast-rack" class="toast-rack" aria-live="polite"></div>
+  <div id="crash-banner" class="crash-banner" hidden></div>
+
+  <script type="module" src="app/main.js"></script>
+</body>
+</html>

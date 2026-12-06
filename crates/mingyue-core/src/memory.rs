@@ -1,0 +1,424 @@
+//! Per-agent long-term memory (`state/mingyue/memory/<lane>.json`) and tool-output slimming/folding.
+
+use crate::util::{fmt_mmdd_hhmm, now_sec, read_json_file, DirtyTracker};
+use parking_lot::Mutex;
+use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use wt_wo::atomic_write_str;
+
+pub const JOURNAL_KEEP: usize = 4;
+pub const JOURNAL_MAX: usize = 8;
+pub const SUMMARY_MAX: usize = 600;
+pub const PINS_MAX: usize = 12;
+pub const TOOL_RESULT_MAX: usize = 3600;
+pub const TURN_BUDGET: usize = 60000;
+pub const FOLD_MARK: &str = "[已折叠]";
+
+pub struct Memory {
+    dir: PathBuf,
+    cache: Mutex<BTreeMap<String, Map<String, Value>>>,
+    dirty: Arc<DirtyTracker>,
+}
+
+impl Memory {
+    pub fn new(state_dir: &Path, dirty: Arc<DirtyTracker>) -> Self {
+        let dir = state_dir.join("memory");
+        let _ = fs::create_dir_all(&dir);
+        Self {
+            dir,
+            cache: Mutex::new(BTreeMap::new()),
+            dirty,
+        }
+    }
+
+    fn path(&self, lane: &str) -> PathBuf {
+        self.dir.join(format!("{lane}.json"))
+    }
+
+    fn empty_entry() -> Map<String, Value> {
+        json!({
+            "summary": "",
+            "pins": [],
+            "journal": [],
+            "compressions": 0
+        })
+        .as_object()
+        .cloned()
+        .unwrap_or_default()
+    }
+
+    fn ensure_loaded<'a>(
+        &self,
+        guard: &'a mut BTreeMap<String, Map<String, Value>>,
+        lane: &str,
+    ) -> &'a mut Map<String, Value> {
+        if !guard.contains_key(lane) {
+            let loaded = read_json_file(&self.path(lane))
+                .and_then(|v| v.as_object().cloned())
+                .unwrap_or_else(Self::empty_entry);
+            guard.insert(lane.to_string(), loaded);
+        }
+        guard.get_mut(lane).expect("inserted")
+    }
+
+    fn save_entry(&self, lane: &str, entry: &Map<String, Value>) {
+        if let Ok(txt) = serde_json::to_string_pretty(&Value::Object(entry.clone())) {
+            let _ = atomic_write_str(&self.path(lane), &txt);
+        }
+    }
+
+    pub fn get(&self, lane: &str) -> Value {
+        let mut g = self.cache.lock();
+        Value::Object(self.ensure_loaded(&mut g, lane).clone())
+    }
+
+    pub fn pin(&self, lane: &str, text: &str) -> usize {
+        let clipped: String = text.trim().chars().take(200).collect();
+        let mut g = self.cache.lock();
+        let entry = self.ensure_loaded(&mut g, lane);
+        let mut pins: Vec<String> = entry
+            .get("pins")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !clipped.is_empty() && !pins.contains(&clipped) {
+            pins.push(clipped);
+            if pins.len() > PINS_MAX {
+                let drop_n = pins.len() - PINS_MAX;
+                pins.drain(0..drop_n);
+            }
+        }
+        let cnt = pins.len();
+        entry.insert(
+            "pins".to_string(),
+            Value::Array(pins.into_iter().map(Value::String).collect()),
+        );
+        let snap = entry.clone();
+        drop(g);
+        self.save_entry(lane, &snap);
+        self.dirty.bump_state();
+        cnt
+    }
+
+    pub fn unpin(&self, lane: &str, index: i64) -> bool {
+        if index < 0 {
+            return false;
+        }
+        let idx = index as usize;
+        let mut g = self.cache.lock();
+        let entry = self.ensure_loaded(&mut g, lane);
+        let mut pins: Vec<String> = entry
+            .get("pins")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if idx >= pins.len() {
+            return false;
+        }
+        pins.remove(idx);
+        entry.insert(
+            "pins".to_string(),
+            Value::Array(pins.into_iter().map(Value::String).collect()),
+        );
+        let snap = entry.clone();
+        drop(g);
+        self.save_entry(lane, &snap);
+        self.dirty.bump_state();
+        true
+    }
+
+    pub fn clear(&self, lane: &str) {
+        let empty = Self::empty_entry();
+        self.cache.lock().insert(lane.to_string(), empty.clone());
+        self.save_entry(lane, &empty);
+        self.dirty.bump_state();
+    }
+
+    /// Append a conclusion; returns `Some((old_summary, lines_to_compress))` if journal exceeded `JOURNAL_MAX`.
+    pub fn push_conclusion_check_compress(
+        &self,
+        lane: &str,
+        text: &str,
+    ) -> Option<(String, Vec<String>)> {
+        let trimmed: String = text.trim().chars().take(500).collect();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let mut g = self.cache.lock();
+        let entry = self.ensure_loaded(&mut g, lane);
+        let mut journal: Vec<Value> = entry
+            .get("journal")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        journal.push(json!({"at": now_sec(), "text": trimmed}));
+        entry.insert("journal".to_string(), Value::Array(journal.clone()));
+
+        if journal.len() <= JOURNAL_MAX {
+            let snap = entry.clone();
+            drop(g);
+            self.save_entry(lane, &snap);
+            self.dirty.bump_state();
+            return None;
+        }
+
+        let old_summary = entry
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let split_at = journal.len().saturating_sub(JOURNAL_KEEP);
+        let lines: Vec<String> = journal[..split_at]
+            .iter()
+            .map(|j| {
+                let at = j.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+                let txt = j.get("text").and_then(Value::as_str).unwrap_or("");
+                format!("{} {txt}", fmt_mmdd_hhmm(at))
+            })
+            .collect();
+        Some((old_summary, lines))
+    }
+
+    /// Finalize journal compression using either an LLM-generated summary or deterministic fallback truncation.
+    pub fn finish_compression(
+        &self,
+        lane: &str,
+        old_summary: &str,
+        lines: &[String],
+        llm_summary: Option<String>,
+    ) {
+        let merged = llm_summary
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                let joined = lines
+                    .iter()
+                    .map(|x| x.chars().take(80).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                let full = if old_summary.is_empty() {
+                    joined
+                } else {
+                    format!("{old_summary} / {joined}")
+                };
+                let chars: Vec<char> = full.chars().collect();
+                let start = chars.len().saturating_sub(SUMMARY_MAX);
+                chars[start..].iter().collect()
+            });
+        let clipped_summary: String = merged.trim().chars().take(SUMMARY_MAX).collect();
+
+        let snap = {
+            let mut g = self.cache.lock();
+            let entry = self.ensure_loaded(&mut g, lane);
+            let journal: Vec<Value> = entry
+                .get("journal")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let start = journal.len().saturating_sub(JOURNAL_KEEP);
+            let kept = journal[start..].to_vec();
+            let comp = entry
+                .get("compressions")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                + 1;
+            entry.insert("summary".to_string(), Value::String(clipped_summary));
+            entry.insert("journal".to_string(), Value::Array(kept));
+            entry.insert("compressions".to_string(), json!(comp));
+            entry.clone()
+        };
+        self.save_entry(lane, &snap);
+        self.dirty.bump_state();
+    }
+
+    /// Convenience synchronous conclusion append (used on `possess` release).
+    pub fn add_conclusion_sync(&self, lane: &str, text: &str) -> bool {
+        if let Some((old_summary, lines)) = self.push_conclusion_check_compress(lane, text) {
+            self.finish_compression(lane, &old_summary, &lines, None);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn render(&self, lane: &str) -> String {
+        let doc = self.get(lane);
+        let mut parts = Vec::new();
+        if let Some(sum) = doc
+            .get("summary")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("【长期记忆·摘要】{sum}"));
+        }
+        if let Some(pins) = doc
+            .get("pins")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let rows: Vec<String> = pins
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{i}. {}", p.as_str().unwrap_or("")))
+                .collect();
+            parts.push(format!("【长期记忆·钉住的事实】\n{}", rows.join("\n")));
+        }
+        if let Some(journal) = doc
+            .get("journal")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let start = journal.len().saturating_sub(JOURNAL_KEEP);
+            let rows: Vec<String> = journal[start..]
+                .iter()
+                .map(|j| {
+                    let at = j.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+                    let txt = j.get("text").and_then(Value::as_str).unwrap_or("");
+                    format!("- {} {txt}", fmt_mmdd_hhmm(at))
+                })
+                .collect();
+            parts.push(format!("【最近几轮的结论】\n{}", rows.join("\n")));
+        }
+        if parts.is_empty() {
+            "【长期记忆】（还没有记忆：这是你的第一轮，或记忆刚被清空）".to_string()
+        } else {
+            parts.join("\n")
+        }
+    }
+}
+
+/// Strip nulls/empties/private `_` keys, cap long arrays and strings, round floats to 2 decimal places.
+pub fn slim_value(val: &Value, depth: usize) -> Value {
+    match val {
+        Value::Object(m) => {
+            let mut out = Map::new();
+            for (k, v) in m {
+                if k.starts_with('_') {
+                    continue;
+                }
+                let is_empty = match v {
+                    Value::Null => true,
+                    Value::String(s) => s.is_empty(),
+                    Value::Array(a) => a.is_empty(),
+                    Value::Object(o) => o.is_empty(),
+                    _ => false,
+                };
+                if is_empty {
+                    continue;
+                }
+                out.insert(k.clone(), slim_value(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            let cap = if depth < 2 { 25 } else { 10 };
+            let mut items: Vec<Value> = arr
+                .iter()
+                .take(cap)
+                .map(|v| slim_value(v, depth + 1))
+                .collect();
+            if arr.len() > cap {
+                items.push(Value::String(format!("…还有 {} 条", arr.len() - cap)));
+            }
+            Value::Array(items)
+        }
+        Value::String(s) => {
+            if s.chars().count() > 600 {
+                let head: String = s.chars().take(600).collect();
+                Value::String(format!("{head}…"))
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                json!(i)
+            } else if let Some(u) = n.as_u64() {
+                json!(u)
+            } else if let Some(f) = n.as_f64() {
+                json!((f * 100.0).round() / 100.0)
+            } else {
+                val.clone()
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn tool_text(result: &Value, limit: usize) -> String {
+    let slimmed = slim_value(result, 0);
+    let s = serde_json::to_string(&slimmed).unwrap_or_else(|_| "{}".to_string());
+    if s.chars().count() <= limit {
+        s
+    } else {
+        let head: String = s.chars().take(limit).collect();
+        format!("{head}…(已截断，需要细节请换更具体的查询)")
+    }
+}
+
+pub fn fold_old_tool_results(
+    messages: &mut [Value],
+    keep_last: usize,
+    budget: usize,
+) -> usize {
+    let eff_budget = if budget == 0 { TURN_BUDGET } else { budget };
+    let mut total: usize = messages
+        .iter()
+        .map(|m| {
+            m.get("content")
+                .and_then(Value::as_str)
+                .map(|s| s.chars().count())
+                .unwrap_or(0)
+        })
+        .sum();
+    if total <= eff_budget {
+        return 0;
+    }
+
+    let tool_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.get("role").and_then(Value::as_str) == Some("tool"))
+        .map(|(i, _)| i)
+        .collect();
+    let end = tool_indices.len().saturating_sub(keep_last);
+    let mut folded = 0usize;
+
+    for &idx in &tool_indices[..end] {
+        if total <= eff_budget {
+            break;
+        }
+        let cur = messages[idx]
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if cur.starts_with(FOLD_MARK) {
+            continue;
+        }
+        let head: String = cur.chars().take(200).collect();
+        let short = format!(
+            "{FOLD_MARK}（较早的工具结果，你当时已经读过并分析过；别为它重复查询）{head}…"
+        );
+        let cur_len = cur.chars().count();
+        let short_len = short.chars().count();
+        total = total.saturating_sub(cur_len.saturating_sub(short_len));
+        if let Some(obj) = messages[idx].as_object_mut() {
+            obj.insert("content".to_string(), Value::String(short));
+        }
+        folded += 1;
+    }
+    folded
+}
