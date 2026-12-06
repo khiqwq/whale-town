@@ -712,15 +712,27 @@ impl RoutineTask for ResidentTickRoutine {
                 let lane_possessed = ctx.possess.is_possessed(&r.lane);
 
                 // (A) Hunger watchdog & zero-picky meal rotation
-                // When a lane is possessed by an external MCP agent, only trigger emergency lifesaving below 95!
+                // When a lane is possessed by an external MCP agent, only trigger emergency lifesaving below 80
+                // and yield for 6s right after an external op so possessed agents can submit their own `eat` batch!
                 if hunger_enabled {
                     if let Some(h) = r.hunger {
+                        let last_op_at = r
+                            .last_op
+                            .as_ref()
+                            .and_then(|o| o.get("at"))
+                            .and_then(Value::as_f64)
+                            .unwrap_or(0.0);
+                        let yielded_to_possessor =
+                            lane_possessed && h >= 55.0 && (now_sec() - last_op_at) < 6.0;
                         let res_eat_limit = if lane_possessed {
-                            effective_eat_below.min(95.0)
+                            effective_eat_below.min(80.0)
                         } else {
                             effective_eat_below
                         };
-                        if h < res_eat_limit && !ctx.is_cooling(&r.slug, "eat") {
+                        if !yielded_to_possessor
+                            && h < res_eat_limit
+                            && !ctx.is_cooling(&r.slug, "eat")
+                        {
                             let local_whs =
                                 accessible_warehouses_in_block(r, blk, &freshest, &spawn_block);
                             if let Some(choice) = pick_best_food(r, &local_whs, h) {
@@ -728,11 +740,28 @@ impl RoutineTask for ResidentTickRoutine {
                                 if h < base_eat_below
                                     || (choice.repeats == 0 && choice.code != "FRUIT")
                                 {
+                                    let eat_qty = if choice.code == "FRUIT" {
+                                        let avail = if let Some(ref wh_gid) = choice.from_warehouse {
+                                            local_whs
+                                                .iter()
+                                                .find(|(g, _)| g == wh_gid)
+                                                .and_then(|(_, gw)| gw.get("storage"))
+                                                .and_then(|s| s.get("fruit"))
+                                                .and_then(Value::as_i64)
+                                                .unwrap_or(1)
+                                        } else {
+                                            r.inv.get("fruit").copied().unwrap_or(1)
+                                        };
+                                        let need = (((160.0 - h).max(12.0)) / 12.0).ceil() as i64;
+                                        avail.min(need).clamp(1, 8)
+                                    } else {
+                                        1
+                                    };
                                     let mut steps = Vec::new();
                                     if let Some(ref wh_gid) = choice.from_warehouse {
                                         if choice.code == "FRUIT" {
                                             steps.push(json!({
-                                                "withdraw": { "grid": wh_gid, "fruit": 1 }
+                                                "withdraw": { "grid": wh_gid, "fruit": eat_qty }
                                             }));
                                         } else {
                                             steps.push(json!({
@@ -747,7 +776,7 @@ impl RoutineTask for ResidentTickRoutine {
                                     }
                                     let mut eat_obj = Map::new();
                                     eat_obj.insert("food".into(), json!(choice.code));
-                                    eat_obj.insert("qty".into(), json!(1));
+                                    eat_obj.insert("qty".into(), json!(eat_qty));
                                     if let Some(ref q) = choice.quality {
                                         eat_obj.insert("quality".into(), json!(q));
                                     }
