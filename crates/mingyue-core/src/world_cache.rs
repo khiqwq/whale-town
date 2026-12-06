@@ -161,6 +161,29 @@ impl WorldCache {
             let mut blocks = self.blocks.write();
             for s in steps {
                 if !s.ok {
+                    // If `repair` hit `ROAD_ALREADY_PERFECT`, immediately zero out cached toll on that edge
+                    if s.verb == "repair" && s.error_code.as_deref() == Some("ROAD_ALREADY_PERFECT") {
+                        let tgt = s.body.get("target_block").and_then(Value::as_str).unwrap_or("");
+                        if !tgt.is_empty() && !cur_blk.is_empty() {
+                            for (a_blk, b_blk) in [(cur_blk.as_str(), tgt), (tgt, cur_blk.as_str())] {
+                                if let Some(b_entry) = blocks.get_mut(a_blk).and_then(Value::as_object_mut) {
+                                    if let Some(adj_arr) = b_entry.get_mut("adjacent_roads").and_then(Value::as_array_mut) {
+                                        for ar in adj_arr {
+                                            if let Some(ao) = ar.as_object_mut() {
+                                                if Self::ar_target(a_blk, ao) == b_blk {
+                                                    ao.insert("toll".into(), json!(0));
+                                                    dirty = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if dirty {
+                                        b_entry.insert("updated_at".into(), json!(now));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 let Some(rp) = s.response.as_ref().and_then(Value::as_object) else {

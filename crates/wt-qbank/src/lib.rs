@@ -754,5 +754,29 @@ mod tests {
         assert!(pos("D") > pos("F"), "rule 5: D after F");
         assert_eq!((pos("A") - pos("F")).abs(), 1, "rule 6: |A - F| == 1");
         assert_eq!((pos("C") - pos("A")).abs(), 2, "rule 7: |C - A| == 2");
+
+        // Negated relative-order rules (`不允许把「辰」放在「子」的后面` -> pos(辰) < pos(子))
+        let p_xiji = "【高产双题勘探 · 第 2/2 题】第 1 题已通过！答对本最终题即可收获 6 单位原料（答错将作废并触发 45 秒重罚冷却）：\n受海雾影响，西矶只开放这 6 个编号仓格供本批次使用。现需将 6 个货箱（子、丑、寅、卯、辰、巳）一一排入从 1 号到 6 号仓格（由左到右），每个仓格恰好放 1 个，且必须同时满足以下全部约束：\n1) 从编号看，「辰」夹在「卯」和「子」中间；\n2) 「巳」与「辰」分居「子」的两侧；\n3) 不允许把「辰」放在「子」的后面；\n4) 「辰」与「子」所在的仓格编号之差必须恰好为 1；\n5) 「子」和「卯」的编号差值绝对值必须正好等于 2；\n6) 「寅」和「丑」中间至少要隔开 1 个仓格；\n7) 「丑」不得占用奇数号仓格（1/3/5 号均不可）；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 子,丑,寅,卯,辰,巳）：";
+        let ans_xiji = solve(p_xiji).expect("should solve Xiji 6-crate permutation");
+        let ord_xiji: Vec<&str> = ans_xiji.split(',').collect();
+        let px = |x: &str| -> isize { (ord_xiji.iter().position(|&v| v == x).unwrap() + 1) as isize };
+        assert!(px("辰") < px("子"), "不允许把辰放在子后面 => 辰 < 子, got {ans_xiji}");
+        assert!((px("卯") < px("辰") && px("辰") < px("子")) || (px("子") < px("辰") && px("辰") < px("卯")));
+        assert!((px("巳") < px("子") && px("子") < px("辰")) || (px("辰") < px("子") && px("子") < px("巳")));
+        assert_eq!((px("辰") - px("子")).abs(), 1);
+        assert_eq!((px("子") - px("卯")).abs(), 2);
+        assert!((px("寅") - px("丑")).abs() >= 2);
+        assert_eq!(px("丑") % 2, 0);
+
+        let p_plaza = "【高产双题勘探 · 第 1/2 题】两道难题全部答对才可收获 6 单位原料（任一题答错将触发 45 秒重罚冷却）：\n商会审计官将现场核查鲸鲸广场的最终排位表。现需将 6 个商队马车（A、B、C、D、E、F）一一排入从第 1 位到第 6 位（由前到后），每个车位恰好放 1 个，且必须同时满足以下全部约束：\n1) 不允许把「D」放在「A」的后面；\n2) 从「B」数到「F」，两者中间不多不少正好隔开 2 位；\n3) 从「F」数到「E」，两者中间不多不少正好隔开 1 位；\n4) 把「E」放在「D」隔壁是不允许的；\n5) 「A」与「F」所在的车位编号之差必须恰好为 1；\n6) 「D」与「C」分居「E」的两侧；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 A,B,C,D,E,F）：";
+        let ans_plaza = solve(p_plaza).expect("should solve Plaza 6-caravan permutation");
+        let ord_plaza: Vec<&str> = ans_plaza.split(',').collect();
+        let pp = |x: &str| -> isize { (ord_plaza.iter().position(|&v| v == x).unwrap() + 1) as isize };
+        assert!(pp("D") < pp("A"), "不允许把D放在A后面 => D < A, got {ans_plaza}");
+        assert_eq!((pp("B") - pp("F")).abs(), 3);
+        assert_eq!((pp("F") - pp("E")).abs(), 2);
+        assert_ne!((pp("E") - pp("D")).abs(), 1);
+        assert_eq!((pp("A") - pp("F")).abs(), 1);
+        assert!((pp("D") < pp("E") && pp("E") < pp("C")) || (pp("C") < pp("E") && pp("E") < pp("D")));
     }
 }

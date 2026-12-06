@@ -1766,6 +1766,13 @@ fn solve_permutation_6(body: &str) -> Option<String> {
                     || cl.contains("隔壁")
             });
 
+        let has_neg = after_num.contains("不允许")
+            || after_num.contains("不得")
+            || after_num.contains("不能")
+            || after_num.contains("严禁")
+            || after_num.contains("不可")
+            || after_num.contains("不准");
+
         if let Some(cl) = adj_clause.filter(|_| refs.len() == 2) {
             if cl.contains("严禁")
                 || cl.contains("不得")
@@ -1812,13 +1819,21 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             || after_num.contains("前面"))
             && refs.len() == 2
         {
-            cons.push(PermConstraint::Before(refs[0], refs[1]));
+            if has_neg {
+                cons.push(PermConstraint::Before(refs[1], refs[0]));
+            } else {
+                cons.push(PermConstraint::Before(refs[0], refs[1]));
+            }
         } else if (after_num.contains("之后")
             || after_num.contains("严格大于")
             || after_num.contains("后面"))
             && refs.len() == 2
         {
-            cons.push(PermConstraint::Before(refs[1], refs[0]));
+            if has_neg {
+                cons.push(PermConstraint::Before(refs[0], refs[1]));
+            } else {
+                cons.push(PermConstraint::Before(refs[1], refs[0]));
+            }
         } else if after_num.contains("偶数") && refs.len() == 1 {
             if after_num.contains("不得") || after_num.contains("不能") {
                 cons.push(PermConstraint::Odd(refs[0]));

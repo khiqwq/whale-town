@@ -1924,7 +1924,9 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
             "全图路费矩阵与卡车安全寻路：基于已扫描区块实时邻边路费计算满足单跳路费上限的最省券路线。",
             schema_obj(
                 json!({
+                    "from": {"type": "string", "description": "起点区块别名（同 from_block）"},
                     "from_block": {"type": "string"},
+                    "to": {"type": "string", "description": "终点区块别名（同 to_block）"},
                     "to_block": {"type": "string"},
                     "to_blocks": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
                     "max_toll": {"type": "integer", "minimum": 0},
@@ -1936,7 +1938,12 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
             true,
             |ctx, _lane, _by, args| {
                 Box::pin(async move {
-                    let mut from_blk = args.get("from_block").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                    let mut from_blk = args
+                        .get("from_block")
+                        .or_else(|| args.get("from"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let mut max_toll = args.get("max_toll").and_then(Value::as_i64);
                     if let Some(slug) = args.get("slug").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                         let Some(r) = ctx.roster.get_resident(slug) else {
@@ -2011,7 +2018,12 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         out["routes"] = Value::Array(routes);
                         return out;
                     }
-                    if let Some(tb) = args.get("to_block").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Some(tb) = args
+                        .get("to_block")
+                        .or_else(|| args.get("to"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
                         if let (Some(oo), Some(po)) = (out.as_object_mut(), build_path(tb).as_object()) {
                             for (k, v) in po {
                                 oo.insert(k.clone(), v.clone());
