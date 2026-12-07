@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
-use wt_protocol::grid_block;
+use wt_protocol::{batch_mining_crowding_exemption_pct, grid_block, BlockCoord, DEFAULT_GRID_DIM};
 
 /// Pluggable background routine interface.
 ///
@@ -663,6 +663,7 @@ impl RoutineTask for ResidentTickRoutine {
             let wh_products = ctx.policy.warehouse_products();
             let total_food = team_total_edible_food(ctx);
             let residents = ctx.roster.all_residents();
+            let dish_stock = team_staple_dish_stocks(&residents, &freshest);
 
             // Count awake sentinels in spawn_block (`3,3`) so auto-sleep always leaves >= 1 sentinel
             let mut awake_in_spawn = residents
@@ -881,10 +882,17 @@ impl RoutineTask for ResidentTickRoutine {
                     }
                 }
 
-                // (E) Standing T1 cooked dish pre-production (never mixing into non-dish warehouses)
+                // (E) Standing T1 + T2 cooked dish pre-production (never mixing into non-dish warehouses)
                 if !ctx.is_cooling(&r.slug, "cook") {
-                    if try_auto_cook_t1(ctx, r, blk, total_food, &wh_products, &freshest, &spawn_block)
-                    {
+                    if try_auto_cook_staples(
+                        ctx,
+                        r,
+                        blk,
+                        total_food,
+                        &dish_stock,
+                        &wh_products,
+                        &freshest,
+                    ) {
                         ctx.set_cooldown(&r.slug, "cook", 40.0);
                         continue;
                     }
@@ -906,9 +914,9 @@ impl RoutineTask for ResidentTickRoutine {
                     }
                 }
 
-                // (H) Dynamic `policy.warehouse_products` consolidation & specialty idle gathering
+                // (H) Dynamic `policy.warehouse_products` consolidation & specialty idle gathering (with v1.5.1 crowding diversion)
                 if r.lane != "park" && !ctx.possess.is_possessed(&r.lane) && !ctx.is_cooling(&r.slug, "work_idle") {
-                    if try_dynamic_warehouse_work(ctx, r, blk, &wh_products, &freshest).await {
+                    if try_dynamic_warehouse_work(ctx, r, blk, &residents, &wh_products, &freshest).await {
                         ctx.set_cooldown(&r.slug, "work_idle", 25.0);
                         continue;
                     }
@@ -928,7 +936,7 @@ impl RoutineTask for ResidentTickRoutine {
                 try_mobilize_sleepers(ctx, &residents, &wh_products, &freshest);
             }
 
-            // (K) Land tax delinquency warning (every 6th tick = 30s)
+            // (K) Land tax delinquency & critical live-seed shortage warnings (every 6th tick = 30s)
             if seq % 6 == 0 {
                 let tax_enabled = rcfg
                     .get("tax")
@@ -943,6 +951,7 @@ impl RoutineTask for ResidentTickRoutine {
                         .unwrap_or(8.0);
                     check_land_tax_warnings(ctx, &freshest, warn_h);
                 }
+                check_critical_seed_shortage(ctx, &residents);
             }
         })
     }
@@ -1016,7 +1025,9 @@ fn try_auto_harvest_or_chop(
         );
     }
 
-    // 2. Check mature RUBBER_TREE plots ready to chop when WOOD is scarce (< 10)
+    // 2. v1.5.1 Rubber chop guardrail: regrow slowed to 90 min (`5400s`) and public lifespan halved (`6/8/9`).
+    // NEVER casually chop non-aging private `RUBBER_TREE` plots when WOOD < 10!
+    // Only allow routine chop when the plot is public OR aging/exhausted (`harvests_remaining <= 1`).
     if (max_w - cur_w) >= 20 && r.inv.get("wood").copied().unwrap_or(0) < 10 {
         for p in &r.plots {
             let Some(po) = p.as_object() else { continue };
@@ -1026,13 +1037,28 @@ fn try_auto_harvest_or_chop(
             }
             let crop = po.get("crop").and_then(Value::as_str).unwrap_or("");
             let ready = po.get("ready").and_then(Value::as_bool).unwrap_or(false);
-            if crop == "RUBBER_TREE" && ready {
+            let is_public = po.get("public").and_then(Value::as_bool).unwrap_or(false);
+            let rem = po.get("harvests_remaining").and_then(Value::as_i64);
+            let choppable = po
+                .get("choppable_for_wood")
+                .and_then(Value::as_bool)
+                .unwrap_or(ready);
+            let allow_chop = is_public || matches!(rem, Some(0 | 1));
+            if crop == "RUBBER_TREE" && choppable && allow_chop {
                 if let Some(pid) = po.get("plot_id").and_then(Value::as_str) {
+                    let reason = if is_public {
+                        format!("例行清理公地橡胶林 {pid} 换木")
+                    } else {
+                        format!(
+                            "例行清理老化私地橡胶林 {pid}（剩余 {} 轮）",
+                            rem.unwrap_or(0)
+                        )
+                    };
                     return submit_routine_wo(
                         ctx,
                         r,
                         "砍林",
-                        &format!("例行砍伐橡胶林 {pid}"),
+                        &reason,
                         vec![json!({ "chop": { "plot": pid } })],
                     );
                 }
@@ -1091,6 +1117,7 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
             let gid = g.get("grid_id").and_then(Value::as_str)?;
             let bld = g.get("building").and_then(Value::as_str).unwrap_or("");
             if bld == "FARM"
+                && !gid.starts_with("starter:")
                 && grid_in_block(gid, blk)
                 && !occupied_grids.contains(gid)
             {
@@ -1145,20 +1172,56 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
     false
 }
 
-fn try_auto_cook_t1(
+fn team_staple_dish_stocks(
+    residents: &[Resident],
+    freshest: &BTreeMap<String, Map<String, Value>>,
+) -> HashMap<&'static str, i64> {
+    const STAPLES: [&str; 5] = [
+        "ROASTED_POTATO",
+        "FIELD_BREAD",
+        "CORN_CAKE",
+        "HEARTY_STEW",
+        "VOYAGER_BENTO",
+    ];
+    let mut map: HashMap<&'static str, i64> = STAPLES.into_iter().map(|d| (d, 0)).collect();
+    for r in residents {
+        for &d in &STAPLES {
+            if let Some(qm) = r.goods.get(d) {
+                *map.entry(d).or_insert(0) += qm.values().copied().sum::<i64>();
+            }
+        }
+    }
+    for gw in freshest.values() {
+        if let Some(gd) = gw.get("goods").and_then(Value::as_object) {
+            for &d in &STAPLES {
+                if let Some(qm) = gd.get(d).and_then(Value::as_object) {
+                    *map.entry(d).or_insert(0) += qm.values().filter_map(Value::as_i64).sum::<i64>();
+                }
+            }
+        }
+    }
+    map
+}
+
+fn try_auto_cook_staples(
     ctx: &Arc<HubContext>,
     r: &Resident,
     blk: &str,
     total_food: i64,
+    dish_stock: &HashMap<&'static str, i64>,
     wh_products: &BTreeMap<String, String>,
     freshest: &BTreeMap<String, Map<String, Value>>,
-    _spawn_block: &str,
 ) -> bool {
-    if !r.skills.iter().any(|s| s == "cook_basic") {
+    let has_basic = r.skills.iter().any(|s| s == "cook_basic");
+    let has_adv = r.skills.iter().any(|s| s == "cook_advanced");
+    if !has_basic && !has_adv {
         return false;
     }
-    // Pre-produce T1 dishes when team food < 160 or resident is on `cook` lane with < 20 carried food
-    if total_food >= 160 && (r.lane != "cook" || r.food_count() >= 20) {
+    // Pre-produce T1/T2 staple dishes when team food < 200, or resident is on `cook` lane with < 24 carried food,
+    // or T2 (`HEARTY_STEW` / `VOYAGER_BENTO`) team reserve is below 12 while resident can craft T2.
+    let t2_low = dish_stock.get("HEARTY_STEW").copied().unwrap_or(0) < 12
+        || dish_stock.get("VOYAGER_BENTO").copied().unwrap_or(0) < 12;
+    if total_food >= 200 && !(has_adv && t2_low) && (r.lane != "cook" || r.food_count() >= 24) {
         return false;
     }
     let wood = r.inv.get("wood").copied().unwrap_or(0);
@@ -1173,38 +1236,102 @@ fn try_auto_cook_t1(
             .unwrap_or(0)
     };
 
-    // Choose T1 recipe based on carried ingredients
-    let recipe_opt: Option<(&str, i64)> = if goods_qty("POTATO") >= 2 && salt >= 1 {
-        let batches = (goods_qty("POTATO") / 2).min(salt).min(wood).min(5);
-        Some(("ROASTED_POTATO", batches))
-    } else if goods_qty("WHEAT") >= 2 && salt >= 1 {
-        let batches = (goods_qty("WHEAT") / 2).min(salt).min(wood).min(5);
-        Some(("FIELD_BREAD", batches))
-    } else if goods_qty("CORN") >= 2 && goods_qty("SUGARCANE") >= 1 {
-        let batches = (goods_qty("CORN") / 2)
-            .min(goods_qty("SUGARCANE"))
-            .min(wood)
-            .min(5);
-        Some(("CORN_CAKE", batches))
-    } else {
-        None
-    };
+    let has_kitchen_here = r.grids.iter().any(|g| {
+        g.get("building").and_then(Value::as_str) == Some("KITCHEN")
+            && g.get("grid_id")
+                .and_then(Value::as_str)
+                .map_or(false, |gid| grid_in_block(gid, blk))
+    });
+    let has_cookware_t1 = r.equipped.iter().any(|eq| {
+        let slot = eq.get("slot").and_then(Value::as_str).unwrap_or("");
+        let rec = eq.get("recipe").and_then(Value::as_str).unwrap_or("");
+        let dur = eq.get("durability").and_then(Value::as_i64).unwrap_or(0);
+        dur > 0 && (slot == "cookware" || slot == "cook_tool" || rec.contains("cook"))
+    });
 
-    let Some((dish, batches)) = recipe_opt else {
-        return false;
-    };
-    if batches <= 0 {
-        return false;
+    // Collect all craftable T1 & T2 staple recipes: `(dish, batches, use_cookware, tier_label)`
+    let mut candidates: Vec<(&'static str, i64, bool, &'static str)> = Vec::new();
+
+    if has_adv && has_kitchen_here {
+        // T2 VOYAGER_BENTO: WHEAT 2 + POTATO 1 + CARROT 1 + SALT 1 + WOOD 1 -> 2 (requires cookware tier >= 1)
+        if has_cookware_t1
+            && goods_qty("WHEAT") >= 2
+            && goods_qty("POTATO") >= 1
+            && goods_qty("CARROT") >= 1
+            && salt >= 1
+            && wood >= 1
+        {
+            let b = (goods_qty("WHEAT") / 2)
+                .min(goods_qty("POTATO"))
+                .min(goods_qty("CARROT"))
+                .min(salt)
+                .min(wood)
+                .min(4);
+            if b > 0 {
+                candidates.push(("VOYAGER_BENTO", b, true, "T2"));
+            }
+        }
+        // T2 HEARTY_STEW: TOMATO 2 + CARROT 2 + POTATO 1 + SALT 1 + WOOD 2 -> 2 (no cookware required)
+        if goods_qty("TOMATO") >= 2
+            && goods_qty("CARROT") >= 2
+            && goods_qty("POTATO") >= 1
+            && salt >= 1
+            && wood >= 2
+        {
+            let b = (goods_qty("TOMATO") / 2)
+                .min(goods_qty("CARROT") / 2)
+                .min(goods_qty("POTATO"))
+                .min(salt)
+                .min(wood / 2)
+                .min(4);
+            if b > 0 {
+                candidates.push(("HEARTY_STEW", b, false, "T2"));
+            }
+        }
     }
 
-    let mut steps = vec![json!({
-        "cook": {
-            "dish": dish,
-            "tier": "NORMAL",
-            "batches": batches,
-            "allow_higher": true,
+    if has_basic && (total_food < 180 || (r.lane == "cook" && r.food_count() < 20)) {
+        if goods_qty("POTATO") >= 2 && salt >= 1 {
+            let b = (goods_qty("POTATO") / 2).min(salt).min(wood).min(5);
+            if b > 0 {
+                candidates.push(("ROASTED_POTATO", b, false, "T1"));
+            }
         }
-    })];
+        if goods_qty("WHEAT") >= 2 && salt >= 1 {
+            let b = (goods_qty("WHEAT") / 2).min(salt).min(wood).min(5);
+            if b > 0 {
+                candidates.push(("FIELD_BREAD", b, false, "T1"));
+            }
+        }
+        if goods_qty("CORN") >= 2 && goods_qty("SUGARCANE") >= 1 {
+            let b = (goods_qty("CORN") / 2)
+                .min(goods_qty("SUGARCANE"))
+                .min(wood)
+                .min(5);
+            if b > 0 {
+                candidates.push(("CORN_CAKE", b, false, "T1"));
+            }
+        }
+    }
+
+    // Pick the craftable dish with lowest team stock (preferring T2 on ties for higher hunger & buffs)
+    let Some(&(dish, batches, use_cw, tier_lbl)) = candidates.iter().min_by_key(|(d, _, _, t)| {
+        let cur = dish_stock.get(d).copied().unwrap_or(0);
+        let tier_bias = if *t == "T2" { -4 } else { 0 };
+        cur + tier_bias
+    }) else {
+        return false;
+    };
+
+    let mut cook_obj = Map::new();
+    cook_obj.insert("dish".into(), json!(dish));
+    cook_obj.insert("tier".into(), json!("NORMAL"));
+    cook_obj.insert("batches".into(), json!(batches));
+    cook_obj.insert("allow_higher".into(), json!(true));
+    if use_cw {
+        cook_obj.insert("use_cookware".into(), json!(true));
+    }
+    let mut steps = vec![json!({ "cook": cook_obj })];
 
     // STRICT rule: NEVER deposit cooked dishes into non-dish warehouses!
     // Only deposit if `policy.warehouse_products` explicitly maps a warehouse in `blk` to `dish`.
@@ -1229,7 +1356,7 @@ fn try_auto_cook_t1(
         ctx,
         r,
         "预制熟食",
-        &format!("例行常备 T1 熟食预制：{dish} ×{batches}"),
+        &format!("例行常备 {tier_lbl} 熟食预制：{dish} ×{batches}"),
         steps,
     )
 }
@@ -1536,6 +1663,7 @@ async fn try_dynamic_warehouse_work(
     ctx: &Arc<HubContext>,
     r: &Resident,
     blk: &str,
+    residents: &[Resident],
     wh_products: &BTreeMap<String, String>,
     freshest: &BTreeMap<String, Map<String, Value>>,
 ) -> bool {
@@ -1624,6 +1752,9 @@ async fn try_dynamic_warehouse_work(
     });
 
     if gatherable_wh_open && ctx.engine.mode() == "live" {
+        if check_block_crowding_diversion(ctx, blk, Some(&r.slug), residents) {
+            return false;
+        }
         if r.permit_sec <= 60 {
             let ctx_bg = ctx.clone();
             let lane = r.lane.clone();
@@ -1745,6 +1876,9 @@ fn try_mobilize_sleepers(
         });
 
         if has_open_wh {
+            if check_block_crowding_diversion(ctx, blk, Some(&r.slug), residents) {
+                continue;
+            }
             let spec = json!({
                 "acct": r.slug,
                 "why": format!("全队口粮充裕，唤醒 {blk} 专仓产区休眠员工上工"),
@@ -1805,6 +1939,188 @@ fn check_land_tax_warnings(
                 Some(json!({"grid_id": gid, "tax_status": tax_st, "tax_due_in_sec": due_in})),
                 3600.0,
             );
+        }
+    }
+}
+
+/// v1.5.1 Batch mining crowding diversion (`0% / 15% / 30%` exemption for inner / mid / outer rings).
+/// Returns `true` when `blk` exceeds its safe crowding threshold, suppressing automatic local gather
+/// stacking and emitting a deduplicated diversion recommendation toward mid/outer specialty blocks.
+fn check_block_crowding_diversion(
+    ctx: &HubContext,
+    blk: &str,
+    slug: Option<&str>,
+    residents: &[Resident],
+) -> bool {
+    let Ok(coord) = BlockCoord::parse_with_dim(blk, DEFAULT_GRID_DIM) else {
+        return false;
+    };
+    let ex_pct = batch_mining_crowding_exemption_pct(coord, DEFAULT_GRID_DIM);
+    let awake_here = residents
+        .iter()
+        .filter(|x| x.status == "awake" && x.block.as_deref() == Some(blk))
+        .count() as i64;
+
+    let blocks = ctx.world.blocks.read();
+    let binfo = blocks.get(blk);
+    let specialty = binfo
+        .and_then(|b| b.get("specialty"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let ms = binfo.and_then(|b| b.get("mining_status"));
+    let miners_here = ms
+        .and_then(|m| m.get("miners_here"))
+        .and_then(Value::as_i64)
+        .unwrap_or(awake_here);
+    let crowd_thr = ms
+        .and_then(|m| m.get("crowd_threshold"))
+        .and_then(Value::as_i64)
+        .unwrap_or(2);
+    let yield_mult = ms
+        .and_then(|m| m.get("yield_multiplier"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0);
+
+    let overcrowded = (ex_pct == 0 && (miners_here > crowd_thr || yield_mult < 0.85))
+        || yield_mult < 0.75
+        || miners_here > crowd_thr + 2;
+    if !overcrowded {
+        return false;
+    }
+
+    let mut divert: Vec<String> = Vec::new();
+    if !specialty.is_empty() {
+        let mut cands: Vec<(u8, i64, String)> = blocks
+            .iter()
+            .filter_map(|(cb_name, cb)| {
+                if cb_name == blk {
+                    return None;
+                }
+                if cb.get("specialty").and_then(Value::as_str) != Some(specialty) {
+                    return None;
+                }
+                let cc = BlockCoord::parse_with_dim(cb_name, DEFAULT_GRID_DIM).ok()?;
+                let c_ex = batch_mining_crowding_exemption_pct(cc, DEFAULT_GRID_DIM);
+                let c_miners = cb
+                    .get("mining_status")
+                    .and_then(|m| m.get("miners_here"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                if c_miners < miners_here {
+                    Some((c_ex, -c_miners, format!("{cb_name}(豁免{c_ex}%/在采{c_miners})")))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        cands.sort_by(|a, b| b.cmp(a));
+        divert = cands.into_iter().take(3).map(|(_, _, s)| s).collect();
+    }
+
+    let divert_hint = if divert.is_empty() {
+        "建议分流至中/外圈同特产区块".to_string()
+    } else {
+        format!("推荐分流区块：{}", divert.join("、"))
+    };
+    ctx.alert_once(
+        slug,
+        &format!("crowd:{blk}"),
+        &format!(
+            "⛏️ v1.5.1 拥挤分流：{blk}（特产 {specialty}，批量豁免 {ex_pct}%）在采 {miners_here} 人（阈值 {crowd_thr}，倍率 {yield_mult:.2}），已暂停本区例行扎堆采集；{divert_hint}"
+        ),
+        Some(json!({
+            "block": blk,
+            "specialty": specialty,
+            "exemption_pct": ex_pct,
+            "miners_here": miners_here,
+            "crowd_threshold": crowd_thr,
+            "yield_multiplier": yield_mult,
+            "divert_candidates": divert,
+        })),
+        900.0,
+    );
+    true
+}
+
+/// Automatic missing live-seed alert (`寻种告警`) when team-wide viable `WHEAT` or `SUGARCANE`
+/// seeds drop to `0` (required for `FIELD_BREAD`, `VOYAGER_BENTO`, and `CORN_CAKE` chains).
+fn check_critical_seed_shortage(ctx: &HubContext, residents: &[Resident]) {
+    if residents.is_empty() {
+        return;
+    }
+    let swept_count = residents.iter().filter(|r| r.detail_at > 0.0).count();
+    if swept_count < residents.len().min(3) {
+        return;
+    }
+
+    let farm_rep = residents
+        .iter()
+        .find(|r| r.lane == "farm" && r.skills.iter().any(|s| s == "agri_seed_discovery"))
+        .or_else(|| residents.iter().find(|r| r.lane == "farm"))
+        .or_else(|| {
+            residents
+                .iter()
+                .find(|r| r.skills.iter().any(|s| s == "agri_seed_discovery"))
+        });
+    let rep_slug = farm_rep.map(|r| r.slug.as_str());
+
+    for (crop, cn, dishes) in [
+        ("WHEAT", "小麦", "FIELD_BREAD / VOYAGER_BENTO"),
+        ("SUGARCANE", "甘蔗", "CORN_CAKE"),
+    ] {
+        let mut total_qty = 0i64;
+        let mut viable_entries = 0i64;
+        let mut seen_plots: HashSet<String> = HashSet::new();
+
+        for r in residents {
+            for sd in &r.seeds {
+                if sd.get("crop").and_then(Value::as_str) == Some(crop) {
+                    let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+                    let rem = sd.get("remaining_uses").and_then(Value::as_i64).unwrap_or(0);
+                    total_qty += q;
+                    if q >= 2 || (q == 1 && rem > 0) {
+                        viable_entries += 1;
+                    }
+                }
+            }
+            for p in &r.plots {
+                if p.get("crop").and_then(Value::as_str) == Some(crop) {
+                    let pid = p
+                        .get("plot_id")
+                        .or_else(|| p.get("grid"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if !pid.is_empty() {
+                        seen_plots.insert(pid.to_string());
+                    }
+                }
+            }
+        }
+
+        if total_qty == 0 || viable_entries == 0 {
+            let active_plots = seen_plots.len();
+            let msg = format!(
+                "🌾 寻种告警：全队缺 {crop}（{cn}）可繁育活种（当前总种数 {total_qty}，可扩繁/播种株系 {viable_entries}，在田 {active_plots} 块），影响 {dishes} 产线！请安排持 agri_seed_discovery 队员执行 discover_seed 寻种或在挂单亭求购/扫货活种"
+            );
+            ctx.alert_once(
+                rep_slug,
+                &format!("seed_shortage:{crop}"),
+                &msg,
+                Some(json!({
+                    "crop": crop,
+                    "total_seed_qty": total_qty,
+                    "viable_entries": viable_entries,
+                    "active_plots": active_plots,
+                    "affected_dishes": dishes,
+                })),
+                1800.0,
+            );
+            let hub_cool_key = format!("seed_shortage:{crop}");
+            if !ctx.is_cooling("hub", &hub_cool_key) {
+                ctx.set_cooldown("hub", &hub_cool_key, 1800.0);
+                let clip: String = msg.chars().take(120).collect();
+                ctx.team.fire("alert", Some("hub"), &clip, 30.0, rep_slug);
+            }
         }
     }
 }

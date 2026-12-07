@@ -265,3 +265,312 @@ async fn test_concurrent_readonly_tools_preserve_exact_order_and_one_product_war
 
     app.shutdown();
 }
+
+#[tokio::test]
+async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
+    let tmp = TempCoreDir::new("v151_guards");
+    let state_dir = tmp.path.join("state");
+    let app = MingyueApp::start(AppOptions {
+        repo_root: tmp.path.clone(),
+        data_dir: None,
+        config_file: Some(tmp.path.join("mingyue.json")),
+        secrets_file: Some(tmp.path.join("mingyue.secrets.json")),
+        state_dir: Some(state_dir.clone()),
+        cred_dir: Some(state_dir.join("credentials")),
+        mcp_token_file: Some(state_dir.join("mcp.json")),
+        demo: true,
+        demo_speed: 2.0,
+        mode_override: Some("observe".to_string()),
+        no_llm: true,
+        advertised_mcp_url: "http://127.0.0.1:0/mcp".to_string(),
+    })
+    .await
+    .unwrap();
+
+    let t_sweep = Instant::now();
+    while !app.routines.is_initial_sweep_done() && t_sweep.elapsed() < Duration::from_secs(4) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    app.ctx.engine.set_paused(true);
+
+    // Seed `mfarm` with a `RUBBER_TREE` species and a non-aging private `RUBBER_TREE` plot (`harvests_remaining = 8`)
+    let target_slug = {
+        let mut rg = app.ctx.roster.write();
+        let slug = rg
+            .res
+            .keys()
+            .next()
+            .expect("demo roster has residents")
+            .clone();
+        let r = rg.res.get_mut(&slug).unwrap();
+        r.block = Some("3,2".to_string());
+        r.status = "awake".to_string();
+        r.skills.push("agri_planting".to_string());
+        r.grids = vec![json!({
+            "grid_id": "A:3,2:0,0",
+            "building": "FARM",
+        })];
+        r.seeds.push(json!({
+            "species_id": "spd_aabbccdde1",
+            "crop": "RUBBER_TREE",
+            "quantity": 4,
+            "remaining_uses": 3,
+        }));
+        r.plots.push(json!({
+            "plot_id": "plt_aabbccdd08",
+            "crop": "RUBBER_TREE",
+            "grid": "A:3,2:0,0",
+            "ready": true,
+            "public": false,
+            "harvests_remaining": 8,
+            "max_harvests": 12,
+        }));
+        r.plots.push(json!({
+            "plot_id": "plt_aabbccdd01",
+            "crop": "RUBBER_TREE",
+            "grid": "A:3,2:0,0",
+            "ready": true,
+            "public": false,
+            "harvests_remaining": 1,
+            "max_harvests": 12,
+        }));
+        slug
+    };
+
+    // 1. Planting `RUBBER_TREE` on public / starter grid must be blocked by v1.5.1 guardrail
+    let bad_plant = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "测试公地种胶拦截 tape:test",
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"3,2\""],
+            "do": [{ "plant": { "grid": "starter:0,0", "species": "spd_aabbccdde1" } }],
+            "post": ["me.sleeping == false"]
+        }),
+        "farm",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(bad_plant["ok"], json!(false));
+    let plant_errs = serde_json::to_string(&bad_plant["errors"]).unwrap();
+    assert!(
+        plant_errs.contains("严禁在公地或初始格种植 RUBBER_TREE"),
+        "unexpected plant errors: {plant_errs}"
+    );
+
+    // 2. Chopping non-aging private `RUBBER_TREE` (`harvests_remaining == 8 > 1`) must be blocked unless forced
+    let bad_chop = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "缺木头想砍胶树 tape:test",
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"3,2\""],
+            "do": [{ "chop": { "plot": "plt_aabbccdd08" } }],
+            "post": ["me.sleeping == false"]
+        }),
+        "farm",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(bad_chop["ok"], json!(false));
+    let chop_errs = serde_json::to_string(&bad_chop["errors"]).unwrap();
+    assert!(
+        chop_errs.contains("v1.5.1 胶树禁砍保护"),
+        "unexpected chop errors: {chop_errs}"
+    );
+
+    // Chopping aging private `RUBBER_TREE` (`harvests_remaining == 1`) is allowed
+    let ok_aging_chop = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "清理老化橡胶林 plt_aabbccdd01 tape:test",
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"3,2\""],
+            "do": [{ "chop": { "plot": "plt_aabbccdd01" } }],
+            "post": ["me.sleeping == false"]
+        }),
+        "farm",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(
+        ok_aging_chop["ok"],
+        json!(true),
+        "aging rubber chop should pass: {ok_aging_chop}"
+    );
+
+    // 3. v1.5.1 Batch mining crowding exemption (`0%` inner ring `3,2` vs `30%` outer ring `6,2`) & `crowding_hint`
+    {
+        let mut blks = app.ctx.world.blocks.write();
+        blks.insert(
+            "3,2".to_string(),
+            json!({
+                "specialty": "ORE",
+                "mining_status": {
+                    "miners_here": 4,
+                    "crowd_threshold": 2,
+                    "yield_multiplier": 0.65,
+                }
+            }),
+        );
+        blks.insert(
+            "6,2".to_string(),
+            json!({
+                "specialty": "ORE",
+                "mining_status": {
+                    "miners_here": 0,
+                    "crowd_threshold": 2,
+                    "yield_multiplier": 1.0,
+                }
+            }),
+        );
+    }
+
+    let gather_sub = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "内圈批量采矿拥挤测试 tape:test",
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"3,2\""],
+            "do": [{ "gather_batch_start": { "batch_count": 10 } }],
+            "post": ["me.sleeping == false"]
+        }),
+        "gather",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(gather_sub["ok"], json!(true), "gather submit: {gather_sub}");
+    assert_eq!(
+        gather_sub["crowding_hint"]["batch_crowding_exemption_pct"],
+        json!(0)
+    );
+    assert_eq!(
+        gather_sub["crowding_hint"]["divert_candidates"][0]["block"],
+        json!("6,2")
+    );
+    assert_eq!(
+        gather_sub["crowding_hint"]["divert_candidates"][0]["exemption_pct"],
+        json!(30)
+    );
+
+    let blk_info = app
+        .tools
+        .call(
+            &app.ctx,
+            "hub",
+            "get_block_info",
+            json!({ "block": "3,2" }),
+            "test",
+        )
+        .await;
+    assert_eq!(
+        blk_info["v151_crowding"]["batch_crowding_exemption_pct"],
+        json!(0)
+    );
+
+    // 4. v1.5.1 Expedition specs (`VOYAGE_KIT = 20 WOOD + 15 ORE + 15 SALT + 4 RUBBER + 0 FRUIT`, Tier 1 = 6 nodes, 2 boss enemies)
+    let exp_status = app
+        .tools
+        .call(
+            &app.ctx,
+            "hub",
+            "get_expedition_status",
+            json!({ "slug": target_slug }),
+            "test",
+        )
+        .await;
+    assert_eq!(
+        exp_status["v151_specs"]["voyage_kit_recipe"]["WOOD"],
+        json!(20)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["voyage_kit_recipe"]["ORE"],
+        json!(15)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["voyage_kit_recipe"]["SALT"],
+        json!(15)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["voyage_kit_recipe"]["RUBBER"],
+        json!(4)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["voyage_kit_recipe"]["FRUIT"],
+        json!(0)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["tier1_boss"]["total_nodes"],
+        json!(6)
+    );
+    assert_eq!(
+        exp_status["v151_specs"]["tier1_boss"]["boss_enemy_count"],
+        json!(2)
+    );
+
+    // 5. Same-WO `repair` (`small = -1`) simulated before `move` `max_toll` static check (`12 -> 11 <= max_toll=11`)
+    {
+        let mut rg = app.ctx.roster.write();
+        let r = rg.res.get_mut(&target_slug).unwrap();
+        r.block = Some("6,4".to_string());
+        r.equipped = vec![json!({
+            "slot": "vehicle",
+            "recipe": "large_vehicle",
+            "durability": 40,
+            "max_toll": 11,
+        })];
+    }
+    app.ctx.world.blocks.write().insert(
+        "6,4".to_string(),
+        json!({
+            "adjacent_roads": [{ "to": "6,3", "toll": 12 }]
+        }),
+    );
+
+    // Without preceding `repair`, `move` to `6,3` (`known_toll = 12 > max_toll = 11`) is blocked
+    let blocked_move = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "直接过限高路段测试 tape:test",
+            "budget": { "coins": 0, "toll": 12, "moves": 1 },
+            "pre": ["me.block == \"6,4\""],
+            "do": [{ "move": { "to": "6,3" } }],
+            "post": ["me.block == \"6,3\""]
+        }),
+        "road",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(blocked_move["ok"], json!(false));
+
+    // With preceding `repair(to="6,3", tier="small")` (`12 - 1 = 11 <= max_toll = 11`), same-WO `move` passes!
+    let repaired_move = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "同单先修路降费再通行测试 tape:test",
+            "budget": { "coins": 0, "toll": 11, "moves": 1 },
+            "pre": ["me.block == \"6,4\""],
+            "do": [
+                { "repair": { "to": "6,3", "tier": "small" } },
+                { "move": { "to": "6,3" } }
+            ],
+            "post": ["me.block == \"6,3\""]
+        }),
+        "road",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(
+        repaired_move["ok"],
+        json!(true),
+        "same-WO repair + move should pass max_toll=11: {repaired_move}"
+    );
+
+    app.shutdown();
+}

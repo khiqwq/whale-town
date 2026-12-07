@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Notify;
-use wt_protocol::{global_registry, grid_block};
+use wt_protocol::{
+    batch_mining_crowding_exemption_pct, global_registry, grid_block, BlockCoord, DEFAULT_GRID_DIM,
+};
 use wt_wo::{
     atomic_write_str, format_rel_path, lint_with_registry, normalize_raw_order, reap_stale_locks,
     Verdict, WoExecutor, WoRunResult,
@@ -153,6 +155,12 @@ pub fn item_cn(code: &str) -> &str {
         "WHALE_COFFEE" => "深烘鲸豆咖啡",
         "PUMPKIN_FEAST" => "金秋南瓜大餐",
         "WHALE_BLOSSOM_ELIXIR" => "鲸歌花御膳",
+        "WHALE_BELLY_SOUP" => "鲸胃海盐暖汤",
+        "ABYSSAL_WHALE_BANQUET" => "深海鲸歌珍馐",
+        "VOYAGE_KIT" => "远洋航行补给包",
+        "WHALE_LURE" => "安抚鲸铃",
+        "GOLDEN_LURE" => "精制鲸歌笛",
+        "SALT_MINT" => "晶盐薄荷锭",
         "NORMAL" => "普通",
         "FINE" => "优良",
         "RARE" => "珍品",
@@ -729,10 +737,19 @@ impl Engine {
         let wh_map = self.policy.warehouse_products();
         let res_opt = self.roster.get_resident(acct);
         let mut plots_by_id = HashMap::new();
+        let mut seeds_by_id = HashMap::new();
         if let Some(ref r) = res_opt {
             for p in &r.plots {
                 if let Some(pid) = p.get("plot_id").and_then(Value::as_str) {
                     plots_by_id.insert(pid.to_string(), p.clone());
+                }
+            }
+            for sd in &r.seeds {
+                if let (Some(sp), Some(crop)) = (
+                    sd.get("species_id").and_then(Value::as_str),
+                    sd.get("crop").and_then(Value::as_str),
+                ) {
+                    seeds_by_id.insert(sp.to_string(), crop.to_ascii_uppercase());
                 }
             }
         }
@@ -830,9 +847,57 @@ impl Engine {
                         }
                     }
                 }
+                "plant" => {
+                    let sp = spec.get("species").and_then(Value::as_str).unwrap_or("");
+                    let is_rubber = seeds_by_id
+                        .get(sp)
+                        .map_or(false, |c| matches!(c.as_str(), "RUBBER_TREE" | "RUBBER"));
+                    if is_rubber {
+                        let gid = spec.get("grid").and_then(Value::as_str).unwrap_or("");
+                        let valid_private = !gid.is_empty()
+                            && !gid.starts_with("starter:")
+                            && res_opt.as_ref().map_or(true, |r| {
+                                r.grids.is_empty()
+                                    || r.grids.iter().any(|g| {
+                                        g.get("grid_id").and_then(Value::as_str) == Some(gid)
+                                    })
+                            });
+                        if !valid_private {
+                            out.push(
+                                "v1.5.1 胶树护栏：公地胶树寿命减半（6/8/9 轮）且割胶再生周期 90 分钟，严禁在公地或初始格种植 RUBBER_TREE，仅限自有/授权私地 FARM 种植"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
                 "chop" => {
                     if let Some(gid) = spec.get("target").and_then(Value::as_str) {
                         check_wh(gid, "WOOD", "chop", &mut out);
+                    }
+                    let pid = spec.get("plot").and_then(Value::as_str).unwrap_or("");
+                    if let Some(p) = plots_by_id.get(pid) {
+                        let crop = p
+                            .get("crop")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_ascii_uppercase();
+                        let is_public = p.get("public").and_then(Value::as_bool).unwrap_or(false);
+                        let rem = p.get("harvests_remaining").and_then(Value::as_i64);
+                        let force_chop = why_str.contains("force_chop_rubber")
+                            || why_str.contains("清理老化")
+                            || why_str.contains("腾地");
+                        if crop == "RUBBER_TREE"
+                            && !is_public
+                            && rem.map_or(true, |n| n > 1)
+                            && !force_chop
+                        {
+                            let rem_disp = rem
+                                .map(|n| n.to_string())
+                                .unwrap_or_else(|| "多".to_string());
+                            out.push(format!(
+                                "v1.5.1 胶树禁砍保护：私地橡胶林 {pid} 尚余 {rem_disp} 轮可割胶（90 分钟/轮），非老化（剩余 >1 轮）禁止砍树换木；若确需强制腾地请在 why 中注明 force_chop_rubber"
+                            ));
+                        }
                     }
                 }
                 "cook" => {
@@ -1242,6 +1307,7 @@ impl Engine {
             let mut v_max_toll = veh.and_then(|v| v.get("max_toll")).and_then(Value::as_i64);
             let mut v_dur = veh.and_then(|v| v.get("durability")).and_then(Value::as_i64);
             let mut cur_blk = lint_rep.start_block.or_else(|| r.block.clone());
+            let mut repaired_drop: HashMap<(String, String), i64> = HashMap::new();
 
             for (step_i, s_item) in steps.iter().enumerate() {
                 let Some(sobj) = s_item.as_object() else { continue };
@@ -1254,11 +1320,32 @@ impl Engine {
                 {
                     v_max_toll = None;
                     v_dur = None;
+                } else if sv == "repair" {
+                    if let (Some(ref cb), Some(to_blk)) =
+                        (&cur_blk, sa.get("to").and_then(Value::as_str))
+                    {
+                        let drop_pts = match sa.get("tier").and_then(Value::as_str).unwrap_or("small") {
+                            "large" => 20,
+                            "medium" => 10,
+                            _ => 1,
+                        };
+                        *repaired_drop
+                            .entry((cb.clone(), to_blk.to_string()))
+                            .or_insert(0) += drop_pts;
+                        *repaired_drop
+                            .entry((to_blk.to_string(), cb.clone()))
+                            .or_insert(0) += drop_pts;
+                    }
                 } else if sv == "move" {
                     if let Some(to_blk) = sa.get("to").and_then(Value::as_str) {
                         if let (Some(mt), Some(ref cb)) = (v_max_toll, &cur_blk) {
                             if v_dur.map_or(true, |d| d > 0) {
-                                if let Some(rtoll) = self.world.known_road_toll(cb, to_blk) {
+                                if let Some(raw_toll) = self.world.known_road_toll(cb, to_blk) {
+                                    let red = repaired_drop
+                                        .get(&(cb.clone(), to_blk.to_string()))
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let rtoll = (raw_toll - red).max(0);
                                     if rtoll > mt {
                                         errors.push(format!(
                                             "第 {} 步 move：路段 {cb}→{to_blk} 已知路费 {rtoll} 超过 {acct} 装备载具限高 max_toll={mt}（服务端会报 VEHICLE_BLOCKED_BY_TOLL，请先修路或 unequip 载具）",
@@ -1478,12 +1565,117 @@ impl Engine {
             });
         }
 
-        json!({
+        let mut ret = json!({
             "ok": true,
             "wo_id": wo_id,
             "mode": cur_mode,
             "note": if cur_mode != "live" { "观察模式：只演练不执行" } else { "已排队执行" }
-        })
+        });
+        if steps.iter().any(|s| {
+            s.get("gather_batch_start").is_some()
+                || s.get("gather_start").is_some()
+                || s.get("gather").is_some()
+        }) {
+            if let Some(warn_obj) = self.build_gather_crowding_hint(&acct) {
+                if let Some(ro) = ret.as_object_mut() {
+                    ro.insert("crowding_hint".into(), warn_obj);
+                }
+            }
+        }
+        ret
+    }
+
+    fn build_gather_crowding_hint(&self, acct: &str) -> Option<Value> {
+        let r = self.roster.get_resident(acct)?;
+        let blk_str = r.block.as_deref()?;
+        let coord = BlockCoord::parse_with_dim(blk_str, DEFAULT_GRID_DIM).ok()?;
+        let ex_pct = batch_mining_crowding_exemption_pct(coord, DEFAULT_GRID_DIM);
+        let all_res = self.roster.all_residents();
+        let our_awake_here = all_res
+            .iter()
+            .filter(|x| x.status == "awake" && x.block.as_deref() == Some(blk_str))
+            .count();
+
+        let blocks = self.world.blocks.read();
+        let binfo = blocks.get(blk_str);
+        let specialty = binfo
+            .and_then(|b| b.get("specialty"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let ms = binfo.and_then(|b| b.get("mining_status"));
+        let miners_here = ms
+            .and_then(|m| m.get("miners_here"))
+            .and_then(Value::as_i64)
+            .unwrap_or(our_awake_here as i64);
+        let crowd_thr = ms
+            .and_then(|m| m.get("crowd_threshold"))
+            .and_then(Value::as_i64)
+            .unwrap_or(2);
+        let yield_mult = ms
+            .and_then(|m| m.get("yield_multiplier"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+
+        let overcrowded = (ex_pct == 0 && (miners_here > crowd_thr || yield_mult < 0.85))
+            || yield_mult < 0.75
+            || miners_here > crowd_thr + 2;
+        if !overcrowded {
+            return None;
+        }
+
+        let mut divert: Vec<Value> = Vec::new();
+        if !specialty.is_empty() {
+            for (cand_blk, cb) in blocks.iter() {
+                if cand_blk == blk_str {
+                    continue;
+                }
+                if cb.get("specialty").and_then(Value::as_str) != Some(specialty) {
+                    continue;
+                }
+                let Ok(cc) = BlockCoord::parse_with_dim(cand_blk, DEFAULT_GRID_DIM) else {
+                    continue;
+                };
+                let c_ex = batch_mining_crowding_exemption_pct(cc, DEFAULT_GRID_DIM);
+                let c_ms = cb.get("mining_status");
+                let c_miners = c_ms
+                    .and_then(|m| m.get("miners_here"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let c_mult = c_ms
+                    .and_then(|m| m.get("yield_multiplier"))
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0);
+                if c_mult >= yield_mult && c_miners < miners_here {
+                    divert.push(json!({
+                        "block": cand_blk,
+                        "exemption_pct": c_ex,
+                        "miners_here": c_miners,
+                        "yield_multiplier": c_mult,
+                    }));
+                }
+            }
+            divert.sort_by(|a, b| {
+                let ea = a.get("exemption_pct").and_then(Value::as_i64).unwrap_or(0);
+                let eb = b.get("exemption_pct").and_then(Value::as_i64).unwrap_or(0);
+                let ma = a.get("miners_here").and_then(Value::as_i64).unwrap_or(99);
+                let mb = b.get("miners_here").and_then(Value::as_i64).unwrap_or(99);
+                (eb, -ma).cmp(&(ea, -mb))
+            });
+            divert.truncate(4);
+        }
+
+        Some(json!({
+            "block": blk_str,
+            "specialty": specialty,
+            "batch_crowding_exemption_pct": ex_pct,
+            "miners_here": miners_here,
+            "crowd_threshold": crowd_thr,
+            "yield_multiplier": yield_mult,
+            "warning": format!(
+                "v1.5.1 拥挤提示：{blk_str} 批量采矿豁免仅 {ex_pct}%（内/中/外圈为 0%/15%/30%），当前在采 {miners_here} 人（阈值 {crowd_thr}，倍率 {yield_mult:.2}），建议分流至中/外圈低拥挤同特产区块"
+            ),
+            "divert_candidates": divert,
+        }))
     }
 
     pub async fn wait(&self, wo_id: &str, timeout_sec: f64) -> Option<WoRunResult> {

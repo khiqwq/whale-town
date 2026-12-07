@@ -1819,20 +1819,50 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             || after_num.contains("前面"))
             && refs.len() == 2
         {
-            if has_neg {
-                cons.push(PermConstraint::Before(refs[1], refs[0]));
+            // Distinguish subject-first (`把「X」放在「Y」前面` / `「X」在「Y」之前`)
+            // vs anchor-first (`「Y」的前面不能放「X」` / `在「Y」之前安排「X」`):
+            let ref_spans: Vec<_> = br_re.find_iter(after_num).collect();
+            let kw_pos = ["之前", "严格小于", "先于", "前面"]
+                .iter()
+                .filter_map(|kw| after_num.find(kw))
+                .min()
+                .unwrap_or(usize::MAX);
+            let anchor_first = ref_spans.len() >= 2
+                && kw_pos > ref_spans[0].start()
+                && kw_pos < ref_spans[1].start();
+            let (subj, anchor) = if anchor_first {
+                (refs[1], refs[0])
             } else {
-                cons.push(PermConstraint::Before(refs[0], refs[1]));
+                (refs[0], refs[1])
+            };
+            if has_neg {
+                cons.push(PermConstraint::Before(anchor, subj));
+            } else {
+                cons.push(PermConstraint::Before(subj, anchor));
             }
         } else if (after_num.contains("之后")
             || after_num.contains("严格大于")
             || after_num.contains("后面"))
             && refs.len() == 2
         {
-            if has_neg {
-                cons.push(PermConstraint::Before(refs[0], refs[1]));
+            let ref_spans: Vec<_> = br_re.find_iter(after_num).collect();
+            let kw_pos = ["之后", "严格大于", "后面"]
+                .iter()
+                .filter_map(|kw| after_num.find(kw))
+                .min()
+                .unwrap_or(usize::MAX);
+            let anchor_first = ref_spans.len() >= 2
+                && kw_pos > ref_spans[0].start()
+                && kw_pos < ref_spans[1].start();
+            let (subj, anchor) = if anchor_first {
+                (refs[1], refs[0])
             } else {
-                cons.push(PermConstraint::Before(refs[1], refs[0]));
+                (refs[0], refs[1])
+            };
+            if has_neg {
+                cons.push(PermConstraint::Before(subj, anchor));
+            } else {
+                cons.push(PermConstraint::Before(anchor, subj));
             }
         } else if after_num.contains("偶数") && refs.len() == 1 {
             if after_num.contains("不得") || after_num.contains("不能") {

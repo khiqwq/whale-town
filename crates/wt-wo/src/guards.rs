@@ -237,6 +237,7 @@ impl GuardRule for SeedAndFarmGuard {
                     }
                 }
                 "plant" => {
+                    let mut is_rubber_species = false;
                     if let Some(sp) = s.args.get("species").and_then(Value::as_str) {
                         match &ctx.snap.seeds {
                             None => {
@@ -249,6 +250,9 @@ impl GuardRule for SeedAndFarmGuard {
                                     .get(sp)
                                     .cloned()
                                     .unwrap_or_else(SeedSnapshot::gone_default);
+                                if matches!(entry.crop.as_deref(), Some("RUBBER_TREE" | "RUBBER")) {
+                                    is_rubber_species = true;
+                                }
                                 let have = entry.quantity
                                     + seed_delta.get(sp).copied().unwrap_or(0);
                                 let can_prop = match entry.remaining_uses {
@@ -266,7 +270,21 @@ impl GuardRule for SeedAndFarmGuard {
                         }
                     }
 
-                    if !ctx.config.allow_public_farm {
+                    // v1.5.1 guardrail: ALWAYS forbid planting RUBBER_TREE on public land or starter grids
+                    if is_rubber_species {
+                        let gid_opt = s.args.get("grid").and_then(Value::as_str);
+                        let is_private_grid = gid_opt.map_or(false, |gid| {
+                            !gid.starts_with("starter:")
+                                && ctx.snap.wh.get(gid).map_or(false, |g| {
+                                    matches!(g.relation.as_str(), "owned" | "authorized")
+                                })
+                        });
+                        if !is_private_grid {
+                            ctx.push_failure(format!(
+                                "{tag}：v1.5.1 公地胶树寿命减半（6/8/9 轮）且割胶再生周期 90 分钟，严禁在公地或初始格种植 RUBBER_TREE，请改种在自有/授权私地 FARM"
+                            ));
+                        }
+                    } else if !ctx.config.allow_public_farm {
                         if let Some(gid) = s.args.get("grid").and_then(Value::as_str) {
                             let is_private = ctx.snap.wh.get(gid).map_or(false, |g| {
                                 matches!(g.relation.as_str(), "owned" | "authorized")
@@ -683,6 +701,7 @@ impl GuardRule for MoveTollHungerGuard {
 
         let mut move_idx = 0usize;
         let mut total_toll_est: i64 = 0;
+        let mut repaired_drop: HashMap<(String, String), i64> = HashMap::new();
 
         for s in &core {
             let tag = step_tag(s);
@@ -691,6 +710,29 @@ impl GuardRule for MoveTollHungerGuard {
                     if s.args.get("slot").and_then(Value::as_str) == Some("vehicle") {
                         sim_max_toll = None;
                         sim_veh_dur = None;
+                    }
+                }
+                "repair" => {
+                    if let (Some(from_blk), Some(to_blk)) = (
+                        sim_block.as_deref(),
+                        s.args.get("to").and_then(Value::as_str),
+                    ) {
+                        let drop_pts = match s
+                            .args
+                            .get("tier")
+                            .and_then(Value::as_str)
+                            .unwrap_or("small")
+                        {
+                            "large" => 20,
+                            "medium" => 10,
+                            _ => 1,
+                        };
+                        *repaired_drop
+                            .entry((from_blk.to_string(), to_blk.to_string()))
+                            .or_insert(0) += drop_pts;
+                        *repaired_drop
+                            .entry((to_blk.to_string(), from_blk.to_string()))
+                            .or_insert(0) += drop_pts;
                     }
                 }
                 "exchange" => {
@@ -752,8 +794,16 @@ impl GuardRule for MoveTollHungerGuard {
                                     ));
                                 }
                                 Some(&t) => {
-                                    hop_toll = Some(t);
-                                    total_toll_est += t;
+                                    let red = sim_block
+                                        .as_deref()
+                                        .and_then(|fb| {
+                                            repaired_drop.get(&(fb.to_string(), to_blk.to_string()))
+                                        })
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let eff_t = (t - red).max(0);
+                                    hop_toll = Some(eff_t);
+                                    total_toll_est += eff_t;
                                 }
                             },
                         }
@@ -773,8 +823,13 @@ impl GuardRule for MoveTollHungerGuard {
                             .road_tolls
                             .get(&(from_blk.to_string(), to_blk.to_string()))
                         {
-                            hop_toll = Some(t);
-                            total_toll_est += t;
+                            let red = repaired_drop
+                                .get(&(from_blk.to_string(), to_blk.to_string()))
+                                .copied()
+                                .unwrap_or(0);
+                            let eff_t = (t - red).max(0);
+                            hop_toll = Some(eff_t);
+                            total_toll_est += eff_t;
                         }
                     }
 

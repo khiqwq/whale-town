@@ -1963,18 +1963,25 @@ async fn h_road_repair(
     let old_toll = g.road_tolls.get(&road_id).copied().unwrap_or(1);
     let new_toll = (old_toll - 1).max(0);
     g.road_tolls.insert(road_id, new_toll);
+    let sub_coins = match (
+        wt_protocol::BlockCoord::parse_with_dim(&cur_blk, 7),
+        wt_protocol::BlockCoord::parse_with_dim(&target, 7),
+    ) {
+        (Ok(a), Ok(b)) => wt_protocol::road_subsidy_per_point(a, b, 7) as i64,
+        _ => 210,
+    };
     if let Some(r) = g.residents.get_mut(&rid) {
         *r.inv.entry("ore".into()).or_insert(0) = (r.inv.get("ore").copied().unwrap_or(20) - 20).max(0);
         *r.inv.entry("wood".into()).or_insert(0) = (r.inv.get("wood").copied().unwrap_or(15) - 15).max(0);
         *r.inv.entry("salt".into()).or_insert(0) = (r.inv.get("salt").copied().unwrap_or(5) - 5).max(0);
-        r.coins += 300;
+        r.coins += sub_coins;
     }
     Json(json!({
         "ok": true,
         "from_block": cur_blk,
         "target_block": target,
         "new_toll": new_toll,
-        "subsidy_coins": 300,
+        "subsidy_coins": sub_coins,
     }))
     .into_response()
 }

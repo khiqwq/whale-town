@@ -218,14 +218,14 @@ impl ToolRegistry {
 pub fn domain_facts() -> [(&'static str, &'static str); 11] {
     [
         ("food", "饱食上限 500，清醒每分钟 -1，跨区移动 -5；<50 触发移动锁，<10 效率 10%，0 = 饿晕回 3,3。野果（FRUIT）仅作应急储备粮，日常正餐由熟食轮换 4 种不同食物做到 1.0× 吃满（ROASTED_POTATO 盐烤土豆 + FIELD_BREAD 行商麦饼 + CORN_CAKE 黄金玉米饼 + HEARTY_STEW 田园浓汤/胡萝卜番茄）。饱食 <150 就吃，目标 280~350，上限 420。挑食：最近 3 顿里重复 1~2 次同款为 0.5×，3 顿全同款为 0.4×。POTATO/CORN/WHEAT 不能生吃。"),
-        ("recipes", "T1（cook_basic，无需厨房）：ROASTED_POTATO=POTATO2+SALT1+WOOD1→2；FIELD_BREAD=WHEAT2+SALT1+WOOD1→2；CORN_CAKE=CORN2+SUGARCANE1+WOOD1→2（不耗盐）。T2（厨房+cook_advanced）：HEARTY_STEW、FRUIT_JAM_PIE、SPICED_PALATE_TEA 等（全量见 get_catalog kind=cooking）。harvest 收获全部进入 goods，播种扣独立种子库 seeds。cook 传 allow_higher=true 可混用更高品质原料。"),
-        ("seeds", "播种消耗 1 颗种子（quantity-1，永不返还）；扩繁：1 种子+5 个基础资源→2 种子。铁律：quantity<2 不许种（执行器会拦）。可用 discover（20矿+20木+20盐，0 鲸币）勘探新种；全员配齐大背包（large_backpack 实盘配方：6 ORE + 8 WOOD + 4 SALT，无需工坊，0 鲸币）；善用 v1.5.0 仓库 0 币扩容（warehouse_upgrade）与 (6,6) 远洋副本。"),
+        ("recipes", "T1（cook_basic，无需厨房）：ROASTED_POTATO=POTATO2+SALT1+WOOD1→2；FIELD_BREAD=WHEAT2+SALT1+WOOD1→2；CORN_CAKE=CORN2+SUGARCANE1+WOOD1→2（不耗盐）。T2（厨房+cook_advanced）：HEARTY_STEW=TOMATO2+CARROT2+POTATO1+SALT1+WOOD2→2（145饱食+0.5×掉饱Buff）、VOYAGER_BENTO=WHEAT2+POTATO1+CARROT1+SALT1+WOOD1→2（需1阶厨具 use_cookware=true，200饱食+移动减耗Buff）等（全量见 get_catalog kind=cooking）。harvest 收获全部进入 goods，播种扣独立种子库 seeds。cook 传 allow_higher=true 可混用更高品质原料。"),
+        ("seeds", "播种消耗 1 颗种子（quantity-1，永不返还）；扩繁：1 种子+5 个基础资源→2 种子。铁律：quantity<2 不许种（执行器会拦）。v1.5.1 橡胶树割胶周期调为 90 分钟（私地寿命 12/15/18 轮，公地减半 6/8/9 轮——严禁公地种胶，非老化私地胶树禁砍换木）。全员配齐大背包（large_backpack：6 ORE + 8 WOOD + 4 SALT，0 鲸币）；v1.5.1 远洋 T1 关底降为 2 怪（Lv.4 Boss + Lv.3），门票 VOYAGE_KIT=木20+矿15+盐15+橡胶4（0野果）；批量采矿内/中/外圈拥挤豁免收紧为 0%/15%/30%（内圈完全无豁免，采矿务必向中/外圈分流防扎堆）。"),
         ("tax", "外圈私地免税 72h，之后每块每 12h 100 币；免税到期后欠税满 48h 转失信，再 24h 宽限后强制收回。auto_pay_land_tax 必须保持 false。"),
         ("sleep", "POST /auth/offline 冻结饱食、移出地图；最短锁 600 秒；24h 最多 3 次入睡；每号每天留 1 次应急。睡着的号看不到盘口、不能下单——全员都睡时，至少留 1 个哨兵醒在 3,3 看盘。睡前饱食 ≥200。"),
         ("market", "挂单亭只能看/成交当前区块。BUY_* 挂单 = 别人求购，我方交货收钱（货必须随身）；SELL_* 挂单 = 别人卖，我方付钱（必须给 max_price）。price_coins 是整单总价。定向单（reserved_for）只有指定人能成交。我方自己的挂单不算需求证据。"),
-        ("merchants", "NPC 行商单（mrc_xxx）一律是 NPC 向我方收购货物换鲸币：须同区块、商业考核有效（3h）、货已在手；有效最低价中标，中标后 2 分钟内交货，违约禁赛 30 分钟起翻倍。重卡耐久跌至 ≤25 时必须停止远跑，返工坊用橡胶大修（overhaul 耗 24 RUBBER）。"),
+        ("merchants", "NPC 行商单（mrc_xxx）一律是 NPC 向我方收购货物换鲸币（v1.5.1 基础四材单量扩容至 21~35、橡胶 10~18）：须同区块、商业考核有效（3h）、货已在手；有效最低价中标，中标后 2 分钟内交货，违约禁赛 30 分钟起翻倍。重卡耐久跌至 ≤25 时必须停止远跑，返工坊用橡胶大修（overhaul 耗 24 RUBBER）。"),
         ("prices", "影子价：1 路费券=1 币；1 饱食≈0.1 币（自产）/0.3 币（外购）；清醒 1 小时≈60 饱食；ORE/WOOD/SALT/FRUIT ≈ 7/6/8/6 币；1 粒种子≈5 WOOD≈30 币；1 块私地 200 币/天。"),
-        ("roads", "修路补贴按距出生广场环数递减（500→300→150→50 币/点），按实际降费点数实时返还：small=20矿15木5盐（-1点）、medium=120矿90木30盐（-10点）、large=200矿150木50盐（-20点）。材料必须随身，有修路补贴（max_claimable_now>0 且 toll>0）才修。"),
+        ("roads", "修路补贴按距出生广场环数递减（v1.5.1 基准：350→210→105→35 币/点），按实际降费点数实时返还：small=20矿15木5盐（-1点）、medium=120矿90木30盐（-10点）、large=200矿150木50盐（-20点）。材料必须随身，有修路补贴（max_claimable_now>0 且 toll>0）才修。"),
         ("land", "卖地（v1.4）：首选挂单亭卖地（side=SELL_GRID、grid=本区挂单亭、target=要卖的地、price=总价）。本区块无挂单亭时才用 transfer_grid 单向过户：必须先收钱，执行器会核对转账记录。我方号之间过户不用收钱。仓库要先清空，欠税失信不能过户，保留地不卖。"),
         ("warehouse", "一产物一仓：团队仓库严格只存一种产物（具体专仓映射见每轮实况【老板授权】的一产物一仓配置），引擎会硬拦截混存。若开启橡胶满仓禁售，只有橡胶专仓存满后才允许出售 RUBBER。"),
     ]
@@ -1201,7 +1201,7 @@ fn build_road_graph(
                 .and_then(|s| s.get("max_claimable_now").or_else(|| s.get("remaining_coins")))
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
-            let per_pt = sub
+            let mut per_pt = sub
                 .and_then(|s| {
                     s.get("coins_per_point")
                         .or_else(|| s.get("coins_per_toll_point"))
@@ -1209,6 +1209,14 @@ fn build_road_graph(
                 })
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
+            if per_pt <= 0 {
+                if let (Ok(ca), Ok(cb)) = (
+                    wt_protocol::BlockCoord::parse_with_dim(&blk, 7),
+                    wt_protocol::BlockCoord::parse_with_dim(&tgt_blk, 7),
+                ) {
+                    per_pt = wt_protocol::road_subsidy_per_point(ca, cb, 7) as i64;
+                }
+            }
 
             if toll > 0 && claimable > 0 {
                 let eff_max = if per_pt > 0 {
@@ -2278,6 +2286,28 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     let upd = info.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
                     let mut out = info.as_object().cloned().unwrap_or_default();
                     out.insert("age_sec".into(), json!((now_sec() - upd).max(0.0) as i64));
+                    if let Ok(bc) = wt_protocol::BlockCoord::parse_with_dim(block, 7) {
+                        let ex_pct = wt_protocol::batch_mining_crowding_exemption_pct(bc, 7);
+                        let ring_tier = match bc.ring_from_center(7) {
+                            0 | 1 => "inner",
+                            2 => "mid",
+                            _ => "outer",
+                        };
+                        let our_awake_here = ctx
+                            .roster
+                            .all_residents()
+                            .iter()
+                            .filter(|r| r.status == "awake" && r.block.as_deref() == Some(block))
+                            .count();
+                        out.insert(
+                            "v151_crowding".into(),
+                            json!({
+                                "ring": ring_tier,
+                                "batch_crowding_exemption_pct": ex_pct,
+                                "our_awake_here": our_awake_here,
+                            }),
+                        );
+                    }
                     Value::Object(out)
                 })
             },
@@ -2915,10 +2945,33 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     let Ok(cred) = ctx.cred_store.get(&target) else {
                         return json!({"ok": false, "slug": target, "error": "缺少凭证"});
                     };
-                    let mut out = json!({"ok": true, "slug": target});
+                    let mut out = json!({
+                        "ok": true,
+                        "slug": target,
+                        "v151_specs": {
+                            "voyage_kit_recipe": {
+                                "WOOD": 20,
+                                "ORE": 15,
+                                "SALT": 15,
+                                "RUBBER": 4,
+                                "FRUIT": 0,
+                                "requires_workshop": false,
+                            },
+                            "tier1_boss": {
+                                "name": "鲸口浅滩",
+                                "total_nodes": 6,
+                                "boss_enemy_count": 2,
+                                "boss_lineup": "Lv.4 Boss + Lv.3",
+                            }
+                        }
+                    });
                     match ctx.client.get_json("/expedition/status", &cred.permanent_token, None).await {
                         Ok(st) => out["status"] = st,
-                        Err(e) => return json!({"ok": false, "slug": target, "error": format!("{} {}", e.code, e.message)}),
+                        Err(e) => {
+                            out["ok"] = json!(false);
+                            out["error"] = json!(format!("{} {}", e.code, e.message));
+                            return out;
+                        }
                     }
                     let inc_cat = args.get("include_catalog").and_then(Value::as_bool).unwrap_or(false);
                     let elem = args.get("element").and_then(Value::as_str).filter(|s| !s.is_empty());

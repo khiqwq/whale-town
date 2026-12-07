@@ -1602,6 +1602,17 @@ pub fn parse_plot_entry(pm: &Map<String, Value>) -> Map<String, Value> {
         "species".into(),
         pm.get("species_id").cloned().unwrap_or(Value::Null),
     );
+    for extra_key in [
+        "harvests_remaining",
+        "max_harvests",
+        "ready_cycles",
+        "choppable_for_wood",
+        "is_perennial",
+    ] {
+        if let Some(v) = pm.get(extra_key).filter(|v| !v.is_null()) {
+            m.insert(extra_key.into(), v.clone());
+        }
+    }
     m
 }
 

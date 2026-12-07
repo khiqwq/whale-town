@@ -2475,7 +2475,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         VerbSpec::post(
             "expedition_craft",
             "/expedition/craft",
-            "制作远洋消耗品（VOYAGE_KIT / WHALE_LURE / GOLDEN_LURE / SALT_MINT）",
+            "制作远洋消耗品（VOYAGE_KIT=木20+矿15+盐15+橡胶4 / WHALE_LURE / GOLDEN_LURE / SALT_MINT）",
         )
         .located(LocatedRule::IfGrid)
         .evidence()
@@ -2516,7 +2516,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         VerbSpec::post(
             "expedition_start",
             "/expedition/start",
-            "在远洋大港登船开启《鲸鱼的肚子里有什么》副本航程",
+            "在远洋大港登船开启《鲸鱼的肚子里有什么》副本航程（T1 关底 2 怪：Lv.4 Boss + Lv.3）",
         )
         .located(LocatedRule::Always)
         .evidence()
@@ -2665,7 +2665,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         VerbSpec::post(
             "gather_batch_start",
             "/gather/batch/start",
-            "发起批量勘探采矿（10..=60 轮打包，享拥挤豁免与自动溢出入仓）",
+            "发起批量勘探采矿（10..=60 轮打包，v1.5.1 内/中/外圈拥挤豁免 0%/15%/30% 与自动溢出入仓）",
         )
         .exam()
         .located(LocatedRule::IfGrid)

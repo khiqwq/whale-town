@@ -76,6 +76,12 @@ export const CODE_NAMES = {
   SPICED_PALATE_TEA: '清口果茶',
   VOYAGER_BENTO: '远洋便当',
   ARTISAN_ELIXIR_FEAST: '匠心盛宴',
+  WHALE_BELLY_SOUP: '鲸胃海盐暖汤',
+  ABYSSAL_WHALE_BANQUET: '深海鲸歌珍馐',
+  VOYAGE_KIT: '远洋航行补给包',
+  WHALE_LURE: '安抚鲸铃',
+  GOLDEN_LURE: '精制鲸歌笛',
+  SALT_MINT: '晶盐薄荷锭',
 
   // Quality tiers
   NORMAL: '普通',

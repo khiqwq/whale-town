@@ -641,21 +641,157 @@ impl FromStr for BlockCoord {
     }
 }
 
-/// Road subsidy per toll point reduced on a road between `a` and `b` (`v1.4` ring rules).
-/// - Direct connection to center (`Ring 0`): 500 coins/point
-/// - Inner ring (`max_ring == 1`): 300 coins/point
-/// - Mid ring (`max_ring == 2`): 150 coins/point
-/// - Outer ring (`max_ring >= 3`): 50 coins/point
+/// Road subsidy per toll point reduced on a road between `a` and `b` (`v1.5.1` ring rules).
+/// - Direct connection to center (`Ring 0`): 350 coins/point
+/// - Inner ring (`max_ring == 1`): 210 coins/point
+/// - Mid ring (`max_ring == 2`): 105 coins/point
+/// - Outer ring (`max_ring >= 3`): 35 coins/point
 pub fn road_subsidy_per_point(a: BlockCoord, b: BlockCoord, grid_dim: u8) -> u32 {
     let center = BlockCoord::center(grid_dim);
     if a == center || b == center {
-        return 500;
+        return 350;
     }
     let ring = a.ring_from_center(grid_dim).max(b.ring_from_center(grid_dim));
     match ring {
-        0 | 1 => 300,
-        2 => 150,
-        _ => 50,
+        0 | 1 => 210,
+        2 => 105,
+        _ => 35,
+    }
+}
+
+/// WhaleTown `v1.5.1` perennial rubber tree tapping regrowth interval (`90 minutes` = `5400s`).
+pub const RUBBER_REGROW_SEC: u32 = 5400;
+
+/// WhaleTown `v1.5.1` batch-mining crowding exemption percentage by ring from center:
+/// - Inner ring (`ring <= 1`, including center): `0%` (zero crowding exemption!)
+/// - Mid ring (`ring == 2`): `15%`
+/// - Outer ring (`ring >= 3`): `30%`
+pub const fn batch_mining_crowding_exemption_pct(coord: BlockCoord, grid_dim: u8) -> u8 {
+    match coord.ring_from_center(grid_dim) {
+        0 | 1 => 0,
+        2 => 15,
+        _ => 30,
+    }
+}
+
+/// WhaleTown `v1.5.1` expedition consumable crafting recipe (`POST /expedition/craft`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpeditionConsumableCost {
+    pub code: &'static str,
+    pub name_zh: &'static str,
+    pub wood: u32,
+    pub ore: u32,
+    pub salt: u32,
+    pub fruit: u32,
+    pub rubber: u32,
+    pub flower_choice_qty: u32,
+    pub requires_workshop: bool,
+}
+
+pub const EXPEDITION_RECIPES: &[ExpeditionConsumableCost] = &[
+    ExpeditionConsumableCost {
+        code: "VOYAGE_KIT",
+        name_zh: "远洋航行补给包",
+        wood: 20,
+        ore: 15,
+        salt: 15,
+        fruit: 0,
+        rubber: 4,
+        flower_choice_qty: 0,
+        requires_workshop: false,
+    },
+    ExpeditionConsumableCost {
+        code: "WHALE_LURE",
+        name_zh: "安抚鲸铃",
+        wood: 15,
+        ore: 20,
+        salt: 15,
+        fruit: 0,
+        rubber: 3,
+        flower_choice_qty: 0,
+        requires_workshop: true,
+    },
+    ExpeditionConsumableCost {
+        code: "GOLDEN_LURE",
+        name_zh: "精制鲸歌笛",
+        wood: 30,
+        ore: 40,
+        salt: 30,
+        fruit: 0,
+        rubber: 6,
+        flower_choice_qty: 1,
+        requires_workshop: true,
+    },
+    ExpeditionConsumableCost {
+        code: "SALT_MINT",
+        name_zh: "晶盐薄荷锭",
+        wood: 4,
+        ore: 0,
+        salt: 8,
+        fruit: 6,
+        rubber: 0,
+        flower_choice_qty: 0,
+        requires_workshop: false,
+    },
+];
+
+pub fn lookup_expedition_recipe(code: &str) -> Option<&'static ExpeditionConsumableCost> {
+    let norm = code.trim().to_ascii_uppercase();
+    EXPEDITION_RECIPES.iter().find(|r| r.code == norm)
+}
+
+/// WhaleTown `v1.5.1` expedition dungeon tier specification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExpeditionTierSpec {
+    pub tier: u8,
+    pub name_zh: &'static str,
+    pub total_nodes: u8,
+    pub boss_enemy_count: u8,
+    pub boss_lineup: &'static str,
+    pub first_clear_coins: u32,
+    pub clear_crystals: u8,
+    pub max_claim_wilds: u8,
+}
+
+pub const EXPEDITION_TIERS: &[ExpeditionTierSpec] = &[
+    ExpeditionTierSpec {
+        tier: 1,
+        name_zh: "鲸口浅滩",
+        total_nodes: 6,
+        boss_enemy_count: 2,
+        boss_lineup: "Lv.4 Boss + Lv.3",
+        first_clear_coins: 100,
+        clear_crystals: 1,
+        max_claim_wilds: 1,
+    },
+    ExpeditionTierSpec {
+        tier: 2,
+        name_zh: "鲸胃迷宫",
+        total_nodes: 9,
+        boss_enemy_count: 3,
+        boss_lineup: "Tier 2 Boss 编队",
+        first_clear_coins: 300,
+        clear_crystals: 2,
+        max_claim_wilds: 2,
+    },
+    ExpeditionTierSpec {
+        tier: 3,
+        name_zh: "深渊心腔",
+        total_nodes: 12,
+        boss_enemy_count: 3,
+        boss_lineup: "Tier 3 深渊 Boss 编队",
+        first_clear_coins: 800,
+        clear_crystals: 4,
+        max_claim_wilds: 2,
+    },
+];
+
+pub const fn lookup_expedition_tier(tier: u8) -> Option<&'static ExpeditionTierSpec> {
+    match tier {
+        1 => Some(&EXPEDITION_TIERS[0]),
+        2 => Some(&EXPEDITION_TIERS[1]),
+        3 => Some(&EXPEDITION_TIERS[2]),
+        _ => None,
     }
 }
 
@@ -832,19 +968,32 @@ mod tests {
 
         assert_eq!(
             road_subsidy_per_point(BlockCoord::new(3, 3), BlockCoord::new(3, 2), 7),
-            500
+            350
         );
         assert_eq!(
             road_subsidy_per_point(BlockCoord::new(2, 2), BlockCoord::new(3, 2), 7),
-            300
+            210
         );
         assert_eq!(
             road_subsidy_per_point(BlockCoord::new(1, 1), BlockCoord::new(2, 1), 7),
-            150
+            105
         );
         assert_eq!(
             road_subsidy_per_point(BlockCoord::new(0, 0), BlockCoord::new(0, 1), 7),
-            50
+            35
         );
+
+        // v1.5.1 batch mining crowding exemption (0% inner / 15% mid / 30% outer)
+        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(3, 3), 7), 0);
+        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(2, 2), 7), 0);
+        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(1, 2), 7), 15);
+        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(6, 4), 7), 30);
+
+        // v1.5.1 VOYAGE_KIT = 20 WOOD + 15 ORE + 15 SALT + 4 RUBBER (0 FRUIT) & T1 Boss 2 enemies
+        let vk = lookup_expedition_recipe("VOYAGE_KIT").unwrap();
+        assert_eq!((vk.wood, vk.ore, vk.salt, vk.rubber, vk.fruit), (20, 15, 15, 4, 0));
+        let t1 = lookup_expedition_tier(1).unwrap();
+        assert_eq!(t1.boss_enemy_count, 2);
+        assert_eq!(t1.total_nodes, 6);
     }
 }
