@@ -600,5 +600,28 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
     );
     assert_eq!(unequip_dry_move["dry_run"], json!(true));
 
+    // 7. `get_catalog(kind="recipes")` & `get_catalog(kind="expedition")` expose `VOYAGE_KIT` (20 WOOD + 15 ORE + 15 SALT + 4 RUBBER + 0 FRUIT)
+    let cat_rec = app
+        .tools
+        .call(
+            &app.ctx,
+            "shop",
+            "get_catalog",
+            json!({ "kind": "recipes" }),
+            "test",
+        )
+        .await;
+    let exp_arr = cat_rec["expedition"]
+        .as_array()
+        .expect("get_catalog(kind=recipes) includes expedition consumables");
+    let vk = exp_arr
+        .iter()
+        .find(|x| x.get("code").and_then(Value::as_str) == Some("VOYAGE_KIT"))
+        .expect("VOYAGE_KIT present in catalog");
+    assert_eq!(vk["craft_verb"], json!("expedition_craft"));
+    assert_eq!(vk["cost"]["WOOD"], json!(20));
+    assert_eq!(vk["cost"]["RUBBER"], json!(4));
+    assert_eq!(vk["cost"]["FRUIT"], json!(0));
+
     app.shutdown();
 }

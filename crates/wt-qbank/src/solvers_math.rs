@@ -1460,46 +1460,55 @@ fn solve_step_ceiling_fee(body: &str) -> Option<String> {
     // 1. Parking fee (`首小时收费 F 元，超过 1 小时后每半小时收费 P 元...停车 H 小时 M 分钟`)
     if body.contains("停车") && body.contains("首小时") {
         let first_re = Regex::new(r"首小时收费\s*(\d+(?:\.\d+)?)").unwrap();
-        let half_re = Regex::new(r"每半小时收费\s*(\d+(?:\.\d+)?)").unwrap();
-        let dur_re = Regex::new(r"停车\s*(\d+)\s*小时(?:\s*(\d+)\s*分)?").unwrap();
-        if let (Some(fc), Some(hc), Some(dc)) = (
-            first_re.captures(body),
-            half_re.captures(body),
-            dur_re.captures(body),
-        ) {
-            let first = fc.get(1)?.as_str().parse::<f64>().ok()?;
-            let per_half = hc.get(1)?.as_str().parse::<f64>().ok()?;
-            let hrs = dc.get(1)?.as_str().parse::<f64>().ok()?;
-            let mins = dc
-                .get(2)
-                .and_then(|m| m.as_str().parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let total_mins = hrs * 60.0 + mins;
-            let extra = (total_mins - 60.0).max(0.0);
-            let cost = first + (extra / 30.0).ceil() * per_half;
-            return Some(format_number(cost));
+        let half_re = Regex::new(r"每半小时(?:收费|加收)\s*(\d+(?:\.\d+)?)").unwrap();
+        let dur_re =
+            Regex::new(r"停车\s*(\d+(?:\.\d+)?)\s*小时(?:\s*(\d+(?:\.\d+)?)\s*分(?:钟)?)?").unwrap();
+        if let (Some(fc), Some(hc)) = (first_re.captures(body), half_re.captures(body)) {
+            let tail = &body[hc.get(0)?.end()..];
+            if let Some(dc) = dur_re.captures_iter(tail).last() {
+                let first = fc.get(1)?.as_str().parse::<f64>().ok()?;
+                let per_half = hc.get(1)?.as_str().parse::<f64>().ok()?;
+                let hrs = dc.get(1)?.as_str().parse::<f64>().ok()?;
+                let mins = dc
+                    .get(2)
+                    .and_then(|m| m.as_str().parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let total_mins = hrs * 60.0 + mins;
+                let extra = (total_mins - 60.0).max(0.0);
+                let cost = first + (extra / 30.0).ceil() * per_half;
+                return Some(format_number(cost));
+            }
         }
     }
 
     // 2. Express shipping (`首重 B 千克以内收费 F 元，超过部分每增加 S 千克加收 P 元...重 W 千克`)
+    // NOTE: Must search AFTER `step_re` so `"首重1千克"` / `"续重1千克"` never shadows `"重4.2千克"`!
     if body.contains("首重") {
-        let base_re = Regex::new(r"首重\s*(\d+(?:\.\d+)?)\s*千克[^0-9\n]{0,8}?(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
-        let step_re = Regex::new(r"每(?:增加|续重)?\s*(\d+(?:\.\d+)?)\s*千克加收\s*(\d+(?:\.\d+)?)").unwrap();
-        let w_re = Regex::new(r"(?:包裹|货物)?重\s*(\d+(?:\.\d+)?)\s*千克").unwrap();
-        if let (Some(bc), Some(sc), Some(wc)) = (
-            base_re.captures(body),
-            step_re.captures(body),
-            w_re.captures(body),
-        ) {
-            let base_kg = bc.get(1)?.as_str().parse::<f64>().ok()?;
-            let first_fee = bc.get(2)?.as_str().parse::<f64>().ok()?;
-            let step_kg = sc.get(1)?.as_str().parse::<f64>().ok()?;
-            let step_fee = sc.get(2)?.as_str().parse::<f64>().ok()?;
-            let w = wc.get(1)?.as_str().parse::<f64>().ok()?;
-            if step_kg > 0.0 {
-                let extra = (w - base_kg).max(0.0);
-                let cost = first_fee + (extra / step_kg).ceil() * step_fee;
-                return Some(format_number(cost));
+        let base_re = Regex::new(
+            r"首重\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)[^0-9\n]{0,10}?(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)",
+        )
+        .unwrap();
+        let step_re = Regex::new(
+            r"每(?:增加|续重)?\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)(?:加收|收费)\s*(\d+(?:\.\d+)?)",
+        )
+        .unwrap();
+        let w_re = Regex::new(
+            r"(?:包裹|货物|快件|邮件|重|重量(?:为)?)\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)",
+        )
+        .unwrap();
+        if let (Some(bc), Some(sc)) = (base_re.captures(body), step_re.captures(body)) {
+            let tail = &body[sc.get(0)?.end()..];
+            if let Some(wc) = w_re.captures_iter(tail).last() {
+                let base_kg = bc.get(1)?.as_str().parse::<f64>().ok()?;
+                let first_fee = bc.get(2)?.as_str().parse::<f64>().ok()?;
+                let step_kg = sc.get(1)?.as_str().parse::<f64>().ok()?;
+                let step_fee = sc.get(2)?.as_str().parse::<f64>().ok()?;
+                let w = wc.get(1)?.as_str().parse::<f64>().ok()?;
+                if step_kg > 0.0 {
+                    let extra = (w - base_kg).max(0.0);
+                    let cost = first_fee + (extra / step_kg).ceil() * step_fee;
+                    return Some(format_number(cost));
+                }
             }
         }
     }
@@ -1511,20 +1520,21 @@ fn solve_step_ceiling_fee(body: &str) -> Option<String> {
         )
         .unwrap();
         let step_re =
-            Regex::new(r"每公里加收\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
-        let dist_re =
-            Regex::new(r"(?:距离|行驶了?|传送距离)\s*(\d+(?:\.\d+)?)\s*公里").unwrap();
-        if let (Some(bc), Some(sc), Some(dc)) = (
-            base_re.captures(body),
-            step_re.captures(body),
-            dist_re.captures(body),
-        ) {
-            let first_fee = bc.get(1)?.as_str().parse::<f64>().ok()?;
-            let base_km = bc.get(2)?.as_str().parse::<f64>().ok()?;
-            let per_km = sc.get(1)?.as_str().parse::<f64>().ok()?;
-            let dist = dc.get(1)?.as_str().parse::<f64>().ok()?;
-            let extra = (dist - base_km).max(0.0).ceil();
-            return Some(format_number(first_fee + extra * per_km));
+            Regex::new(r"每公里(?:加收|收费)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
+        let dist_re = Regex::new(
+            r"(?:距离|行驶了?|传送距离|路程(?:为)?|全程|乘车)\s*(\d+(?:\.\d+)?)\s*公里",
+        )
+        .unwrap();
+        if let (Some(bc), Some(sc)) = (base_re.captures(body), step_re.captures(body)) {
+            let tail = &body[sc.get(0)?.end()..];
+            if let Some(dc) = dist_re.captures_iter(tail).last() {
+                let first_fee = bc.get(1)?.as_str().parse::<f64>().ok()?;
+                let base_km = bc.get(2)?.as_str().parse::<f64>().ok()?;
+                let per_km = sc.get(1)?.as_str().parse::<f64>().ok()?;
+                let dist = dc.get(1)?.as_str().parse::<f64>().ok()?;
+                let extra = (dist - base_km).max(0.0).ceil();
+                return Some(format_number(first_fee + extra * per_km));
+            }
         }
     }
 

@@ -2422,10 +2422,10 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
         // 10. get_catalog
         mk_tool(
             "get_catalog",
-            "查看游戏官方配方表（recipes）、烹饪菜谱（cooking）、作物图鉴（agriculture）与技能树（skills）。",
+            "查看游戏官方配方表（recipes）、远洋消耗品与副本（expedition：含 VOYAGE_KIT/WHALE_LURE/GOLDEN_LURE）、烹饪菜谱（cooking）、作物图鉴（agriculture）与技能树（skills）。",
             schema_obj(
                 json!({
-                    "kind": {"type": "string", "enum": ["recipes", "cooking", "agriculture", "skills", "all"]},
+                    "kind": {"type": "string", "enum": ["recipes", "expedition", "cooking", "agriculture", "skills", "all"]},
                     "category": {"type": "string"}
                 }),
                 &[],
@@ -2444,10 +2444,43 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         let mut cooking = json!([]);
                         let mut agriculture = json!([]);
                         let mut skills = json!([]);
+                        let mut expedition: Vec<Value> = wt_protocol::EXPEDITION_RECIPES
+                            .iter()
+                            .map(|er| {
+                                json!({
+                                    "code": er.code,
+                                    "name": er.name_zh,
+                                    "craft_verb": "expedition_craft",
+                                    "requires_workshop": er.requires_workshop,
+                                    "cost": {
+                                        "WOOD": er.wood,
+                                        "ORE": er.ore,
+                                        "SALT": er.salt,
+                                        "RUBBER": er.rubber,
+                                        "FRUIT": er.fruit,
+                                        "flower_choice_qty": er.flower_choice_qty,
+                                    }
+                                })
+                            })
+                            .collect();
                         if let Some(probe) = pick_query_slug(ctx, lane, &json!({})) {
                             if let Ok(cred) = ctx.cred_store.get(&probe) {
                                 if let Ok(r) = ctx.client.get_json("/recipes", &cred.permanent_token, None).await {
                                     recipes = r.get("recipes").cloned().unwrap_or(r);
+                                }
+                                if let Ok(ec) = ctx.client.get_json("/expedition/catalog", &cred.permanent_token, None).await {
+                                    if let Some(cr) = ec.get("consumable_recipes").and_then(Value::as_array) {
+                                        if !cr.is_empty() {
+                                            expedition = cr
+                                                .iter()
+                                                .map(|item| {
+                                                    let mut obj = item.as_object().cloned().unwrap_or_default();
+                                                    obj.insert("craft_verb".into(), json!("expedition_craft"));
+                                                    Value::Object(obj)
+                                                })
+                                                .collect();
+                                        }
+                                    }
                                 }
                                 if let Ok(c) = ctx.client.get_json("/cook/catalog", &cred.permanent_token, None).await {
                                     cooking = c.get("items").cloned().unwrap_or_else(|| json!([]));
@@ -2482,6 +2515,7 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         }
                         let built = json!({
                             "recipes": recipes,
+                            "expedition": expedition,
                             "cooking": cooking,
                             "agriculture": agriculture,
                             "skills": skills,
@@ -2493,8 +2527,11 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     let kind = args.get("kind").and_then(Value::as_str).unwrap_or("all");
                     let cat_low = args.get("category").and_then(Value::as_str).unwrap_or("").trim().to_ascii_lowercase();
                     let mut out = Map::new();
-                    for sec in ["recipes", "cooking", "agriculture", "skills"] {
-                        if kind == "all" || kind == sec {
+                    for sec in ["recipes", "expedition", "cooking", "agriculture", "skills"] {
+                        let include = kind == "all"
+                            || kind == sec
+                            || (kind == "recipes" && sec == "expedition");
+                        if include {
                             let mut items = doc.get(sec).cloned().unwrap_or_else(|| json!([]));
                             if !cat_low.is_empty() {
                                 if let Some(arr) = items.as_array_mut() {

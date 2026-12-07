@@ -714,6 +714,37 @@ impl McpServer {
                         .map(|t| t.name().to_string())
                         .collect::<Vec<_>>()),
                 );
+                obj.insert(
+                    "quick_reference".into(),
+                    json!({
+                        "submit_work_order": {
+                            "required": ["acct", "why", "budget", "pre", "do", "post"],
+                            "optional": ["wait_sec", "dry_run", "deadline_min"],
+                            "example": {
+                                "acct": "my01",
+                                "why": "交 lst_xxx / mrc_xxx / tape:plan",
+                                "budget": {"coins": 0, "toll": 0, "moves": 0},
+                                "pre": ["me.block == \"3,3\""],
+                                "do": [{"eat": {"food": "FIELD_BREAD", "qty": 1}}],
+                                "post": ["delta(me.hunger) > 0"],
+                                "wait_sec": 15,
+                                "dry_run": false
+                            }
+                        },
+                        "auto_exam": {
+                            "required": ["acct", "kind"],
+                            "kinds": ["gather", "merchant", "skill"],
+                            "optional": {"difficulty": "normal|hard", "skill_id": "cook_basic|cook_advanced|...", "src": "A:X,Y:gx,gy", "submit_crops": ["POTATO"]}
+                        },
+                        "common_verb_params": {
+                            "eat": {"food": "FRUIT|ROASTED_POTATO|FIELD_BREAD|CORN_CAKE|HEARTY_STEW|VOYAGER_BENTO", "tier": "NORMAL|FINE|RARE", "qty": 1, "src": "optional warehouse grid"},
+                            "fill": {"listing": "lst_xxx", "max_price": 100, "min_price": 0, "expected_qty": 10},
+                            "gather_batch_start": {"batch_count": "10..=60", "difficulty": "normal|hard"},
+                            "expedition_craft": {"recipe": "VOYAGE_KIT|WHALE_LURE|GOLDEN_LURE", "qty": 1, "flower": "LAVENDER|TULIP|ROSE", "src": "optional warehouse grid"},
+                            "unequip": {"slot": "vehicle|backpack|farm_tool|cookware|outfit"}
+                        }
+                    }),
+                );
             }
         }
         res

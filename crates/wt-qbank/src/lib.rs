@@ -496,6 +496,11 @@ mod tests {
         // 130 mins -> extra 70 mins -> ceil(70/30)=3 -> 5 + 3*2 = 11
         assert_eq!(solve_tiered_fee(parking).as_deref(), Some("11"));
 
+        // Live express parcel bug (`首重1千克` must NOT shadow `重4.2千克`!)
+        let express_live = "某快递公司计费规则：首重1千克以内收费10元，超过1千克的部分，每增加1千克加收4元不足1千克按1千克计算。一件重4.2千克的包裹，运费应该是多少元？";
+        assert_eq!(solve_tiered_fee(express_live).as_deref(), Some("26"));
+        assert_eq!(solve(express_live).as_deref(), Some("26"));
+
         let bulk = "铁匠铺批发铁矿每斤 10 金币，满 20 斤以上部分打八折，工坊采购了 35 斤铁矿，共需多少金币？";
         // 20*10 + 15*8 = 320
         assert_eq!(solve_tiered_fee(bulk).as_deref(), Some("320"));
