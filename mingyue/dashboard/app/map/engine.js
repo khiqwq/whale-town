@@ -954,7 +954,7 @@ export class ArchipelagoEngine {
     this.requestRedraw();
   }
 
-  focusBlock(blockId, zoomIn = true) {
+  focusBlock(blockId, zoomIn = true, { notify = false } = {}) {
     const blk = this.world?.blocks[blockId];
     if (!blk) return false;
     this.followActorId = null;
@@ -972,11 +972,11 @@ export class ArchipelagoEngine {
     this.clampCameraTarget();
     this.bumpInteractive(340);
     this.requestRedraw();
-    this.callbacks.onSelectBlock?.(blockId);
+    if (notify) this.callbacks.onSelectBlock?.(blockId);
     return true;
   }
 
-  focusVillager(actorId, follow = true) {
+  focusVillager(actorId, follow = true, { notify = false } = {}) {
     let v = this.villagers.get(actorId);
     if (!v) {
       const res = store.residents.get(actorId);
@@ -994,7 +994,7 @@ export class ArchipelagoEngine {
     this.clampCameraTarget();
     this.bumpInteractive(340);
     this.requestRedraw();
-    this.callbacks.onSelectActor?.(actorId);
+    if (notify) this.callbacks.onSelectActor?.(actorId);
     return true;
   }
 
@@ -1288,7 +1288,7 @@ export class ArchipelagoEngine {
       const rect = c.getBoundingClientRect();
       const [wx, wy] = this.screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
       const bid = locateBlockAtWorldPx(this.world, wx, wy);
-      if (bid) this.focusBlock(bid, true);
+      if (bid) this.focusBlock(bid, true, { notify: true });
     });
 
     window.addEventListener('resize', () => {

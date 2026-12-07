@@ -573,16 +573,25 @@ export function initWorkbenchShell(engine) {
     flushWorkspaceRender(changed);
   }
 
+  let openingDossier = false;
   function openResidentDossier(slug) {
-    if (!slug) return;
-    uiState.dossierSlug = slug;
-    uiState.openDmKey = null;
-    fetchResidentDossier(slug).catch(() => {});
-    fetchResidentInbox(slug).catch(() => {});
-    switchView('fleet', { ensureVisible: true });
-    if (uiState.workspaceMode !== 'board') {
-      const v = engine.findTeamVillager(slug);
-      if (v) engine.focusVillager(v.id, true);
+    if (!slug || openingDossier) return;
+    openingDossier = true;
+    try {
+      const alreadyOpen = uiState.view === 'fleet' && uiState.dossierSlug === slug;
+      uiState.dossierSlug = slug;
+      if (!alreadyOpen) {
+        uiState.openDmKey = null;
+        fetchResidentDossier(slug).catch(() => {});
+        fetchResidentInbox(slug).catch(() => {});
+      }
+      switchView('fleet', { ensureVisible: true });
+      if (uiState.workspaceMode !== 'board') {
+        const v = engine.findTeamVillager(slug);
+        if (v) engine.focusVillager(v.id, true, { notify: false });
+      }
+    } finally {
+      openingDossier = false;
     }
   }
 

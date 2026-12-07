@@ -196,24 +196,30 @@ function morphChildList(parentEl, nextParentEl) {
   }
 }
 
+const patchingContainers = new WeakSet();
+
 export function patchContainer(container, html, { resetScroll = false } = {}) {
-  if (!container) return;
+  if (!container || patchingContainers.has(container)) return;
+  patchingContainers.add(container);
+  try {
+    // Snapshot any currently open <details data-fold> in live DOM before patching
+    for (const det of container.querySelectorAll('details[data-fold]')) {
+      if (det.open) foldMemory.set(det.dataset.fold, true);
+    }
 
-  // Snapshot any currently open <details data-fold> in live DOM before patching
-  for (const det of container.querySelectorAll('details[data-fold]')) {
-    if (det.open) foldMemory.set(det.dataset.fold, true);
+    const prevScrollTop = container.scrollTop;
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+
+    for (const det of tpl.content.querySelectorAll('details[data-fold]')) {
+      if (foldMemory.get(det.dataset.fold)) det.setAttribute('open', '');
+    }
+
+    morphChildList(container, tpl.content);
+    container.scrollTop = resetScroll ? 0 : prevScrollTop;
+  } finally {
+    patchingContainers.delete(container);
   }
-
-  const prevScrollTop = container.scrollTop;
-  const tpl = document.createElement('template');
-  tpl.innerHTML = html;
-
-  for (const det of tpl.content.querySelectorAll('details[data-fold]')) {
-    if (foldMemory.get(det.dataset.fold)) det.setAttribute('open', '');
-  }
-
-  morphChildList(container, tpl.content);
-  container.scrollTop = resetScroll ? 0 : prevScrollTop;
 }
 
 export function refreshRelativeTimestamps(rootEl) {
