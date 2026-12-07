@@ -271,6 +271,7 @@ pub struct PendingWoMeta {
     pub bid_orders: Vec<String>,
     pub running: bool,
     pub cancelled: bool,
+    pub force_dry: bool,
     pub prio: i32,
     pub seq: u64,
 }
@@ -1046,6 +1047,10 @@ impl Engine {
         prio: Option<i32>,
     ) -> Value {
         let mut errors: Vec<String> = Vec::new();
+        let force_dry = spec
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let normalized_raw = normalize_raw_order(spec);
         let spec_obj = normalized_raw.as_object();
 
@@ -1316,10 +1321,32 @@ impl Engine {
                 }
                 let (sv, sa) = sobj.iter().next().expect("len == 1");
                 if sv == "unequip"
-                    && sa.get("slot").and_then(Value::as_str) == Some("vehicle")
+                    && sa
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .map_or(false, |sl| sl.eq_ignore_ascii_case("vehicle"))
                 {
                     v_max_toll = None;
                     v_dur = None;
+                } else if sv == "equip" {
+                    if let Some(iid) = sa
+                        .get("item")
+                        .or_else(|| sa.get("item_id"))
+                        .and_then(Value::as_str)
+                    {
+                        if let Some(it) = r
+                            .items
+                            .iter()
+                            .find(|x| x.get("item_id").and_then(Value::as_str) == Some(iid))
+                        {
+                            let slot = it.get("slot").and_then(Value::as_str).unwrap_or("");
+                            let rec = it.get("recipe").and_then(Value::as_str).unwrap_or("");
+                            if slot.eq_ignore_ascii_case("vehicle") || rec.ends_with("_vehicle") {
+                                v_max_toll = it.get("max_toll").and_then(Value::as_i64);
+                                v_dur = it.get("durability").and_then(Value::as_i64);
+                            }
+                        }
+                    }
                 } else if sv == "repair" {
                     if let (Some(ref cb), Some(to_blk)) =
                         (&cur_blk, sa.get("to").and_then(Value::as_str))
@@ -1417,7 +1444,7 @@ impl Engine {
                     }
                 }
             }
-            if errors.is_empty() && coins > 0 && !routine && !pure_internal {
+            if errors.is_empty() && !force_dry && coins > 0 && !routine && !pure_internal {
                 let used_today = g.spent.get(&budget_key).copied().unwrap_or(0);
                 if used_today + coins > cap {
                     errors.push(format!(
@@ -1500,6 +1527,7 @@ impl Engine {
             bid_orders: bid_orders.clone(),
             running: false,
             cancelled: false,
+            force_dry,
             prio: eff_prio,
             seq,
         };
@@ -1547,13 +1575,14 @@ impl Engine {
 
         self.roster.inc_queued(&acct);
         let cur_mode = self.mode();
+        let eff_dry = force_dry || cur_mode != "live";
         self.bus.emit(
             "wo.proposed",
             format!("下工单 · {text_label}"),
             Some(lane),
             Some(by),
             Some(&acct),
-            Some(json!({"wo_id": wo_id, "order": order, "mode": cur_mode})),
+            Some(json!({"wo_id": wo_id, "order": order, "mode": cur_mode, "dry_run": eff_dry})),
         );
         self.dirty.bump_state();
 
@@ -1569,7 +1598,14 @@ impl Engine {
             "ok": true,
             "wo_id": wo_id,
             "mode": cur_mode,
-            "note": if cur_mode != "live" { "观察模式：只演练不执行" } else { "已排队执行" }
+            "dry_run": eff_dry,
+            "note": if force_dry {
+                "单张演练工单（dry_run=true）：只核验不执行"
+            } else if cur_mode != "live" {
+                "观察模式：只演练不执行"
+            } else {
+                "已排队执行"
+            }
         });
         if steps.iter().any(|s| {
             s.get("gather_batch_start").is_some()
@@ -1771,7 +1807,7 @@ impl Engine {
                 continue;
             }
 
-            let dry = self.mode() != "live";
+            let dry = meta.force_dry || self.mode() != "live";
             self.roster.op_start(
                 &acct,
                 json!({
@@ -1968,7 +2004,7 @@ impl Engine {
                     }
                 }
             }
-            if self.mode() == "live" {
+            if self.mode() == "live" && !meta.force_dry {
                 self.world
                     .ingest_receipt_steps(&meta.acct, &cur_blk, &rc.steps);
                 if let Some(ref ntc) = rc.system_notice {

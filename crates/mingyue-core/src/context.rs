@@ -742,7 +742,7 @@ impl HubContext {
 
         let mut listings = Vec::new();
         let mut total_listings: Option<u64> = None;
-        for page in 0..3 {
+        for page in 0..12 {
             let offset_str = (page * 100).to_string();
             let q = [
                 ("limit", "100"),
@@ -851,16 +851,25 @@ impl HubContext {
             })
             .cloned()
             .collect();
-        let mut kept: Vec<Value> = compacted.iter().take(250).cloned().collect();
+        // Always pin ALL `our_listings` at the very top so large central hubs (`3,3` 900+ listings)
+        // never truncate our team's active orders, then append up to 250 external listings!
+        let mut kept: Vec<Value> = ours_ls.clone();
         let mut kept_ids: HashSet<String> = kept
             .iter()
             .filter_map(|x| x.get("id").and_then(Value::as_str).map(str::to_string))
             .collect();
-        for x in &ours_ls {
-            if let Some(id) = x.get("id").and_then(Value::as_str) {
-                if kept_ids.insert(id.to_string()) {
-                    kept.push(x.clone());
-                }
+        let mut ext_added = 0usize;
+        for x in &compacted {
+            if ext_added >= 250 {
+                break;
+            }
+            let is_new = x
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or(true, |id| kept_ids.insert(id.to_string()));
+            if is_new {
+                kept.push(x.clone());
+                ext_added += 1;
             }
         }
 

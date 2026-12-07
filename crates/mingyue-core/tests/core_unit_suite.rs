@@ -572,5 +572,33 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
         "same-WO repair + move should pass max_toll=11: {repaired_move}"
     );
 
+    // 6. Same-WO `unequip(slot="VEHICLE")` + `move` across `toll=12 > max_toll=11` passes static check,
+    //    AND `"dry_run": true` forces per-WO dry-run even when engine mode is `"live"`!
+    app.ctx.engine.set_mode("live");
+    let unequip_dry_move = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "同单卸车徒步过限高路段且强制单张演练 tape:test",
+            "dry_run": true,
+            "budget": { "coins": 0, "toll": 12, "moves": 1 },
+            "pre": ["me.block == \"6,4\""],
+            "do": [
+                { "unequip": { "slot": "vehicle" } },
+                { "move": { "to": "6,3" } }
+            ],
+            "post": ["me.block == \"6,3\""]
+        }),
+        "road",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(
+        unequip_dry_move["ok"],
+        json!(true),
+        "unequip + move with dry_run=true should pass: {unequip_dry_move}"
+    );
+    assert_eq!(unequip_dry_move["dry_run"], json!(true));
+
     app.shutdown();
 }

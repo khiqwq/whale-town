@@ -77,7 +77,7 @@ export function renderSettingsView(uiState) {
         <div class="row-between">
           <div class="row-wrap">
             <b>📦 当前运行形态：${isAndroidNativeApk() ? 'Android 原生保活客户端' : rt.loose_mode ? '散装目录模式（🌟 官方最推荐）' : '单文件独立便携模式'}</b>
-            <span class="badge gold">Rust Core v${esc(rt.version || '2.0.1')} · ${esc(rt.os || '')}/${esc(rt.arch || '')}</span>
+            <span class="badge gold">Rust Core v${esc(rt.version || '2.0.2')} · ${esc(rt.os || '')}/${esc(rt.arch || '')}</span>
           </div>
           <div class="row-inline">
             ${!isAndroidNativeApk() ? `

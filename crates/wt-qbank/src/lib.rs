@@ -791,5 +791,22 @@ mod tests {
 
         let p_anchor_first = p_my81.replace("不允许把「子」放在「巳」的后面", "「巳」的后面不能放「子」");
         assert_eq!(solve(&p_anchor_first).as_deref(), Some("子,巳,寅,丑,辰,卯"));
+
+        // Live `gch_8880a08536` (`WO-1207-buy-2698286`): `「丑」的编号必须严格小于「巳」` must keep `丑 < 巳`!
+        let p_strict_lt = "【高产双题勘探 · 第 1/2 题】两道难题全部答对才可收获 30 单位原料（任一题答错将触发 45 秒重罚冷却）：\n商会审计官将现场核查鲸鲸广场的最终排位表。现需将 6 个货箱（子、丑、寅、卯、辰、巳）一一排入从 1 号到 6 号仓格（由左到右），每个仓格恰好放 1 个，且必须同时满足以下全部约束：\n1) 「丑」的编号必须严格小于「巳」；\n2) 「辰」与「卯」所在的仓格编号之差必须恰好为 1；\n3) 「子」和「辰」中间至少要隔开 1 个仓格；\n4) 「辰」必须位于「巳」与「丑」之间（谁在前谁在后不限，也不要求紧邻）；\n5) 从「寅」数到「辰」，两者中间不多不少正好隔开 2 位；\n6) 「辰」与「寅」分居「子」的两侧；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 子,丑,寅,卯,辰,巳）：";
+        let ans_lt = solve(p_strict_lt).expect("should solve strict-less-than 6-crate permutation");
+        let ord_lt: Vec<&str> = ans_lt.split(',').collect();
+        assert_eq!(ord_lt.len(), 6);
+        let pl = |x: &str| -> isize { (ord_lt.iter().position(|&v| v == x).unwrap() + 1) as isize };
+        assert!(pl("丑") < pl("巳"), "rule 1: 丑 strictly < 巳, got {ans_lt}");
+        assert_eq!((pl("辰") - pl("卯")).abs(), 1, "rule 2: |辰 - 卯| == 1");
+        assert!((pl("子") - pl("辰")).abs() >= 2, "rule 3: |子 - 辰| >= 2");
+        assert!(pl("丑") < pl("辰") && pl("辰") < pl("巳"), "rule 4: 辰 between 丑 and 巳");
+        assert_eq!((pl("寅") - pl("辰")).abs(), 3, "rule 5: |寅 - 辰| == 3");
+        assert!(
+            (pl("辰") < pl("子") && pl("子") < pl("寅"))
+                || (pl("寅") < pl("子") && pl("子") < pl("辰")),
+            "rule 6: 子 between 辰 and 寅"
+        );
     }
 }

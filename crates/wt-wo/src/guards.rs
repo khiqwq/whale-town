@@ -707,7 +707,11 @@ impl GuardRule for MoveTollHungerGuard {
             let tag = step_tag(s);
             match s.verb.as_str() {
                 "unequip" => {
-                    if s.args.get("slot").and_then(Value::as_str) == Some("vehicle") {
+                    if s.args
+                        .get("slot")
+                        .and_then(Value::as_str)
+                        .map_or(false, |sl| sl.eq_ignore_ascii_case("vehicle"))
+                    {
                         sim_max_toll = None;
                         sim_veh_dur = None;
                     }

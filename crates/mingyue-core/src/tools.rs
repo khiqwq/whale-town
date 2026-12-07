@@ -1641,9 +1641,8 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                 Box::pin(async move {
                     let block = args.get("block").and_then(Value::as_str).unwrap_or("3,3");
                     let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
-                    let ttl = if fresh { 10.0 } else { 90.0 };
                     let cur_upd = ctx.world.market.read().get(block).and_then(|m| m.get("updated_at")).and_then(Value::as_f64).unwrap_or(0.0);
-                    if now_sec() - cur_upd > ttl {
+                    if fresh || now_sec() - cur_upd > 90.0 {
                         ctx.scan_market(block).await;
                     }
                     let m_opt = ctx.world.market.read().get(block).cloned();
@@ -1679,6 +1678,11 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         let want = side.to_ascii_uppercase();
                         if let Some(ls) = out.get_mut("listings").and_then(Value::as_array_mut) {
                             ls.retain(|x| {
+                                x.get("side").and_then(Value::as_str).map_or(false, |s| s.to_ascii_uppercase().starts_with(&want))
+                            });
+                        }
+                        if let Some(ols) = out.get_mut("our_listings").and_then(Value::as_array_mut) {
+                            ols.retain(|x| {
                                 x.get("side").and_then(Value::as_str).map_or(false, |s| s.to_ascii_uppercase().starts_with(&want))
                             });
                         }
@@ -3196,6 +3200,7 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     "do": {"type": "array", "items": {"type": "object"}, "minItems": 1, "maxItems": 8},
                     "post": {"type": "array", "items": {"type": "string"}},
                     "deadline_min": {"type": "integer", "minimum": 2, "maximum": 240},
+                    "dry_run": {"type": "boolean"},
                     "wait_sec": {"type": "integer", "minimum": 0, "maximum": 45}
                 }),
                 &["acct", "why", "budget", "pre", "do", "post"],

@@ -1145,7 +1145,7 @@ impl WoExecutor {
         if need.contains(&SnapshotSection::Listings) {
             let mut found: BTreeMap<String, ListingSnapshot> = BTreeMap::new();
             let mut offset = 0usize;
-            for _page in 0..5 {
+            for _page in 0..15 {
                 let off_str = offset.to_string();
                 api_calls.fetch_add(1, Ordering::Relaxed);
                 let resp = self

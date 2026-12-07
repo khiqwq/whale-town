@@ -1730,7 +1730,12 @@ fn solve_permutation_6(body: &str) -> Option<String> {
     let br_re = Regex::new(r"「([^」]+)」").unwrap();
     let paren_strip = Regex::new(r"[（(][^）)]*[）)]").unwrap();
     let num_re = Regex::new(r"\d+").unwrap();
+    let anchor_before_re =
+        Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:前面|之前)").unwrap();
+    let anchor_after_re =
+        Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:后面|之后)").unwrap();
 
+    let mut rule_lines = 0usize;
     let mut cons = Vec::new();
     for raw_line in body.lines() {
         let line = raw_line.trim();
@@ -1742,6 +1747,7 @@ fn solve_permutation_6(body: &str) -> Option<String> {
         if !is_rule {
             continue;
         }
+        rule_lines += 1;
         let clean = paren_strip.replace_all(line, "");
         // Strip leading rule number `1)`
         let after_num = clean
@@ -1813,23 +1819,32 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             && refs.len() == 3
         {
             cons.push(PermConstraint::Between(refs[0], refs[1], refs[2]));
-        } else if (after_num.contains("之前")
-            || after_num.contains("严格小于")
+        } else if (after_num.contains("严格小于")
             || after_num.contains("先于")
-            || after_num.contains("前面"))
+            || after_num.contains("早于"))
             && refs.len() == 2
         {
-            // Distinguish subject-first (`把「X」放在「Y」前面` / `「X」在「Y」之前`)
-            // vs anchor-first (`「Y」的前面不能放「X」` / `在「Y」之前安排「X」`):
-            let ref_spans: Vec<_> = br_re.find_iter(after_num).collect();
-            let kw_pos = ["之前", "严格小于", "先于", "前面"]
-                .iter()
-                .filter_map(|kw| after_num.find(kw))
-                .min()
-                .unwrap_or(usize::MAX);
-            let anchor_first = ref_spans.len() >= 2
-                && kw_pos > ref_spans[0].start()
-                && kw_pos < ref_spans[1].start();
+            // Transitive verb between A and B (`「丑」的编号必须严格小于「巳」`): A is ALWAYS subject, B is anchor!
+            if has_neg {
+                cons.push(PermConstraint::Before(refs[1], refs[0]));
+            } else {
+                cons.push(PermConstraint::Before(refs[0], refs[1]));
+            }
+        } else if (after_num.contains("严格大于")
+            || after_num.contains("晚于")
+            || after_num.contains("后于"))
+            && refs.len() == 2
+        {
+            // Transitive verb between A and B (`「丑」的编号必须严格大于「巳」`): A > B!
+            if has_neg {
+                cons.push(PermConstraint::Before(refs[0], refs[1]));
+            } else {
+                cons.push(PermConstraint::Before(refs[1], refs[0]));
+            }
+        } else if (after_num.contains("之前") || after_num.contains("前面")) && refs.len() == 2 {
+            // Distinguish subject-first (`把「X」放在「Y」前面` / `「X」排在「Y」之前`)
+            // vs spatial anchor-first (`「Y」的前面不能放「X」` / `在「Y」之前安排「X」`):
+            let anchor_first = anchor_before_re.is_match(after_num);
             let (subj, anchor) = if anchor_first {
                 (refs[1], refs[0])
             } else {
@@ -1840,20 +1855,8 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             } else {
                 cons.push(PermConstraint::Before(subj, anchor));
             }
-        } else if (after_num.contains("之后")
-            || after_num.contains("严格大于")
-            || after_num.contains("后面"))
-            && refs.len() == 2
-        {
-            let ref_spans: Vec<_> = br_re.find_iter(after_num).collect();
-            let kw_pos = ["之后", "严格大于", "后面"]
-                .iter()
-                .filter_map(|kw| after_num.find(kw))
-                .min()
-                .unwrap_or(usize::MAX);
-            let anchor_first = ref_spans.len() >= 2
-                && kw_pos > ref_spans[0].start()
-                && kw_pos < ref_spans[1].start();
+        } else if (after_num.contains("之后") || after_num.contains("后面")) && refs.len() == 2 {
+            let anchor_first = anchor_after_re.is_match(after_num);
             let (subj, anchor) = if anchor_first {
                 (refs[1], refs[0])
             } else {
@@ -1896,7 +1899,7 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             return None;
         }
     }
-    if cons.is_empty() {
+    if cons.is_empty() || cons.len() != rule_lines {
         return None;
     }
 

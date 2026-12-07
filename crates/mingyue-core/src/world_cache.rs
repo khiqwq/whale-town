@@ -301,5 +301,23 @@ impl WorldCache {
             self.save_blocks(false);
             self.dirty.bump_blocks();
         }
+
+        // If any market-mutating step (`list` / `fill` / `cancel_listing`) succeeded in `cur_blk`,
+        // expire `market[cur_blk].updated_at` immediately so the very next `get_market` fetches live listings!
+        if !cur_blk.is_empty()
+            && steps
+                .iter()
+                .any(|s| s.ok && matches!(s.verb.as_str(), "list" | "fill" | "cancel_listing"))
+        {
+            if let Some(m_entry) = self
+                .market
+                .write()
+                .get_mut(&cur_blk)
+                .and_then(Value::as_object_mut)
+            {
+                m_entry.insert("updated_at".into(), json!(0.0));
+                m_entry.insert("as_of".into(), json!(0.0));
+            }
+        }
     }
 }
