@@ -979,9 +979,21 @@ impl GuardRule for CoinBudgetGuard {
 
     fn check(&self, ctx: &mut GuardContext<'_>) -> Result<(), String> {
         let mut spend: i64 = 0;
+        let grid_dim = ctx.config.lint_options.grid_dim;
+        let mut sim_blk = ctx
+            .snap
+            .me
+            .block
+            .clone()
+            .or_else(|| ctx.lint.start_block.clone());
 
         for s in ctx.lint.core_steps() {
             match s.verb.as_str() {
+                "move" => {
+                    if let Some(to_b) = s.args.get("to").and_then(Value::as_str) {
+                        sim_blk = Some(to_b.to_string());
+                    }
+                }
                 "fill" => {
                     if let Some(lid) = s.args.get("listing").and_then(Value::as_str) {
                         if let Some(li) = ctx.snap.listings.as_ref().and_then(|m| m.get(lid)) {
@@ -1001,7 +1013,17 @@ impl GuardRule for CoinBudgetGuard {
                     spend += 100 * periods;
                 }
                 "reclaim" => {
-                    spend += as_i64_or_zero(s.args.get("coins")).max(0);
+                    if let Some(explicit_c) = as_opt_i64(s.args.get("coins")) {
+                        spend += explicit_c.max(0);
+                    } else if s.args.get("site").is_none() {
+                        // Omitting `coins` when opening a new reclaim site auto-deducts full ring `required_coins`!
+                        if let Some(ref cb) = sim_blk {
+                            if let Ok(coord) = BlockCoord::parse_with_dim(cb, grid_dim) {
+                                let rspec = wt_protocol::reclaim_ring_cost(coord, grid_dim);
+                                spend += rspec.required_coins as i64;
+                            }
+                        }
+                    }
                 }
                 "build" => {
                     if let Some(btype) = s.args.get("type").and_then(Value::as_str) {

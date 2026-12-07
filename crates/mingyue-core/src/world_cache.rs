@@ -16,6 +16,7 @@ pub struct WorldCache {
     last_blocks_save: Mutex<f64>,
     pub blocks: RwLock<BTreeMap<String, Value>>,
     pub market: RwLock<BTreeMap<String, Value>>,
+    pub active_sellers_by_block: RwLock<HashMap<String, HashSet<String>>>,
     pub merchant_items: RwLock<HashMap<String, String>>,
     pub notices: RwLock<Vec<Value>>,
     pub seen_notices: RwLock<HashSet<String>>,
@@ -44,6 +45,7 @@ impl WorldCache {
             last_blocks_save: Mutex::new(0.0),
             blocks: RwLock::new(blocks),
             market: RwLock::new(BTreeMap::new()),
+            active_sellers_by_block: RwLock::new(HashMap::new()),
             merchant_items: RwLock::new(HashMap::new()),
             notices: RwLock::new(Vec::new()),
             seen_notices: RwLock::new(HashSet::new()),
@@ -302,21 +304,29 @@ impl WorldCache {
             self.dirty.bump_blocks();
         }
 
-        // If any market-mutating step (`list` / `fill` / `cancel_listing`) succeeded in `cur_blk`,
-        // expire `market[cur_blk].updated_at` immediately so the very next `get_market` fetches live listings!
-        if !cur_blk.is_empty()
-            && steps
+        // Track active team seller in `cur_blk` on `list`, and expire `market[cur_blk].updated_at`
+        // whenever `list` / `fill` / `cancel_listing` succeeds so the very next `get_market` fetches live listings!
+        if !cur_blk.is_empty() {
+            if steps.iter().any(|s| s.ok && s.verb == "list") {
+                self.active_sellers_by_block
+                    .write()
+                    .entry(cur_blk.clone())
+                    .or_default()
+                    .insert(slug.to_string());
+            }
+            if steps
                 .iter()
                 .any(|s| s.ok && matches!(s.verb.as_str(), "list" | "fill" | "cancel_listing"))
-        {
-            if let Some(m_entry) = self
-                .market
-                .write()
-                .get_mut(&cur_blk)
-                .and_then(Value::as_object_mut)
             {
-                m_entry.insert("updated_at".into(), json!(0.0));
-                m_entry.insert("as_of".into(), json!(0.0));
+                if let Some(m_entry) = self
+                    .market
+                    .write()
+                    .get_mut(&cur_blk)
+                    .and_then(Value::as_object_mut)
+                {
+                    m_entry.insert("updated_at".into(), json!(0.0));
+                    m_entry.insert("as_of".into(), json!(0.0));
+                }
             }
         }
     }

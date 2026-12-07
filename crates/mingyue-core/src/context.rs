@@ -730,55 +730,167 @@ impl HubContext {
         true
     }
 
-    /// Fast parallel fetch of all open listings owned by awake team residents in `block` (`?mine=true`, 1 RTT!).
+    /// Targeted, fail-safe fetch of all open listings owned by ANY team resident (awake, sleeping,
+    /// or out-of-block!) in `block` via `?seller_id=<rid>`:
+    /// - Queries only candidate team sellers (typically 1-3 requests total instead of 15+ concurrent `?mine=true`),
+    ///   preventing 429 bursts and covering sleeping/relocated sellers;
+    /// - On transient network/429 error for a seller, retains their previously cached `our_listings` instead of silently dropping to `[]`;
+    /// - When a seller's listing returns `200 OK` empty while `Roster` still marks an item as `LISTED` in `block`,
+    ///   immediately triggers `sweep_soon(seller, true)` so `get_resident` clears the sold item & updates coins!
     pub async fn fetch_our_listings_in_block(&self, block: &str) -> Vec<Value> {
-        let awake_here: Vec<String> = self
-            .roster
-            .all_residents()
-            .into_iter()
-            .filter(|r| r.status == "awake" && r.block.as_deref() == Some(block))
-            .map(|r| r.slug)
-            .collect();
-        if awake_here.is_empty() {
+        let Some(probe_slug) = self.awake_blocks().get(block).cloned() else {
             return Vec::new();
-        }
-        let futs = awake_here.into_iter().filter_map(|s| {
-            let cred = self.cred_store.get(&s).ok()?;
-            let client = self.client.clone();
-            Some(async move {
-                let q = [("mine", "true"), ("limit", "100"), ("detail", "full")];
-                client
-                    .get_json("/trade-post/listings", &cred.permanent_token, Some(&q))
-                    .await
-                    .ok()
-                    .map(|resp| extract_list(&resp, &["items", "listings"]))
-                    .unwrap_or_default()
-            })
-        });
-        let batches = join_all(futs).await;
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for batch in batches {
-            for raw in batch {
-                let comp = compact_listing(&raw);
-                let ok_blk = comp
-                    .get("grid")
-                    .and_then(Value::as_str)
-                    .and_then(|g| g.strip_prefix("A:"))
-                    .and_then(|rest| rest.split_once(':'))
-                    .map_or(true, |(b, _)| b == block);
-                if !ok_blk {
-                    continue;
+        };
+        let Ok(probe_cred) = self.cred_store.get(&probe_slug) else {
+            return Vec::new();
+        };
+        let probe_token = probe_cred.permanent_token.clone();
+
+        let all_res = self.roster.all_residents();
+        let mut slug_by_rid: HashMap<String, String> = HashMap::new();
+        let mut rid_by_slug: HashMap<String, String> = HashMap::new();
+        let mut roster_listed_slugs: HashSet<String> = HashSet::new();
+
+        for r in &all_res {
+            if let Some(ref rid) = r.rid {
+                slug_by_rid.insert(rid.clone(), r.slug.clone());
+                rid_by_slug.insert(r.slug.clone(), rid.clone());
+            }
+            let has_listed_here = r.items.iter().any(|it| {
+                let wh = it.get("where").and_then(Value::as_str).unwrap_or("");
+                if !matches!(wh, "LISTED" | "TRADE_POST") {
+                    return false;
                 }
-                let is_new = comp
-                    .get("id")
+                it.get("grid")
                     .and_then(Value::as_str)
-                    .map_or(true, |id| seen.insert(id.to_string()));
-                if is_new {
-                    out.push(comp);
+                    .and_then(grid_block)
+                    .map_or(r.block.as_deref() == Some(block), |gb| gb.to_string() == block)
+            });
+            if has_listed_here {
+                roster_listed_slugs.insert(r.slug.clone());
+            }
+        }
+
+        let prev_our_by_rid: HashMap<String, Vec<Value>> = {
+            let mk = self.world.market.read();
+            let mut m: HashMap<String, Vec<Value>> = HashMap::new();
+            if let Some(arr) = mk
+                .get(block)
+                .and_then(|v| v.get("our_listings"))
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    if let Some(sid) = item.get("seller_id").and_then(Value::as_str) {
+                        m.entry(sid.to_string()).or_default().push(item.clone());
+                    }
+                }
+            }
+            m
+        };
+
+        let mut cand_slugs: HashSet<String> = roster_listed_slugs.clone();
+        if let Some(tracked) = self.world.active_sellers_by_block.read().get(block) {
+            cand_slugs.extend(tracked.iter().cloned());
+        }
+        for sid in prev_our_by_rid.keys() {
+            if let Some(sl) = slug_by_rid.get(sid) {
+                cand_slugs.insert(sl.clone());
+            }
+        }
+        // Cold-start fallback: check trade-oriented awake residents currently in `block`
+        if cand_slugs.is_empty() {
+            for r in &all_res {
+                if r.status == "awake"
+                    && r.block.as_deref() == Some(block)
+                    && matches!(r.lane.as_str(), "shop" | "buy" | "store" | "hub")
+                {
+                    cand_slugs.insert(r.slug.clone());
                 }
             }
         }
+
+        let cand_pairs: Vec<(String, String)> = cand_slugs
+            .into_iter()
+            .filter_map(|sl| rid_by_slug.get(&sl).cloned().map(|rid| (sl, rid)))
+            .collect();
+        if cand_pairs.is_empty() {
+            return Vec::new();
+        }
+
+        let futs = cand_pairs.into_iter().map(|(sl, rid)| {
+            let client = self.client.clone();
+            let tok = probe_token.clone();
+            async move {
+                let q = [
+                    ("seller_id", rid.as_str()),
+                    ("limit", "100"),
+                    ("detail", "full"),
+                ];
+                let res = client
+                    .get_json("/trade-post/listings", &tok, Some(&q))
+                    .await
+                    .map(|resp| extract_list(&resp, &["items", "listings"]));
+                (sl, rid, res)
+            }
+        });
+
+        let results = join_all(futs).await;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let mut still_selling: HashSet<String> = HashSet::new();
+
+        for (sl, rid, res) in results {
+            match res {
+                Ok(batch) => {
+                    let mut seller_count_here = 0usize;
+                    for raw in batch {
+                        let comp = compact_listing(&raw);
+                        let ok_blk = comp
+                            .get("grid")
+                            .and_then(Value::as_str)
+                            .and_then(grid_block)
+                            .map_or(true, |gb| gb.to_string() == block);
+                        if !ok_blk {
+                            continue;
+                        }
+                        seller_count_here += 1;
+                        let is_new = comp
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map_or(true, |id| seen.insert(id.to_string()));
+                        if is_new {
+                            out.push(comp);
+                        }
+                    }
+                    if seller_count_here > 0 {
+                        still_selling.insert(sl);
+                    } else if roster_listed_slugs.contains(&sl) {
+                        // External buyer filled their listing! Trigger immediate `/me?detail=full` sweep so `get_resident` reflects the sale!
+                        self.world.sweep_soon(&sl, true);
+                    }
+                }
+                Err(_) => {
+                    // Fail-safe on transient 429/5xx: keep cached `our_listings` for this seller instead of dropping to `[]`!
+                    still_selling.insert(sl);
+                    if let Some(prev_items) = prev_our_by_rid.get(&rid) {
+                        for comp in prev_items {
+                            let is_new = comp
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map_or(true, |id| seen.insert(id.to_string()));
+                            if is_new {
+                                out.push(comp.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.world
+            .active_sellers_by_block
+            .write()
+            .insert(block.to_string(), still_selling);
         out
     }
 
@@ -927,16 +1039,23 @@ impl HubContext {
             }
         }
         for x in &compacted {
-            if x.get("seller_id")
-                .and_then(Value::as_str)
-                .map_or(false, |sid| ours_rids.contains(sid))
-            {
-                let is_new = x
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map_or(true, |id| ours_seen.insert(id.to_string()));
-                if is_new {
-                    ours_ls.push(x.clone());
+            if let Some(sid) = x.get("seller_id").and_then(Value::as_str) {
+                if ours_rids.contains(sid) {
+                    if let Some(sl) = self.cred_store.slug_of_rid(sid) {
+                        self.world
+                            .active_sellers_by_block
+                            .write()
+                            .entry(effective_block.to_string())
+                            .or_default()
+                            .insert(sl);
+                    }
+                    let is_new = x
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map_or(true, |id| ours_seen.insert(id.to_string()));
+                    if is_new {
+                        ours_ls.push(x.clone());
+                    }
                 }
             }
         }

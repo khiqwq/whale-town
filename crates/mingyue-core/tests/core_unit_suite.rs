@@ -675,5 +675,54 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
         "items & roads namespace expressions should pass lint: {item_xf_expr}"
     );
 
+    // 9. Multi-hop `move` + new `reclaim` without `coins` checks destination ring `required_coins` (`4,2` = Ring 1 = `6500c` > `budget.coins = 3000c`!)
+    {
+        let mut rg = app.ctx.roster.write();
+        let r = rg.res.get_mut(&target_slug).unwrap();
+        r.block = Some("3,3".to_string());
+        r.equipped.clear();
+    }
+    let underbudget_reclaim = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "模拟 WO-1207-buy-4673320 误把 4,2 当第2环 3000c 开垦 tape:test",
+            "dry_run": true,
+            "budget": { "coins": 3000, "toll": 5, "moves": 2 },
+            "pre": ["me.block == \"3,3\""],
+            "do": [
+                { "move": { "to": "3,2" } },
+                { "move": { "to": "4,2" } },
+                { "reclaim": { "gx": 14, "gy": 1 } }
+            ],
+            "post": ["me.block == \"4,2\""]
+        }),
+        "buy",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(underbudget_reclaim["ok"], json!(false));
+    let rec_errs = serde_json::to_string(&underbudget_reclaim["errors"]).unwrap();
+    assert!(
+        rec_errs.contains("6500") && rec_errs.contains("第 1 环"),
+        "expected Ring 1 6500c budget interception, got: {rec_errs}"
+    );
+
+    let quote_42 = app
+        .tools
+        .call(
+            &app.ctx,
+            "buy",
+            "get_grid_quote",
+            json!({ "block": "4,2" }),
+            "test",
+        )
+        .await;
+    assert_eq!(quote_42["ring_formula_quote"]["ring"], json!(1));
+    assert_eq!(
+        quote_42["ring_formula_quote"]["required_coins"],
+        json!(6500)
+    );
+
     app.shutdown();
 }

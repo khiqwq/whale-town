@@ -674,6 +674,60 @@ pub const fn batch_mining_crowding_exemption_pct(coord: BlockCoord, grid_dim: u8
     }
 }
 
+/// Official `POST /grid/reclaim` & `GET /grid/quote` cost specification by Chebyshev ring (`0..=3`).
+/// Total valuation across all rings is 10,000 units (`1` material unit = `25` coins):
+/// - Ring 0 (`3,3`): `10,000` coins + `0` materials (`0h` tax holiday)
+/// - Ring 1 (`max(|dx|,|dy|) == 1`, e.g. `4,2` / `3,2`): `6,500` coins + `140` materials (`56 ORE + 56 WOOD + 28 SALT`, `24h` tax holiday)
+/// - Ring 2 (`max(|dx|,|dy|) == 2`, e.g. `5,x` / `1,x`): `3,000` coins + `280` materials (`112 ORE + 112 WOOD + 56 SALT`, `48h` tax holiday)
+/// - Ring >= 3 (`max(|dx|,|dy|) >= 3`, outer ring): `0` coins + `400` materials (`160 ORE + 160 WOOD + 80 SALT`, `72h` tax holiday)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReclaimRingSpec {
+    pub ring: u8,
+    pub required_coins: u32,
+    pub ore: u32,
+    pub wood: u32,
+    pub salt: u32,
+    pub free_tax_hours: u32,
+}
+
+pub const fn reclaim_ring_cost(coord: BlockCoord, grid_dim: u8) -> ReclaimRingSpec {
+    let ring = coord.ring_from_center(grid_dim);
+    match ring {
+        0 => ReclaimRingSpec {
+            ring: 0,
+            required_coins: 10_000,
+            ore: 0,
+            wood: 0,
+            salt: 0,
+            free_tax_hours: 0,
+        },
+        1 => ReclaimRingSpec {
+            ring: 1,
+            required_coins: 6_500,
+            ore: 56,
+            wood: 56,
+            salt: 28,
+            free_tax_hours: 24,
+        },
+        2 => ReclaimRingSpec {
+            ring: 2,
+            required_coins: 3_000,
+            ore: 112,
+            wood: 112,
+            salt: 56,
+            free_tax_hours: 48,
+        },
+        r => ReclaimRingSpec {
+            ring: r,
+            required_coins: 0,
+            ore: 160,
+            wood: 160,
+            salt: 80,
+            free_tax_hours: 72,
+        },
+    }
+}
+
 /// WhaleTown `v1.5.1` expedition consumable crafting recipe (`POST /expedition/craft`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpeditionConsumableCost {

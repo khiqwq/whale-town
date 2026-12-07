@@ -1392,6 +1392,31 @@ impl Engine {
                         }
                         cur_blk = Some(to_blk.to_string());
                     }
+                } else if sv == "reclaim" {
+                    if sa.get("site").is_none() && sa.get("coins").is_none() {
+                        if let Some(ref cb) = cur_blk {
+                            if let Ok(coord) = BlockCoord::parse_with_dim(cb, DEFAULT_GRID_DIM) {
+                                let rspec = wt_protocol::reclaim_ring_cost(coord, DEFAULT_GRID_DIM);
+                                let b_coins = norm_budget
+                                    .get("coins")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(0);
+                                if (rspec.required_coins as i64) > b_coins {
+                                    errors.push(format!(
+                                        "第 {} 步 reclaim：目标区块 {cb} 属于第 {} 环（切比雪夫距离 max(|x-3|,|y-3|)={}），新开垦未显式传 coins 时服务端会一次性全额扣款 {} 币（另需 {}矿+{}木+{}盐，免税 {}h），超过工单 budget.coins={b_coins}！（第 0/1/2/3 环开垦币费固定为 10000/6500/3000/0，请改选第 2/3 环、传 coins 分期投入或提高 budget.coins）",
+                                        step_i + 1,
+                                        rspec.ring,
+                                        rspec.ring,
+                                        rspec.required_coins,
+                                        rspec.ore,
+                                        rspec.wood,
+                                        rspec.salt,
+                                        rspec.free_tax_hours,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

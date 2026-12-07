@@ -220,7 +220,7 @@ pub fn domain_facts() -> [(&'static str, &'static str); 11] {
         ("food", "饱食上限 500，清醒每分钟 -1，跨区移动 -5；<50 触发移动锁，<10 效率 10%，0 = 饿晕回 3,3。野果（FRUIT）仅作应急储备粮，日常正餐由熟食轮换 4 种不同食物做到 1.0× 吃满（ROASTED_POTATO 盐烤土豆 + FIELD_BREAD 行商麦饼 + CORN_CAKE 黄金玉米饼 + HEARTY_STEW 田园浓汤/胡萝卜番茄）。饱食 <150 就吃，目标 280~350，上限 420。挑食：最近 3 顿里重复 1~2 次同款为 0.5×，3 顿全同款为 0.4×。POTATO/CORN/WHEAT 不能生吃。"),
         ("recipes", "T1（cook_basic，无需厨房）：ROASTED_POTATO=POTATO2+SALT1+WOOD1→2；FIELD_BREAD=WHEAT2+SALT1+WOOD1→2；CORN_CAKE=CORN2+SUGARCANE1+WOOD1→2（不耗盐）。T2（厨房+cook_advanced）：HEARTY_STEW=TOMATO2+CARROT2+POTATO1+SALT1+WOOD2→2（145饱食+0.5×掉饱Buff）、VOYAGER_BENTO=WHEAT2+POTATO1+CARROT1+SALT1+WOOD1→2（需1阶厨具 use_cookware=true，200饱食+移动减耗Buff）等（全量见 get_catalog kind=cooking）。harvest 收获全部进入 goods，播种扣独立种子库 seeds。cook 传 allow_higher=true 可混用更高品质原料。"),
         ("seeds", "播种消耗 1 颗种子（quantity-1，永不返还）；扩繁：1 种子+5 个基础资源→2 种子。铁律：quantity<2 不许种（执行器会拦）。v1.5.1 橡胶树割胶周期调为 90 分钟（私地寿命 12/15/18 轮，公地减半 6/8/9 轮——严禁公地种胶，非老化私地胶树禁砍换木）。全员配齐大背包（large_backpack：6 ORE + 8 WOOD + 4 SALT，0 鲸币）；v1.5.1 远洋 T1 关底降为 2 怪（Lv.4 Boss + Lv.3），门票 VOYAGE_KIT=木20+矿15+盐15+橡胶4（0野果）；批量采矿内/中/外圈拥挤豁免收紧为 0%/15%/30%（内圈完全无豁免，采矿务必向中/外圈分流防扎堆）。"),
-        ("tax", "外圈私地免税 72h，之后每块每 12h 100 币；免税到期后欠税满 48h 转失信，再 24h 宽限后强制收回。auto_pay_land_tax 必须保持 false。"),
+        ("tax", "开垦报价按切比雪夫环数 max(|x-3|,|y-3|) 固定（与个人持地数无关）：第0环(3,3)=10000币0材(0h免税)，第1环内圈(如4,2/3,2)=6500币+56矿56木28盐(24h免税)，第2环中圈(如5,x/1,x)=3000币+112矿112木56盐(48h免税)，第3环外圈=0币+160矿160木80盐(72h免税)。免税期后每块每 12h 100 币；欠税满 48h 转失信，再 24h 宽限后强制收回。auto_pay_land_tax 必须保持 false。"),
         ("sleep", "POST /auth/offline 冻结饱食、移出地图；最短锁 600 秒；24h 最多 3 次入睡；每号每天留 1 次应急。睡着的号看不到盘口、不能下单——全员都睡时，至少留 1 个哨兵醒在 3,3 看盘。睡前饱食 ≥200。"),
         ("market", "挂单亭只能看/成交当前区块。BUY_* 挂单 = 别人求购，我方交货收钱（货必须随身）；SELL_* 挂单 = 别人卖，我方付钱（必须给 max_price）。price_coins 是整单总价。定向单（reserved_for）只有指定人能成交。我方自己的挂单不算需求证据。"),
         ("merchants", "NPC 行商单（mrc_xxx）一律是 NPC 向我方收购货物换鲸币（v1.5.1 基础四材单量扩容至 21~35、橡胶 10~18）：须同区块、商业考核有效（3h）、货已在手；有效最低价中标，中标后 2 分钟内交货，违约禁赛 30 分钟起翻倍。重卡耐久跌至 ≤25 时必须停止远跑，返工坊用橡胶大修（overhaul 耗 24 RUBBER）。"),
@@ -2371,10 +2371,12 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
         // 8. get_grid_quote
         mk_tool(
             "get_grid_quote",
-            "查询某区块开垦新地块的报价及可用空坐标（需要该区块有至少 1 名醒着的我方居民）。",
+            "查询某区块开垦新地块的报价及可用空坐标（即便无人驻场也会返回该区块精确环数开垦报价 ring_formula_quote；若有醒着的居民在场则同时探测实时可用空坐标）。",
             schema_obj(
                 json!({
                     "block": {"type": "string"},
+                    "slug": {"type": "string"},
+                    "acct": {"type": "string"},
                     "gx": {"type": "integer", "minimum": 0, "maximum": 14},
                     "gy": {"type": "integer", "minimum": 0, "maximum": 14}
                 }),
@@ -2385,11 +2387,41 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
             |ctx, _lane, _by, args| {
                 Box::pin(async move {
                     let block = args.get("block").and_then(Value::as_str).unwrap_or("3,3");
-                    let Some(slug) = ctx.awake_blocks().get(block).cloned() else {
-                        return json!({"block": block, "error": format!("暂无 {block} 醒着的我方居民，请先派人到达该区块后再查开垦报价与空坐标")});
+                    let formula_quote = wt_protocol::BlockCoord::parse_with_dim(block, 7)
+                        .ok()
+                        .map(|bc| {
+                            let rs = wt_protocol::reclaim_ring_cost(bc, 7);
+                            json!({
+                                "block_id": block,
+                                "ring": rs.ring,
+                                "required_coins": rs.required_coins,
+                                "required_material_units": rs.ore + rs.wood + rs.salt,
+                                "required_materials": {
+                                    "ORE": rs.ore,
+                                    "WOOD": rs.wood,
+                                    "SALT": rs.salt,
+                                },
+                                "first_free_tax_hours": rs.free_tax_hours,
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+
+                    let pref_slug = args
+                        .get("slug")
+                        .or_else(|| args.get("acct"))
+                        .and_then(Value::as_str)
+                        .and_then(|s| ctx.roster.get_resident(s))
+                        .filter(|r| r.status == "awake" && r.block.as_deref() == Some(block))
+                        .map(|r| r.slug);
+                    let Some(slug) = pref_slug.or_else(|| ctx.awake_blocks().get(block).cloned()) else {
+                        return json!({
+                            "block": block,
+                            "ring_formula_quote": formula_quote,
+                            "note": format!("暂无 {block} 醒着的我方居民，已返回该区块确定性环数开垦报价 ring_formula_quote；派人到达后可探测具体空坐标 (gx,gy)"),
+                        });
                     };
                     let Ok(cred) = ctx.cred_store.get(&slug) else {
-                        return json!({"block": block, "error": "缺少凭证"});
+                        return json!({"block": block, "ring_formula_quote": formula_quote, "error": "缺少凭证"});
                     };
                     if let (Some(gx), Some(gy)) = (args.get("gx").and_then(Value::as_i64), args.get("gy").and_then(Value::as_i64)) {
                         let gxs = gx.to_string();
@@ -2399,10 +2431,11 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                                 if let Some(qo) = q.as_object_mut() {
                                     qo.insert("block".into(), json!(block));
                                     qo.insert("via".into(), json!(slug));
+                                    qo.insert("ring_formula_quote".into(), formula_quote);
                                 }
                                 q
                             }
-                            Err(e) => json!({"block": block, "error": format!("{} {}", e.code, e.message)}),
+                            Err(e) => json!({"block": block, "ring_formula_quote": formula_quote, "error": format!("{} {}", e.code, e.message)}),
                         };
                     }
                     const CANDS: &[(i32, i32)] = &[
