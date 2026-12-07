@@ -309,7 +309,7 @@ async fn initialize_cli_session(http: &Client, url: &str, token: &str) -> Result
         "params": {
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "mingyue-cli", "version": "2.0.0" }
+            "clientInfo": { "name": "mingyue-cli", "version": env!("CARGO_PKG_VERSION") }
         }
     });
     let resp = http

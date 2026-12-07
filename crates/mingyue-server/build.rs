@@ -147,13 +147,18 @@ fn embed_windows_icon_and_version(out_dir: &Path, ico_path: &Path) {
     let Some(rc_exe) = find_windows_rc_exe() else {
         return;
     };
+    let pkg_ver = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "2.0.1".to_string());
+    let mut parts = pkg_ver.split('.').map(|s| s.parse::<u16>().unwrap_or(0));
+    let v_maj = parts.next().unwrap_or(2);
+    let v_min = parts.next().unwrap_or(0);
+    let v_pat = parts.next().unwrap_or(1);
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
     let rc_content = format!(
         "#pragma code_page(65001)\n\
          1 ICON \"{ico_escaped}\"\n\
          1 VERSIONINFO\n\
-         FILEVERSION 2,0,0,0\n\
-         PRODUCTVERSION 2,0,0,0\n\
+         FILEVERSION {v_maj},{v_min},{v_pat},0\n\
+         PRODUCTVERSION {v_maj},{v_min},{v_pat},0\n\
          BEGIN\n\
            BLOCK \"StringFileInfo\"\n\
            BEGIN\n\
@@ -161,11 +166,11 @@ fn embed_windows_icon_and_version(out_dir: &Path, ico_path: &Path) {
              BEGIN\n\
                VALUE \"CompanyName\", \"WhaleTown Open Source\"\n\
                VALUE \"FileDescription\", \"Mingyue Hub - WhaleTown Multi-Agent Orchestrator\"\n\
-               VALUE \"FileVersion\", \"2.0.0\"\n\
+               VALUE \"FileVersion\", \"{pkg_ver}\"\n\
                VALUE \"InternalName\", \"mingyue\"\n\
                VALUE \"OriginalFilename\", \"mingyue.exe\"\n\
                VALUE \"ProductName\", \"Mingyue Hub\"\n\
-               VALUE \"ProductVersion\", \"2.0.0\"\n\
+               VALUE \"ProductVersion\", \"{pkg_ver}\"\n\
              END\n\
            END\n\
            BLOCK \"VarFileInfo\"\n\

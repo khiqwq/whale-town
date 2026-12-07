@@ -1,4 +1,4 @@
-# Deterministic Native Android APK Builder (`mingyue-v2.0.0-arm64.apk`):
+# Deterministic Native Android APK Builder (`mingyue-v2.0.1-arm64.apk`):
 # 1. Cross-compiles Rust `mingyue` engine for `aarch64-linux-android` (Android 9-16 ARM64);
 # 2. Packages `lib/arm64-v8a/libmingyue.so` (`extractNativeLibs="true"` -> `0755` SELinux-compliant execution);
 # 3. Compiles Java Fullscreen Browser Frontend Activity + Multi-Layer Keep-Alive ForegroundService (`javac` -> `d8`);
@@ -7,7 +7,7 @@
 param(
     [string]$AndroidSdk = $env:ANDROID_HOME,
     [string]$JavaHome = $env:JAVA_HOME,
-    [string]$OutApk = "dist\android\mingyue-v2.0.0-arm64.apk"
+    [string]$OutApk = "dist\android\mingyue-v2.0.1-arm64.apk"
 )
 
 $ErrorActionPreference = "Stop"

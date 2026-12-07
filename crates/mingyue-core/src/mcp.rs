@@ -332,7 +332,7 @@ impl McpServer {
                 },
                 "serverInfo": {
                     "name": "mingyue",
-                    "version": "2.0.0"
+                    "version": env!("CARGO_PKG_VERSION")
                 },
                 "instructions": format!(
                     "你是《鲸鲸小镇》「{org_name}」的外部协作代理。标准流程：1) list_agents 查看编制；2) possess 接管某条线（暂停该线内置大脑）；3) observe 读取本轮实况、岗位规则与工具表；4) act 调用该线工具下工单/发内线消息；5) 空闲待命时调用 wait(agent) 零轮询阻塞等待新事件或老板发话；6) 完工调用 release 交还。"

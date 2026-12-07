@@ -235,7 +235,7 @@ pub async fn run_mcp_stdio(url_override: Option<String>, full_tools: bool) -> i3
         cached_init_params: RwLock::new(json!({
             "protocolVersion": "2025-03-26",
             "capabilities": {},
-            "clientInfo": { "name": "mingyue-mcp-stdio", "version": "2.0.0" }
+            "clientInfo": { "name": "mingyue-mcp-stdio", "version": env!("CARGO_PKG_VERSION") }
         })),
         rehandshaking: AsyncMutex::new(()),
         stdout_lock: parking_lot::Mutex::new(()),
