@@ -323,6 +323,12 @@ mod tests {
         let two_plan = "集市结账两项优惠不可叠加：方案一为单笔满 300 鲸币立减 70 鲸币；方案二为会员全单八折。阿明是集市会员，本次选购商品标价合计 320 鲸币，他最少支付多少鲸币？";
         // plan1 = 250, plan2 = 256 -> min = 250
         assert_eq!(solve_shop(two_plan).as_deref(), Some("250"));
+
+        // Category-split full reduction (`日用品不参与满300减45，仅享会员九折`) + member 90% + 20 voucher
+        let split_cart = "某连锁超市黑卡会员享有“全场商品折上九折”权益。周末促销期间，超市先推出“生鲜类满300元立减45元”（可叠加会员九折，先满减后再打九折）。李女士选购了原价365元的生鲜礼盒和原价160元的日用品（日用品不参与满300减45，仅享会员九折）。结算时李女士还使用了一张20元无门槛代金券抵扣现金。她最终实付多少元？";
+        // (365 - 45) * 0.9 + 160 * 0.9 - 20 = 288 + 144 - 20 = 412
+        assert_eq!(solve_shop(split_cart).as_deref(), Some("412"));
+        assert_eq!(solve(split_cart).as_deref(), Some("412"));
     }
 
     #[test]

@@ -501,8 +501,8 @@ pub fn lint_with_registry(
         ));
     } else if core_count > opts.max_total_core_steps {
         rep.errors.push(format!(
-            "核心动作共 {core_count} 步，超过上限 {}：拆成多张工单",
-            opts.max_total_core_steps
+            "含移动在内的核心动作共 {core_count} 步（move 计入 {} 步总上限），超过上限 {}：请将长途移动拆成多张工单",
+            opts.max_total_core_steps, opts.max_total_core_steps
         ));
     }
 

@@ -647,23 +647,109 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
         }
     }
 
-    // Also support explicit cart subtotal `原价总计 S` / `总计 S 鲸币/金币/元` when paired with `满...减`!
+    // Variant 2.5: Two-category split cart where one category participates in full-reduction and the other
+    // explicitly does NOT (`不参与满...减...`), stacked with member/storewide discount + optional unconditional voucher!
+    let orig_item_re =
+        Regex::new(r"原价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
+    let orig_matches: Vec<(usize, f64)> = orig_item_re
+        .captures_iter(&body)
+        .filter_map(|c| {
+            Some((
+                c.get(0)?.end(),
+                c.get(1)?.as_str().parse::<f64>().ok()?,
+            ))
+        })
+        .collect();
+
+    let voucher_re = Regex::new(
+        r"(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?(?:的)?无门槛(?:代金|现金|优惠|立减)券",
+    )
+    .unwrap();
+    let voucher_off = voucher_re
+        .captures(&body)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    if body.contains("不参与") || body.contains("除外") || body.contains("不享受") {
+        if orig_matches.len() == 2 && body.contains("不参与满") {
+            let excl_pos = body.find("不参与满").unwrap_or(usize::MAX);
+            // Determine whether the exclusion clause immediately follows item 1 or item 2
+            let first_excluded = excl_pos < orig_matches[1].0;
+            let (promo_price, excl_price) = if first_excluded {
+                (orig_matches[1].1, orig_matches[0].1)
+            } else {
+                (orig_matches[0].1, orig_matches[1].1)
+            };
+
+            let every_re = Regex::new(
+                r"每满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减\s*(\d+(?:\.\d+)?)",
+            )
+            .unwrap();
+            let single_re = Regex::new(
+                r"满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减(?:免)?\s*(\d+(?:\.\d+)?)",
+            )
+            .unwrap();
+            let member_disc_re =
+                Regex::new(r"(?:折上|会员|全场|打)\s*([一二三四五六七八九\d.]+\s*折)").unwrap();
+            let rate = member_disc_re
+                .captures(&body)
+                .and_then(|c| parse_discount_token(c.get(1)?.as_str()))
+                .unwrap_or(1.0);
+
+            let reduce = |val: f64| -> Option<f64> {
+                if let Some(em) = every_re.captures(&body) {
+                    let thr = em.get(1)?.as_str().parse::<f64>().ok()?;
+                    let off = em.get(2)?.as_str().parse::<f64>().ok()?;
+                    if thr > 0.0 {
+                        return Some(val - (val / thr).floor() * off);
+                    }
+                } else if let Some(sm) = single_re.captures(&body) {
+                    let thr = sm.get(1)?.as_str().parse::<f64>().ok()?;
+                    let off = sm.get(2)?.as_str().parse::<f64>().ok()?;
+                    return Some(if val >= thr { val - off } else { val });
+                }
+                None
+            };
+
+            let disc_first = body.contains("先打") && body.contains("再满");
+            let promo_final = if disc_first {
+                reduce(promo_price * rate)?
+            } else {
+                reduce(promo_price)? * rate
+            };
+            let excl_final = if body.contains("不享会员") || body.contains("不打折") {
+                excl_price
+            } else {
+                excl_price * rate
+            };
+            let paid = (promo_final + excl_final - voucher_off).max(0.0);
+            return Some(format_number(paid));
+        }
+        // Any other complex partial-category exclusion -> safely delegate to LLM instead of mis-summing!
+        return None;
+    }
+
+    // Also support explicit cart subtotal `原价总计 S` / `总计 S 鲸币/金币/元` (or sum of distinct `原价` items) when paired with `满...减`!
     if subtotal.is_none() && body.contains("满") && body.contains("减") && !body.contains("原价总额是多少")
     {
         let tot_re = Regex::new(
-            r"(?:原价总计|标价总计|总计|原价为?|合计)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)",
+            r"(?:原价总计|标价总计|原价合计|标价合计|总计|合计)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)",
         )
         .unwrap();
-        // Take the last cart subtotal before the final question
         if let Some(m) = tot_re.captures_iter(&body).last() {
             subtotal = m.get(1).and_then(|x| x.as_str().parse::<f64>().ok());
+        } else if orig_matches.len() == 1 {
+            subtotal = Some(orig_matches[0].1);
+        } else if orig_matches.len() >= 2 {
+            subtotal = Some(orig_matches.iter().map(|(_, p)| *p).sum());
         }
     }
 
     let mut total = subtotal?;
 
     // Check discount + full-reduction ordering (`先打 X 折再满 M 减 D` vs `先满 M 减 D 再打 X 折`)
-    let disc_re = Regex::new(r"打\s*([一二三四五六七八九\d.]+\s*折)").unwrap();
+    let disc_re = Regex::new(r"(?:打|折上|会员|全单)\s*([一二三四五六七八九\d.]+\s*折)").unwrap();
     let every_full_re =
         Regex::new(r"每满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减\s*(\d+(?:\.\d+)?)")
             .unwrap();
@@ -742,6 +828,7 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
         }
     }
 
+    total -= voucher_off;
     Some(format_number(total.max(0.0)))
 }
 
