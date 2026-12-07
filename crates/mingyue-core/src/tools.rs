@@ -1576,6 +1576,31 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                         if let Some(obj) = d.as_object_mut() {
                             obj.insert("grids".into(), Value::Array(grids));
                             obj.insert("lane_name".into(), json!(ctx.roster.lane_name(&r.lane)));
+                            if let Some(ref cur_blk) = r.block {
+                                let mut adj_tolls = Map::new();
+                                if let Some(arr) = ctx
+                                    .world
+                                    .blocks
+                                    .read()
+                                    .get(cur_blk)
+                                    .and_then(|b| b.get("adjacent_roads"))
+                                    .and_then(Value::as_array)
+                                {
+                                    for ar in arr {
+                                        if let Some(ao) = ar.as_object() {
+                                            let tb = crate::world_cache::WorldCache::ar_target(cur_blk, ao);
+                                            if !tb.is_empty() {
+                                                if let Some(t) = ao.get("toll").and_then(Value::as_i64) {
+                                                    adj_tolls.insert(tb, json!(t));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if !adj_tolls.is_empty() {
+                                    obj.insert("adjacent_tolls".into(), Value::Object(adj_tolls));
+                                }
+                            }
                             if let Some(hist) = obj.get_mut("history").and_then(Value::as_array_mut) {
                                 hist.truncate(8);
                             }

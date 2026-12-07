@@ -2041,6 +2041,25 @@ pub fn resolve_path(orig_path: &AttrPath, snap: &Snapshot) -> EvalValue {
             let Some(seedq) = &snap.seedq else {
                 return EvalValue::Unknown("seedq（本次快照没取到种子表）".to_string());
             };
+            if path.segments.len() == 1 {
+                if let Some(k) = path.segments[0].as_str() {
+                    if k.starts_with("spd_") {
+                        let q = snap
+                            .seeds
+                            .as_ref()
+                            .and_then(|sm| sm.get(k))
+                            .map_or(0, |s| s.quantity);
+                        return EvalValue::Int(q);
+                    }
+                    let up = k.to_ascii_uppercase();
+                    let q = seedq
+                        .get(k)
+                        .or_else(|| seedq.get(&up))
+                        .copied()
+                        .unwrap_or(0);
+                    return EvalValue::Int(q);
+                }
+            }
             resolve_counts_depth1(seedq, &path.segments, false, path)
         }
         "plots" => {
