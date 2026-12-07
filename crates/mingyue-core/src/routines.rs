@@ -2352,7 +2352,8 @@ impl RoutineTask for RoadSniperRoutine {
                 .unwrap_or("3,3")
                 .to_string();
 
-            // Find awake residents at `spawn_block` (`3,3`) with materials for at least a `small` repair (20 ore, 15 wood, 5 salt)
+            // Find awake unpossessed residents at `spawn_block` (`3,3`) with safe hunger (>= 150)
+            // and materials for at least a `small` repair (20 ore, 15 wood, 5 salt)
             let mut candidates: Vec<Resident> = ctx
                 .roster
                 .all_residents()
@@ -2360,6 +2361,8 @@ impl RoutineTask for RoadSniperRoutine {
                 .filter(|r| {
                     r.status == "awake"
                         && r.block.as_deref() == Some(spawn_block.as_str())
+                        && !ctx.possess.is_possessed(&r.lane)
+                        && r.hunger.unwrap_or(0.0) >= 150.0
                         && !resident_busy(ctx, r)
                         && !ctx.is_cooling(&r.slug, "road_snipe")
                         && r.inv.get("ore").copied().unwrap_or(0) >= 20
@@ -2383,7 +2386,7 @@ impl RoutineTask for RoadSniperRoutine {
                 return;
             }
 
-            // Look for an adjacent road from `spawn_block` with `toll > 0` and `max_claimable_now > 0` (or subsidized Ring-0 road)
+            // Look for an adjacent road from `spawn_block` with `toll > 0` and `repair_subsidy.max_claimable_now > 0`
             let target_opt: Option<(String, &'static str, i64)> = {
                 let blocks = ctx.world.blocks.read();
                 blocks
@@ -2397,11 +2400,23 @@ impl RoutineTask for RoadSniperRoutine {
                             if toll <= 0 {
                                 return None;
                             }
-                            let claimable = ao
-                                .get("max_claimable_now")
+                            let sub_obj = ao.get("repair_subsidy").and_then(Value::as_object);
+                            if sub_obj
+                                .and_then(|s| s.get("active"))
+                                .and_then(Value::as_bool)
+                                == Some(false)
+                            {
+                                return None;
+                            }
+                            let claimable = sub_obj
+                                .and_then(|s| {
+                                    s.get("max_claimable_now")
+                                        .or_else(|| s.get("remaining_budget_coins"))
+                                })
+                                .or_else(|| ao.get("max_claimable_now"))
                                 .or_else(|| ao.get("subsidy_remaining"))
                                 .and_then(Value::as_i64)
-                                .unwrap_or(1);
+                                .unwrap_or(0);
                             if claimable <= 0 {
                                 return None;
                             }
@@ -2434,7 +2449,10 @@ impl RoutineTask for RoadSniperRoutine {
                 "acct": probe.slug,
                 "why": format!("闪电抢修 {spawn_block}→{target_blk} 补贴路段（当前路费 {toll}，档位 {tier}）tape:road"),
                 "budget": { "coins": 0, "toll": 0, "moves": 0 },
-                "pre": [format!("me.block == \"{spawn_block}\"")],
+                "pre": [
+                    format!("me.block == \"{spawn_block}\""),
+                    format!("roads[\"{target_blk}\"] > 0")
+                ],
                 "do": [{ "repair": { "to": target_blk, "tier": tier } }],
                 "post": ["delta(inv.ore) < 0"],
                 "deadline_min": 5,

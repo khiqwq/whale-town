@@ -623,5 +623,57 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
     assert_eq!(vk["cost"]["RUBBER"], json!(4));
     assert_eq!(vk["cost"]["FRUIT"], json!(0));
 
+    // 8. Pure equipment `transfer(item=...)` allows `post: []` (exempt from bogus `delta(me.weight)`)
+    //    AND supports `items["itm_..."] == null` / `roads["6,3"] > 0` expressions!
+    let peer_slug = {
+        let rg = app.ctx.roster.read();
+        rg.res
+            .keys()
+            .find(|s| *s != &target_slug)
+            .expect("second resident exists")
+            .clone()
+    };
+    let item_xf_sub = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "测试纯装备转赠免 post 断言 tape:test",
+            "dry_run": true,
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"6,4\""],
+            "do": [{ "transfer": { "to": peer_slug, "item": "itm_aabbccdd01" } }],
+            "post": []
+        }),
+        "store",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(
+        item_xf_sub["ok"],
+        json!(true),
+        "pure item transfer with empty post should pass: {item_xf_sub}"
+    );
+
+    let item_xf_expr = app.ctx.engine.submit(
+        &json!({
+            "acct": target_slug,
+            "why": "测试 items 与 roads 命名空间断言 tape:test",
+            "dry_run": true,
+            "budget": { "coins": 0, "toll": 0, "moves": 0 },
+            "pre": ["me.block == \"6,4\"", "roads[\"6,3\"] > 0"],
+            "do": [{ "transfer": { "to": peer_slug, "item": "itm_aabbccdd02" } }],
+            "post": ["items[\"itm_aabbccdd02\"] == null"]
+        }),
+        "store",
+        "test",
+        true,
+        None,
+    );
+    assert_eq!(
+        item_xf_expr["ok"],
+        json!(true),
+        "items & roads namespace expressions should pass lint: {item_xf_expr}"
+    );
+
     app.shutdown();
 }

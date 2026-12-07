@@ -741,6 +741,7 @@ impl McpServer {
                             "fill": {"listing": "lst_xxx", "max_price": 100, "min_price": 0, "expected_qty": 10},
                             "gather_batch_start": {"batch_count": "10..=60", "difficulty": "normal|hard"},
                             "expedition_craft": {"recipe": "VOYAGE_KIT|WHALE_LURE|GOLDEN_LURE", "qty": 1, "flower": "LAVENDER|TULIP|ROSE", "src": "optional warehouse grid"},
+                            "transfer_item": {"to": "peer_slug", "item": "itm_xxx (道具不占 weight，post 可传 [] 或 items[\"itm_xxx\"] == null)"},
                             "unequip": {"slot": "vehicle|backpack|farm_tool|cookware|outfit"}
                         }
                     }),

@@ -1,4 +1,4 @@
-const SHELL_CACHE = 'mingyue-shell-v9';
+const SHELL_CACHE = 'mingyue-shell-v10';
 const SHELL_ASSETS = [
   './',
   './index.html',

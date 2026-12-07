@@ -14,6 +14,7 @@ use crate::roster::Roster;
 use crate::team::{PokeCallback, Team};
 use crate::util::{now_sec, DirtyTracker};
 use crate::world_cache::WorldCache;
+use futures::future::join_all;
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -729,66 +730,138 @@ impl HubContext {
         true
     }
 
+    /// Fast parallel fetch of all open listings owned by awake team residents in `block` (`?mine=true`, 1 RTT!).
+    pub async fn fetch_our_listings_in_block(&self, block: &str) -> Vec<Value> {
+        let awake_here: Vec<String> = self
+            .roster
+            .all_residents()
+            .into_iter()
+            .filter(|r| r.status == "awake" && r.block.as_deref() == Some(block))
+            .map(|r| r.slug)
+            .collect();
+        if awake_here.is_empty() {
+            return Vec::new();
+        }
+        let futs = awake_here.into_iter().filter_map(|s| {
+            let cred = self.cred_store.get(&s).ok()?;
+            let client = self.client.clone();
+            Some(async move {
+                let q = [("mine", "true"), ("limit", "100"), ("detail", "full")];
+                client
+                    .get_json("/trade-post/listings", &cred.permanent_token, Some(&q))
+                    .await
+                    .ok()
+                    .map(|resp| extract_list(&resp, &["items", "listings"]))
+                    .unwrap_or_default()
+            })
+        });
+        let batches = join_all(futs).await;
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for batch in batches {
+            for raw in batch {
+                let comp = compact_listing(&raw);
+                let ok_blk = comp
+                    .get("grid")
+                    .and_then(Value::as_str)
+                    .and_then(|g| g.strip_prefix("A:"))
+                    .and_then(|rest| rest.split_once(':'))
+                    .map_or(true, |(b, _)| b == block);
+                if !ok_blk {
+                    continue;
+                }
+                let is_new = comp
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map_or(true, |id| seen.insert(id.to_string()));
+                if is_new {
+                    out.push(comp);
+                }
+            }
+        }
+        out
+    }
+
     pub async fn scan_market(&self, block: &str) -> bool {
         let Some(slug) = self.awake_blocks().get(block).cloned() else {
             return false;
         };
-        if !self.scan_block(block).await {
+        let blk_age = {
+            let blks = self.world.blocks.read();
+            blks.get(block)
+                .and_then(|b| b.get("updated_at"))
+                .and_then(Value::as_f64)
+                .map_or(f64::INFINITY, |ts| now_sec() - ts)
+        };
+        if blk_age > 180.0 && !self.scan_block(block).await {
             return false;
         }
         let Ok(cred) = self.cred_store.get(&slug) else {
             return false;
         };
 
-        let mut listings = Vec::new();
-        let mut total_listings: Option<u64> = None;
-        for page in 0..12 {
-            let offset_str = (page * 100).to_string();
-            let q = [
-                ("limit", "100"),
-                ("offset", offset_str.as_str()),
-                ("detail", "full"),
-            ];
-            match self
-                .client
-                .get_json("/trade-post/listings", &cred.permanent_token, Some(&q))
-                .await
-            {
-                Ok(resp) => {
-                    if total_listings.is_none() {
-                        total_listings = resp
+        // Run general top-2-page scan (200 newest listings), parallel `mine=true` scan, and `/merchants` concurrently!
+        let general_fut = async {
+            let mut ls = Vec::new();
+            let mut tot: Option<u64> = None;
+            for page in 0..2 {
+                let offset_str = (page * 100).to_string();
+                let q = [
+                    ("limit", "100"),
+                    ("offset", offset_str.as_str()),
+                    ("detail", "full"),
+                ];
+                match self
+                    .client
+                    .get_json("/trade-post/listings", &cred.permanent_token, Some(&q))
+                    .await
+                {
+                    Ok(resp) => {
+                        if tot.is_none() {
+                            tot = resp
+                                .get("pagination")
+                                .and_then(|p| p.get("total"))
+                                .and_then(Value::as_u64);
+                        }
+                        ls.extend(extract_list(&resp, &["items", "listings"]));
+                        let has_more = resp
                             .get("pagination")
-                            .and_then(|p| p.get("total"))
-                            .and_then(Value::as_u64);
+                            .and_then(|p| p.get("has_more"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !has_more {
+                            break;
+                        }
                     }
-                    listings.extend(extract_list(&resp, &["items", "listings"]));
-                    let has_more = resp
-                        .get("pagination")
-                        .and_then(|p| p.get("has_more"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !has_more {
-                        break;
-                    }
-                }
-                Err(exc) => {
-                    let mut mk = self.world.market.write();
-                    let entry = mk.entry(block.to_string()).or_insert_with(|| json!({}));
-                    if let Some(eo) = entry.as_object_mut() {
-                        eo.insert("error".into(), json!(exc.code));
-                    }
-                    return false;
+                    Err(exc) => return Err(exc),
                 }
             }
-        }
+            Ok((ls, tot))
+        };
+        let mine_fut = self.fetch_our_listings_in_block(block);
+        let merch_fut = async {
+            match self
+                .client
+                .get_json("/merchants", &cred.permanent_token, None)
+                .await
+            {
+                Ok(r) => extract_list(&r, &["items", "merchants", "orders"]),
+                Err(_) => Vec::new(),
+            }
+        };
 
-        let merchants_raw = match self
-            .client
-            .get_json("/merchants", &cred.permanent_token, None)
-            .await
-        {
-            Ok(r) => extract_list(&r, &["items", "merchants", "orders"]),
-            Err(_) => Vec::new(),
+        let (gen_res, mine_compacted, merchants_raw) =
+            tokio::join!(general_fut, mine_fut, merch_fut);
+        let (listings, total_listings) = match gen_res {
+            Ok(pair) => pair,
+            Err(exc) => {
+                let mut mk = self.world.market.write();
+                let entry = mk.entry(block.to_string()).or_insert_with(|| json!({}));
+                if let Some(eo) = entry.as_object_mut() {
+                    eo.insert("error".into(), json!(exc.code));
+                }
+                return false;
+            }
         };
 
         {
@@ -842,15 +915,31 @@ impl HubContext {
             self.world.sweep_soon(&slug, false);
         }
 
-        let ours_ls: Vec<Value> = compacted
-            .iter()
-            .filter(|x| {
-                x.get("seller_id")
+        let mut ours_seen: HashSet<String> = HashSet::new();
+        let mut ours_ls: Vec<Value> = Vec::new();
+        for x in mine_compacted {
+            let is_new = x
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or(true, |id| ours_seen.insert(id.to_string()));
+            if is_new {
+                ours_ls.push(x);
+            }
+        }
+        for x in &compacted {
+            if x.get("seller_id")
+                .and_then(Value::as_str)
+                .map_or(false, |sid| ours_rids.contains(sid))
+            {
+                let is_new = x
+                    .get("id")
                     .and_then(Value::as_str)
-                    .map_or(false, |sid| ours_rids.contains(sid))
-            })
-            .cloned()
-            .collect();
+                    .map_or(true, |id| ours_seen.insert(id.to_string()));
+                if is_new {
+                    ours_ls.push(x.clone());
+                }
+            }
+        }
         // Always pin ALL `our_listings` at the very top so large central hubs (`3,3` 900+ listings)
         // never truncate our team's active orders, then append up to 250 external listings!
         let mut kept: Vec<Value> = ours_ls.clone();

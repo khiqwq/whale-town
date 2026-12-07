@@ -1626,11 +1626,13 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
         // 3. get_market
         mk_tool(
             "get_market",
-            "某区块的完整盘口：挂单（含求购、我方全部在架单 our_listings）和商人单。可传 side 过滤，传 fresh=true 强制刷新。",
+            "某区块的完整盘口：挂单（含求购、我方全部在架单 our_listings 置顶）和商人单。可传 our_only=true 仅极速查我方挂单，或传 side / item 过滤，传 fresh=true 强制刷新。",
             schema_obj(
                 json!({
                     "block": {"type": "string"},
                     "side": {"type": "string"},
+                    "item": {"type": "string"},
+                    "our_only": {"type": "boolean"},
                     "fresh": {"type": "boolean"}
                 }),
                 &[],
@@ -1641,6 +1643,61 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                 Box::pin(async move {
                     let block = args.get("block").and_then(Value::as_str).unwrap_or("3,3");
                     let fresh = args.get("fresh").and_then(Value::as_bool).unwrap_or(false);
+                    let our_only = args.get("our_only").and_then(Value::as_bool).unwrap_or(false);
+                    let side_opt = args.get("side").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+                    let item_opt = args.get("item").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+
+                    let match_filter = |x: &Value| -> bool {
+                        if let Some(sd) = side_opt {
+                            let want = sd.to_ascii_uppercase();
+                            if !x.get("side").and_then(Value::as_str).map_or(false, |s| s.to_ascii_uppercase().starts_with(&want)) {
+                                return false;
+                            }
+                        }
+                        if let Some(it) = item_opt {
+                            let want_it = it.to_ascii_uppercase();
+                            let code = x
+                                .get("item")
+                                .or_else(|| x.get("goods_code"))
+                                .or_else(|| x.get("resource_type"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !code.to_ascii_uppercase().contains(&want_it) {
+                                return false;
+                            }
+                        }
+                        true
+                    };
+
+                    // Fast path (<0.4s): `our_only=true` skips general 1,000+ listing scan completely!
+                    if our_only {
+                        let cur_upd = ctx.world.market.read().get(block).and_then(|m| m.get("updated_at")).and_then(Value::as_f64).unwrap_or(0.0);
+                        let mut ols = if fresh || now_sec() - cur_upd > 45.0 {
+                            let live_ols = ctx.fetch_our_listings_in_block(block).await;
+                            if let Some(m_obj) = ctx.world.market.write().get_mut(block).and_then(Value::as_object_mut) {
+                                m_obj.insert("our_listings".into(), json!(live_ols));
+                            }
+                            live_ols
+                        } else {
+                            ctx.world
+                                .market
+                                .read()
+                                .get(block)
+                                .and_then(|m| m.get("our_listings"))
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default()
+                        };
+                        ols.retain(&match_filter);
+                        return json!({
+                            "block": block,
+                            "our_only": true,
+                            "age_sec": 0,
+                            "our_listings": ols,
+                            "listings": ols,
+                        });
+                    }
+
                     let cur_upd = ctx.world.market.read().get(block).and_then(|m| m.get("updated_at")).and_then(Value::as_f64).unwrap_or(0.0);
                     if fresh || now_sec() - cur_upd > 90.0 {
                         ctx.scan_market(block).await;
@@ -1674,17 +1731,12 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
                     let age = (now_sec() - upd).max(0.0) as i64;
                     let mut out = m.as_object().cloned().unwrap_or_default();
                     out.insert("age_sec".into(), json!(age));
-                    if let Some(side) = args.get("side").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                        let want = side.to_ascii_uppercase();
+                    if side_opt.is_some() || item_opt.is_some() {
                         if let Some(ls) = out.get_mut("listings").and_then(Value::as_array_mut) {
-                            ls.retain(|x| {
-                                x.get("side").and_then(Value::as_str).map_or(false, |s| s.to_ascii_uppercase().starts_with(&want))
-                            });
+                            ls.retain(&match_filter);
                         }
                         if let Some(ols) = out.get_mut("our_listings").and_then(Value::as_array_mut) {
-                            ols.retain(|x| {
-                                x.get("side").and_then(Value::as_str).map_or(false, |s| s.to_ascii_uppercase().starts_with(&want))
-                            });
+                            ols.retain(&match_filter);
                         }
                     }
                     if age > 300 {

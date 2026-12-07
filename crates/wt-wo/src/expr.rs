@@ -26,8 +26,8 @@ use thiserror::Error;
 
 /// Built-in root namespaces available in `pre` and `post` assertions.
 pub const BUILTIN_NAMESPACES: &[&str] = &[
-    "goods", "grid", "gridplot", "inv", "listing", "me", "merchant", "owned", "plots", "seedq",
-    "seeds", "subusers", "wh",
+    "goods", "grid", "gridplot", "inv", "items", "listing", "me", "merchant", "owned", "plots",
+    "roads", "seedq", "seeds", "subusers", "wh",
 ];
 
 /// Data section hint used by `needed_sections` to minimize snapshot HTTP calls.
@@ -68,6 +68,8 @@ fn global_ns_registry() -> &'static NamespaceRegistry {
         m.insert("listing".to_string(), Some(SnapshotSection::Listings));
         m.insert("merchant".to_string(), Some(SnapshotSection::Merchants));
         m.insert("subusers".to_string(), Some(SnapshotSection::Subusers));
+        m.insert("items".to_string(), Some(SnapshotSection::MeFull));
+        m.insert("roads".to_string(), Some(SnapshotSection::Roads));
         NamespaceRegistry {
             namespaces: RwLock::new(m),
         }
@@ -962,6 +964,7 @@ pub struct Snapshot {
     pub listings: Option<BTreeMap<String, ListingSnapshot>>,
     pub merchants: Option<BTreeMap<String, MerchantSnapshot>>,
     pub subusers: Option<BTreeMap<String, Map<String, Value>>>,
+    pub items: Option<BTreeMap<String, Map<String, Value>>>,
     pub reclaim_sites: Vec<Value>,
     pub system_notice: Option<Value>,
     pub transfers_in: Option<Vec<Value>>,
@@ -1162,6 +1165,32 @@ impl Snapshot {
         if let Some(sub_arr) = obj.get("subusers").and_then(Value::as_array) {
             snap.ingest_subusers(sub_arr);
         }
+        if obj.contains_key("items") || obj.contains_key("equipped") {
+            let mut imap: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+            if let Some(it_arr) = obj.get("items").and_then(Value::as_array) {
+                for it in it_arr {
+                    if let Some(im) = it.as_object() {
+                        if let Some(iid) = im.get("item_id").and_then(Value::as_str) {
+                            let mut entry = im.clone();
+                            entry.insert("exists".into(), json!(true));
+                            imap.insert(iid.to_string(), entry);
+                        }
+                    }
+                }
+            }
+            for (slot, eq_m) in &eq_by_slot {
+                if let Some(iid) = eq_m.get("item_id").and_then(Value::as_str) {
+                    let mut entry = eq_m.clone();
+                    entry.entry("slot".to_string()).or_insert_with(|| json!(slot));
+                    entry.insert("equipped".into(), json!(true));
+                    entry.insert("exists".into(), json!(true));
+                    imap.insert(iid.to_string(), entry);
+                }
+            }
+            if obj.get("items").is_some() {
+                snap.items = Some(imap);
+            }
+        }
         if let Some(rec_arr) = obj.get("reclaim_sites").and_then(Value::as_array) {
             snap.reclaim_sites = rec_arr.iter().filter(|x| x.is_object()).cloned().collect();
         }
@@ -1358,6 +1387,9 @@ impl Snapshot {
         }
         if let Some(subusers) = &self.subusers {
             out.insert("subusers".into(), json!(subusers));
+        }
+        if let Some(items) = &self.items {
+            out.insert("items".into(), json!(items));
         }
         if !self.reclaim_sites.is_empty() {
             out.insert("reclaim_sites".into(), json!(self.reclaim_sites));
@@ -1977,7 +2009,10 @@ pub fn resolve_path(orig_path: &AttrPath, snap: &Snapshot) -> EvalValue {
                 };
                 &rewritten
             } else if orig_path.segments.len() >= 2
-                && matches!(first, "inv" | "goods" | "seeds" | "seedq" | "subusers")
+                && matches!(
+                    first,
+                    "inv" | "goods" | "seeds" | "seedq" | "subusers" | "items" | "roads"
+                )
             {
                 rewritten = AttrPath {
                     root: first.to_string(),
@@ -2143,6 +2178,45 @@ pub fn resolve_path(orig_path: &AttrPath, snap: &Snapshot) -> EvalValue {
                 d
             });
             resolve_json_segments(&Value::Object(entry), &path.segments[1..], path)
+        }
+        "items" => {
+            let Some(items) = &snap.items else {
+                return EvalValue::Unknown("items（本次快照没取到装备道具表）".to_string());
+            };
+            let Some(iid) = path.segments.first().and_then(PathSeg::as_str) else {
+                return EvalValue::Unknown(path.format_display());
+            };
+            if path.segments.len() == 1 {
+                return match items.get(iid) {
+                    Some(entry) => EvalValue::Json(Value::Object(entry.clone())),
+                    None => EvalValue::Null,
+                };
+            }
+            let entry = items.get(iid).cloned().unwrap_or_else(|| {
+                let mut d = Map::new();
+                d.insert("status".into(), json!("GONE"));
+                d.insert("where".into(), json!("GONE"));
+                d.insert("exists".into(), json!(false));
+                d.insert("equipped".into(), json!(false));
+                d.insert("durability".into(), json!(0));
+                d
+            });
+            resolve_json_segments(&Value::Object(entry), &path.segments[1..], path)
+        }
+        "roads" => {
+            let Some(roads) = &snap.adjacent_roads else {
+                return EvalValue::Unknown("roads（本次快照没取到相邻道路路费）".to_string());
+            };
+            if path.segments.len() != 1 {
+                return EvalValue::Unknown(path.format_display());
+            }
+            let Some(to_blk) = path.segments[0].as_str() else {
+                return EvalValue::Unknown(path.format_display());
+            };
+            match roads.get(to_blk) {
+                Some(&toll) => EvalValue::Int(toll),
+                None => EvalValue::Null,
+            }
         }
         custom_ns => {
             let Some(val) = snap.custom.get(custom_ns) else {

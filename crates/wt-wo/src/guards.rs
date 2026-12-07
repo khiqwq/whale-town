@@ -721,6 +721,29 @@ impl GuardRule for MoveTollHungerGuard {
                         sim_block.as_deref(),
                         s.args.get("to").and_then(Value::as_str),
                     ) {
+                        let known_toll = if move_idx == 0 {
+                            ctx.snap
+                                .adjacent_roads
+                                .as_ref()
+                                .and_then(|r| r.get(to_blk))
+                                .copied()
+                        } else {
+                            ctx.snap
+                                .road_tolls
+                                .get(&(from_blk.to_string(), to_blk.to_string()))
+                                .copied()
+                        };
+                        if let Some(raw_t) = known_toll {
+                            let prior_red = repaired_drop
+                                .get(&(from_blk.to_string(), to_blk.to_string()))
+                                .copied()
+                                .unwrap_or(0);
+                            if raw_t - prior_red <= 0 {
+                                ctx.push_failure(format!(
+                                    "{tag}：路段 {from_blk}→{to_blk} 当前实时路费已为 0（满分路），无需修缮（已拦截避免空跑扣饱食）"
+                                ));
+                            }
+                        }
                         let drop_pts = match s
                             .args
                             .get("tier")

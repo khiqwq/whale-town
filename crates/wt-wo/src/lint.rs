@@ -260,6 +260,9 @@ impl LintReport {
                     move_count += 1;
                     need.insert(SnapshotSection::Roads);
                 }
+                "repair" => {
+                    need.insert(SnapshotSection::Roads);
+                }
                 "list" => {
                     if s.args.get("side").and_then(Value::as_str) == Some("SELL_GRID") {
                         need.insert(SnapshotSection::Grids);
@@ -746,7 +749,8 @@ fn is_step_post_exempt(step: &LintStep, opts: &LintOptions) -> bool {
         return true;
     }
     if step.verb == "transfer"
-        && (step.args.contains_key("artwork")
+        && (step.args.contains_key("item")
+            || step.args.contains_key("artwork")
             || step.args.contains_key("outfit")
             || step.args.contains_key("subuser"))
     {
