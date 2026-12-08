@@ -461,6 +461,15 @@ ensure_workers() {
       logf "[supervisor] dsh model credential missing (CODEFLOW_API_KEY); not spawning dsh workers"
       DSH_CRED_MISSING_LOGGED=1
     fi
+    # Loops started by an older supervisor (e.g. from the main workspace) would
+    # otherwise keep idling/erroring forever; they are ours to stop.
+    local stale
+    stale=$(pids_with_cmd "$ROOT/scripts/continuous/dsh-worker-loop.sh" "$RUNTIME/dsh-worker-loop.sh" | tr '\n' ' ')
+    if [[ -n "${stale// /}" ]]; then
+      logf "[supervisor] stopping stale dsh worker loops (no credential): $stale"
+      for wid_pid in $stale; do kill_tree "$wid_pid"; done
+      rm -f "$RUNTIME"/workers/dsh-*.pid 2>/dev/null || true
+    fi
     ensure_rpm_hammer
     start_bg git-sync "$git" bash "$git"
     if [[ -f "$ROOT/scripts/continuous/taskboard.py" ]]; then
