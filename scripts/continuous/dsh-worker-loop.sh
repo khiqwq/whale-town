@@ -106,7 +106,8 @@ while true; do
     echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR ===="
     cd "$WORKDIR"
     dsh_args=(--profile whale --approval-policy never --permission-mode danger-full-access)
-    [[ -f "$PATCH_YML" ]] && dsh_args+=(--patch "$PATCH_YML")
+    # NB: never end a `set -e` line with a failing `[[ ]] && ...` guard.
+    if [[ -f "$PATCH_YML" ]]; then dsh_args+=(--patch "$PATCH_YML"); fi
     dsh_args+=(--add-dir "$ROOT" --add-dir "$WORKDIR")
     timeout "$RUN_TIMEOUT" dsh "${dsh_args[@]}" "${TASK_BASE}$(append_hints)" || echo "dsh_exit:$?"
   } >>"$LOG" 2>&1 || true
