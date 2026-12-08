@@ -199,6 +199,22 @@ while (( runs < MAX_RUNS )); do
       "$(build_task)" || rc=$?
     echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
+  # 2) Retry the SAME session once on a transient model error: a completed
+  #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
+  #    gets one continuation instead of a fresh, contextless prompt.
+  if [[ "$rc" -ne 124 && -n "${DSH_RETRY_ON_ERROR:-1}" && "$DSH_RETRY_ON_ERROR" != 0 ]]; then
+    if tail -n 400 "$LOG" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
+       ! tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL'; then
+      SID=$(sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' "$LOG" | tail -n 1)
+      if [[ -n "$SID" ]]; then
+        echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
+        timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --session-id "$SID" --approval-policy never \
+          --permission-mode danger-full-access "${PATCH_ARGS[@]}" \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
+          || echo "dsh_resume_exit:$?" >>"$LOG"
+      fi
+    fi
+  fi
   echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
 

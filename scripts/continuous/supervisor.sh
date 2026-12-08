@@ -439,10 +439,33 @@ ensure_rpm_hammer() {
   start_bg rpm-hammer "$rpm" python3 "$rpm"
 }
 
+# dsh needs a model credential.  Without it every run dies instantly with
+# MISSING_CREDENTIAL: the supervisor would restart it forever and the logs fill
+# with spin.  Detect it once per cycle and pause spawning until it is fixed.
+DSH_CRED_MISSING_LOGGED=0
+dsh_credential_ok() {
+  [[ -n "${CODEFLOW_API_KEY:-}${OPENAI_API_KEY:-}" ]] && return 0
+  local home="${DSH_HOME:-$HOME/.dsh}"
+  if command -v grep >/dev/null 2>&1 && grep -rls "CODEFLOW_API_KEY" "$home/storages" "$home/profiles" 2>/dev/null | grep -q .; then
+    return 0
+  fi
+  return 1
+}
+
 ensure_workers() {
   local i=0 dsh git wid
   dsh=$(script_path dsh-worker-loop.sh)
   git=$(script_path git-sync-loop.sh)
+  if ! dsh_credential_ok; then
+    if (( DSH_CRED_MISSING_LOGGED == 0 )); then
+      logf "[supervisor] dsh model credential missing (CODEFLOW_API_KEY); not spawning dsh workers"
+      DSH_CRED_MISSING_LOGGED=1
+    fi
+    ensure_rpm_hammer
+    start_bg git-sync "$git" bash "$git"
+    return 0
+  fi
+  DSH_CRED_MISSING_LOGGED=0
   while [[ $i -lt $N_ANALYZE ]]; do
     wid="a$i"
     start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
