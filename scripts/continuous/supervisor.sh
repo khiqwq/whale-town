@@ -276,6 +276,22 @@ start_bg() {
 
   rm -f "$pidfile" 2>/dev/null || true
 
+  # dsh worker slots: a quick exit is a crash on the current script revision,
+  # not a transient.  Park the slot after DSH_REV_MAX_FAIL such exits instead
+  # of respawning it forever (see rev_fail_count).
+  local rev="" rev_n=0
+  if [[ "$name" == dsh-* ]]; then
+    rev=$(dsh_rev)
+    rev_n=$(rev_fail_count "$name" "$rev")
+    if (( DSH_REV_MAX_FAIL > 0 && rev_n >= DSH_REV_MAX_FAIL )); then
+      if [[ "$REV_PARKED" != *" $name:$rev "* ]]; then
+        logf "[supervisor] $name parked after $rev_n quick exits on rev $rev (fix dsh-worker-loop.sh; edit bumps the revision)"
+        REV_PARKED="$REV_PARKED $name:$rev "
+      fi
+      return 0
+    fi
+  fi
+
   if (( next_start > 0 )); then
     if (( now < next_start )); then return 0; fi
     # Pending backoff elapsed; start with the accumulated failure count.
@@ -288,6 +304,7 @@ start_bg() {
     delay=$(backoff_delay "$failures" 30)
     next_start=$(( now + delay ))
     state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
+    if [[ -n "$rev" ]]; then rev_fail_bump "$name" "$rev"; fi
     logf "[supervisor] $name quick exit; backoff ${delay}s (failures=$failures)"
     return 0
   fi
@@ -613,6 +630,36 @@ prune_pidfiles() {
     esac
     if ! pid_matches "$pid" "$marker"; then rm -f "$f" 2>/dev/null || true; fi
   done
+}
+
+# A worker that keeps dying on the same in-memory revision is a frozen defect
+# (observed: analyze-5 re-ran one bash syntax error every 30s backoff for an
+# hour, its log cycling once every few minutes).  Count quick exits per
+# revision and park the slot at 0 spawns instead of backoff-looping; a new
+# revision (edited script) clears the count, so a fix needs no restart.
+DSH_REV_MAX_FAIL="${DSH_REV_MAX_FAIL:-6}"
+[[ "$DSH_REV_MAX_FAIL" =~ ^[0-9]+$ ]] || DSH_REV_MAX_FAIL=6
+DSH_REV_STATE="$RUNTIME/workers/.revfail"
+REV_PARKED=""
+rev_fail_count() {
+  local name="$1" rev="$2" n
+  [[ -r "$DSH_REV_STATE" ]] || { echo 0; return 0; }
+  n=$(awk -v n="$name" -v r="$rev" '$1 == n && $2 == r { print $3; found = 1 } END { if (!found) print 0 }' "$DSH_REV_STATE" 2>/dev/null || echo 0)
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  echo "$n"
+}
+rev_fail_bump() {
+  local name="$1" rev="$2" n tmp
+  n=$(rev_fail_count "$name" "$rev")
+  n=$(( n + 1 ))
+  tmp="$DSH_REV_STATE.tmp.$$"
+  { [[ -r "$DSH_REV_STATE" ]] && awk -v n="$name" -v r="$rev" '!($1 == n && $2 == r)' "$DSH_REV_STATE"
+    printf '%s %s %s\n' "$name" "$rev" "$n"; } >"$tmp" 2>/dev/null && mv -f "$tmp" "$DSH_REV_STATE" 2>/dev/null || true
+}
+dsh_rev() {
+  local rev
+  rev=$(stat -c '%Y:%s' "$ROOT/scripts/continuous/dsh-worker-loop.sh" 2>/dev/null || true)
+  printf '%s' "${rev:-0:0}"
 }
 
 logf "supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY rpm_target=$RPM_TARGET telemetry=$DSH_TELEMETRY_MODE rpm_paused=$(whale_rpm_paused && echo 1 || echo 0) root=$ROOT"

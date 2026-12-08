@@ -179,15 +179,28 @@ def cap_text(text: str, limit: int = TEXT_CAP) -> str:
     return text
 
 
-def worker_offset(wid: str, n_analyze: int) -> int | None:
+def worker_offset(wid: str, n_analyze: int, n_edit: int | None = None) -> int | None:
+    """Slot of ``wid`` in ``[0, n_workers)``; ``None`` when ``wid`` is unparsable.
+
+    ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i``.  Indices past their own
+    group are folded back into range (``a<i>`` -> ``i % n_analyze``): the old
+    formula returned a bare ``idx``, so with the default 6 analyze workers
+    ``a6``/``a7`` aliased ``e0``/``e1`` and ``e2`` (offset 8) fell outside the
+    ``range(0, len(items), 8)`` stride -- those workers were fed *another*
+    worker's items and never their own slice (答完即丢).
+    """
     m = re.fullmatch(r"\s*([A-Za-z]*)(\d+)\s*", str(wid or ""))
     if not m:
         return None
     prefix, idx = m.group(1).lower(), int(m.group(2))
+    if n_edit is None:
+        n_edit = env_int("DSH_EDIT_WORKERS", 2)
+    n_analyze = max(1, n_analyze)
+    n_edit = max(1, n_edit)
     if prefix in ("", "a"):
-        return idx
+        return idx % n_analyze
     if prefix == "e":
-        return n_analyze + idx
+        return n_analyze + idx % n_edit
     return None
 
 
@@ -511,7 +524,8 @@ def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) 
     deliverable once, then again only after ``rework_gap_sec(cycles)``, and
     never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
     """
-    if not is_available_for(entry, "", now):
+    src = str(item.get("src") or "insights")
+    if not is_available_for(entry, "", now, src):
         return False
     if entry:
         try:
@@ -519,6 +533,11 @@ def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) 
         except (TypeError, ValueError):
             cycles = 0
         max_cycles = max(0, env_int("RPM_MAX_WORK_CYCLES", 1))
+        # An advisories row is a one-shot work item: once committed it stays
+        # spent even when the cycle cap is raised, because re-offering it only
+        # re-derives an answer that already exists (空转).
+        if src == "advisories" and int(entry.get("ts_consumed") or 0) > 0:
+            return False
         if cycles >= max_cycles:
             return False
     return True

@@ -44,6 +44,9 @@ def main() -> int:
             RPM_INSIGHTS_PATH=os.path.join(tmp, "insights.json"),  # absent
             RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "consumed.json"),
             DSH_ANALYZE_WORKERS="1",
+            # n_workers = analyze + edit; the slice stride must be 1 so a
+            # single worker can reach both queued rows.
+            DSH_EDIT_WORKERS="0",
             RPM_INSIGHT_MAX="4",
         )
         hammer = _load_hammer()
@@ -81,7 +84,10 @@ def main() -> int:
         #    worker spent a full run re-deriving a committed answer
         #    (consumed.json: ts_consumed set, cycles 0/1).  A committed
         #    advisories.jsonl row is one-shot and must stay unclaimable.
-        env_zero = dict(env, RPM_INSIGHT_REUSE_SEC="0")
+        #    A huge RPM_MAX_WORK_CYCLES lifts the generic cycle cap so only the
+        #    one-shot advisory rule can keep the committed row unclaimable
+        #    (note: 0 does *not* disable that cap, it blocks every entry).
+        env_zero = dict(env, RPM_INSIGHT_REUSE_SEC="0", RPM_MAX_WORK_CYCLES="1000")
         refed = subprocess.run(
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
