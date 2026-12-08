@@ -8,6 +8,9 @@ each unique answer as a concrete task candidate and maintains
 
     {"ts":..., "pending":[{"id","tag","title","status","ts"}...], "done":{id:ts}}
 
+* items consumed by a worker (``rpm-consumer.py --commit``, i.e. present in
+  .runtime/rpm/consumed.json with a ``ts_consumed``) are moved from ``pending``
+  to ``done``, so the queue is worked off instead of living until the TTL;
 * dedupe by content key (same answer never queued twice);
 * drop synthetic slogans (tag ``lane`` / "1. x 2. y" enumerations without a
   file/function reference) — a worker can only answer "不成立", so queueing
@@ -37,6 +40,9 @@ ADVISORIES = os.environ.get(
     "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
 )
 BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.json"))
+CONSUMED = os.environ.get(
+    "RPM_CONSUMED_PATH", os.path.join(RUNTIME, "rpm", "consumed.json")
+)
 MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
 TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
 MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
@@ -120,6 +126,38 @@ def write_board(board: dict) -> None:
         except OSError:
             pass
         raise
+
+
+def load_consumed_keys() -> set[str]:
+    """Keys a worker actually committed (``rpm-consumer.py --commit``).
+
+    Accepts ``{"entries": {...}}`` (what rpm-consumer.py writes) or a bare
+    mapping.  Only entries with a truthy ``ts_consumed`` count: the consumer
+    also writes ``ts_worked`` for insights merely *dispatched* to a worker
+    (``mark_dispatched``), which are not completed.  A missing or corrupt file
+    means "nothing consumed yet", never an error.
+    """
+    try:
+        with open(CONSUMED, encoding="utf-8", errors="replace") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        entries = data  # tolerate a bare mapping
+    keys = set()
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        try:
+            consumed = int(entry.get("ts_consumed") or 0)
+        except (TypeError, ValueError):
+            consumed = 0
+        if consumed > 0:
+            keys.add(key)
+    return keys
 
 
 def _iter_jsonl(path: str):

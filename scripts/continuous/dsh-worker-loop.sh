@@ -12,8 +12,11 @@
 # * Holds .runtime/workers/<name>.lock so only one loop (and thus one dsh)
 #   runs per worker; a second copy exits immediately.
 # * Every child `dsh` runs under `timeout DSH_RUN_TIMEOUT_SEC`.
-# * edit mode idles without claiming an insight: git-sync-loop.sh never merges
-#   worktree changes, so a claimed insight there could not land.
+# * edit mode claims insights like analyze mode and works them in its own
+#   worktree; git-sync-loop.sh snapshots that worktree onto wha1/w<WID> and
+#   merges wha1/* back into main, so the change lands.  (It used to idle
+#   unconditionally on the stale claim that worktree changes are never merged,
+#   which kept half the fleet — the half that can actually edit — idle forever.)
 # * When nothing is claimable (hammer paused -> no new insights), consult_step
 #   asks CodeFlow one grounded question about a real source file
 #   (reasoning_effort=none), persists it via rpm-consumer.py --add-entries and
@@ -347,16 +350,6 @@ while (( runs < MAX_RUNS )); do
     fi
   fi
   runs=$(( runs + 1 ))
-
-  # 0) Edit workers run in a worktree whose changes git-sync never merges, so a
-  #    claimed insight can never become a landed change there.  Releasing it
-  #    (and skipping the commit below) keeps the answer claimable by an
-  #    analyze worker instead of burning it for a run that changes nothing.
-  if [[ "$MODE" == "edit" ]]; then
-    echo "$(date -Is) worker $WID mode=edit: worktree changes are not merged; idle ${SLEEP_SEC}s (insight not claimed)" >>"$LOG"
-    sleep "$SLEEP_SEC"
-    continue
-  fi
 
   # 1) Claim a reviewed work item for THIS run (disjoint per worker, at most
   #    once per insight).  No item -> no request: an ungrounded "go optimize

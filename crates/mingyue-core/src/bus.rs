@@ -15,6 +15,8 @@ use tokio::sync::broadcast;
 pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
 pub const MAX_DATA_BYTES: usize = 4096;
 pub const DEFAULT_KEEP_EVENTS: usize = 1000;
+/// Upper bound applied to the restored event ring buffer (each event can hold a ~4KB payload).
+pub const MAX_KEEP_EVENTS: usize = 10_000;
 
 /// Callback invoked synchronously when a new event is emitted (used by `Possession` for 0.1ms `wait` wakeup).
 pub type BusListener = Arc<dyn Fn(&Value) + Send + Sync>;
@@ -40,9 +42,14 @@ impl std::fmt::Debug for Bus {
     }
 }
 
+/// Normalize a persisted keep value into `16..=MAX_KEEP_EVENTS`.
+pub fn clamp_keep(n: usize) -> usize {
+    n.clamp(16, MAX_KEEP_EVENTS)
+}
+
 impl Bus {
     pub fn new(log_file: Option<PathBuf>, keep: usize) -> Self {
-        let keep = keep.max(16);
+        let keep = clamp_keep(keep);
         let mut events = VecDeque::with_capacity(keep);
         let mut max_seq = 0u64;
 
@@ -302,5 +309,14 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
         assert!(bus.after(5, 10, None, None).is_empty());
+    }
+
+    #[test]
+    fn keep_is_clamped_to_bounds() {
+        assert_eq!(clamp_keep(0), 16);
+        assert_eq!(clamp_keep(8), 16);
+        assert_eq!(clamp_keep(800), 800);
+        assert_eq!(clamp_keep(DEFAULT_KEEP_EVENTS), DEFAULT_KEEP_EVENTS);
+        assert_eq!(clamp_keep(usize::MAX), MAX_KEEP_EVENTS);
     }
 }
