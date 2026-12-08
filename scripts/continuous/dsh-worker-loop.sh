@@ -42,6 +42,13 @@ RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 # poll slowly (it wakes immediately when new insights appear or on resume).
 PAUSED_IDLE_SEC="${DSH_PAUSED_IDLE_SEC:-120}"
 PAUSED_FILE="${RPM_PAUSED_FILE:-$RUNTIME/RPM_PAUSED}"
+# Absolute path to the dsh launcher.  PATH lookups in this environment are
+# unreliable (another user's shim can shadow it), so resolve it once here.
+DSH_BIN="${DSH_BIN:-}"
+if [[ -z "$DSH_BIN" ]]; then
+  DSH_BIN=$(command -v dsh 2>/dev/null || true)
+  [[ -n "$DSH_BIN" ]] || DSH_BIN="/home/box/.local/bin/dsh"
+fi
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
 [[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=3
@@ -254,11 +261,14 @@ while (( runs < MAX_RUNS )); do
     # A run can legitimately last up to RUN_TIMEOUT; without this ticker the
     # heartbeat freezes and status/supervisor mistake a busy worker for a dead
     # one (then respawn it into a second, redundant request).
-    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
+    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) 9>&- &
     HB_TICKER=$!
-    timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --approval-policy never --permission-mode danger-full-access \
-      "${PATCH_ARGS[@]}" \
-      --add-dir "$ROOT" --add-dir "$WORKDIR" \
+    # Flag order matters: the dsh launcher only accepts --patch BEFORE it hands
+    # off to the profile app's own flags (--approval-policy etc.); with them in
+    # front every run died instantly with "unknown option '--patch'".
+    timeout -k 30 "$RUN_TIMEOUT" "$DSH_BIN" --profile whale "${PATCH_ARGS[@]}" \
+      --approval-policy never --permission-mode danger-full-access \
+      --add-dir "$ROOT" --add-dir "$WORKDIR" 9>&- \
       "$(build_task)" || rc=$?
     kill "$HB_TICKER" 2>/dev/null || true
     wait "$HB_TICKER" 2>/dev/null || true
@@ -276,9 +286,9 @@ while (( runs < MAX_RUNS )); do
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
         resume_rc=0
-        timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --session-id "$SID" --approval-policy never \
-          --permission-mode danger-full-access "${PATCH_ARGS[@]}" \
-          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
+        timeout -k 30 "$RUN_TIMEOUT" "$DSH_BIN" --profile whale "${PATCH_ARGS[@]}" --session-id "$SID" \
+          --approval-policy never --permission-mode danger-full-access \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" 9>&- "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
           || resume_rc=$?
         echo "dsh_resume_exit:$resume_rc" >>"$LOG"
         # A failed resume must not count as "finished": keep the keys
