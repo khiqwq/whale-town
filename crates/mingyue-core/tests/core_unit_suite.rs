@@ -747,11 +747,14 @@ fn test_brain_settings_clamp_persisted_values() {
     use mingyue_core::brain::{
         clamp_max_cycles_per_hour, clamp_parallel_thinkers, DEFAULT_MAX_CYCLES_PER_HOUR,
         DEFAULT_PARALLEL_THINKERS, MAX_CYCLES_PER_HOUR, MAX_PARALLEL_THINKERS,
+        UNLIMITED_PARALLEL_THINKERS,
     };
 
     // `Brains::new` loads these from `brain.json`; out-of-range values must be normalized.
-    assert_eq!(clamp_parallel_thinkers(0), 1);
-    assert_eq!(clamp_parallel_thinkers(9), MAX_PARALLEL_THINKERS);
+    // `0` means "unlimited" (the scheduler resolves it to `UNLIMITED_PARALLEL_THINKERS`),
+    // so it must survive the clamp instead of collapsing to a single worker.
+    assert_eq!(clamp_parallel_thinkers(0), 0);
+    assert_eq!(clamp_parallel_thinkers(9), UNLIMITED_PARALLEL_THINKERS);
     assert_eq!(clamp_parallel_thinkers(MAX_PARALLEL_THINKERS), MAX_PARALLEL_THINKERS);
     assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
 

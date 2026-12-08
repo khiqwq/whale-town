@@ -28,14 +28,17 @@ use wt_wo::atomic_write_str;
 pub const DEFAULT_PARALLEL_THINKERS: usize = 3;
 /// Upper bound applied to a `parallel_thinkers` value loaded from `brain.json`.
 pub const MAX_PARALLEL_THINKERS: usize = 8;
+/// Worker count `0` (= unlimited) resolves to, both in the scheduler and `state()`.
+pub const UNLIMITED_PARALLEL_THINKERS: usize = 16;
 /// `0` = no hourly cycle cap (the scheduler only rate-limits when `max_cycles_per_hour > 0`).
 pub const DEFAULT_MAX_CYCLES_PER_HOUR: usize = 0;
 /// Upper bound applied to a `max_cycles_per_hour` value loaded from `brain.json`.
 pub const MAX_CYCLES_PER_HOUR: usize = 500;
 
-/// Normalize a persisted `parallel_thinkers` value into `1..=MAX_PARALLEL_THINKERS`.
+/// Normalize a persisted `parallel_thinkers` value into `0..=UNLIMITED_PARALLEL_THINKERS`.
+/// `0` is preserved: it means "unlimited" and is resolved by the scheduler.
 pub fn clamp_parallel_thinkers(n: usize) -> usize {
-    n.clamp(1, MAX_PARALLEL_THINKERS)
+    n.min(UNLIMITED_PARALLEL_THINKERS)
 }
 
 /// Normalize a persisted `max_cycles_per_hour` value into `0..=MAX_CYCLES_PER_HOUR`.
@@ -235,7 +238,7 @@ impl Brains {
         {
             let mut g = self.inner.write();
             if let Some(p) = parallel_thinkers {
-                g.parallel_thinkers = p.min(16);
+                g.parallel_thinkers = clamp_parallel_thinkers(p);
             }
             if let Some(m) = max_cycles_per_hour {
                 g.max_cycles_per_hour = m.min(MAX_CYCLES_PER_HOUR);
@@ -536,7 +539,7 @@ impl Brains {
 
                 let cur_active = self.active_thinkers.load(Ordering::Acquire);
                 let eff_cap = if g.parallel_thinkers == 0 {
-                    16
+                    UNLIMITED_PARALLEL_THINKERS
                 } else {
                     g.parallel_thinkers
                 };
@@ -1190,7 +1193,11 @@ impl Brains {
             "max_tool_rounds": max_rounds,
             "reasoning_effort": g.base_llm.effort,
             "parallel_thinkers": g.parallel_thinkers,
-            "workers": if g.parallel_thinkers == 0 { 16 } else { g.parallel_thinkers },
+            "workers": if g.parallel_thinkers == 0 {
+                UNLIMITED_PARALLEL_THINKERS
+            } else {
+                g.parallel_thinkers
+            },
             "thinking_now": active_now,
             "active_thinkers": active_now,
             "max_cycles_per_hour": g.max_cycles_per_hour,

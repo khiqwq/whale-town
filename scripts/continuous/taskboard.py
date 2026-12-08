@@ -79,15 +79,29 @@ def content_key(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
 
 
+def _warn(msg: str) -> None:
+    print(f"taskboard: WARN {msg}", file=sys.stderr)
+
+
 def read_board() -> dict:
+    """Load the board.  Returns (board, ok): ``ok`` is False when BOARD exists
+    but cannot be read/parsed, so main() can refuse to overwrite real data with
+    the empty board it was forced to return."""
     try:
         with open(BOARD, encoding="utf-8") as handle:
             data = json.load(handle)
-        if isinstance(data, dict):
-            return data
-    except Exception:
-        pass
-    return {"pending": [], "done": {}}
+    except FileNotFoundError:
+        return {"pending": [], "done": {}}, True
+    except ValueError as exc:  # includes json.JSONDecodeError
+        _warn(f"board {BOARD} is corrupt ({exc}); not overwriting it")
+        return {"pending": [], "done": {}}, False
+    except OSError as exc:
+        _warn(f"board {BOARD} unreadable ({exc}); not overwriting it")
+        return {"pending": [], "done": {}}, False
+    if not isinstance(data, dict):
+        _warn(f"board {BOARD} is not a JSON object; not overwriting it")
+        return {"pending": [], "done": {}}, False
+    return data, True
 
 
 def write_board(board: dict) -> None:
@@ -124,7 +138,10 @@ def _iter_jsonl(path: str):
                     yield row
     except FileNotFoundError:
         return
-    except OSError:
+    except OSError as exc:
+        # A missing file is normal; an unreadable one means answers are being
+        # silently dropped, which main() would report as "+0 consumed".
+        _warn(f"cannot read {path} ({exc}); answers in it are ignored")
         return
 
 
@@ -159,7 +176,12 @@ def main(argv: list[str]) -> int:
         print("usage: taskboard.py --once", file=sys.stderr)
         return 2
     now = int(time.time())
-    board = read_board()
+    board, board_ok = read_board()
+    if not board_ok:
+        # A transient read error must not be "repaired" into an empty board:
+        # pending items would be dropped and re-queued with a fresh ts.
+        print("taskboard: board unreadable, skipping this run", file=sys.stderr)
+        return 1
     pending = [row for row in board.get("pending", []) if isinstance(row, dict)]
     done = board.get("done") if isinstance(board.get("done"), dict) else {}
     known = {row.get("id") for row in pending} | set(done)
