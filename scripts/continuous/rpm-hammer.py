@@ -1852,22 +1852,21 @@ def selftest() -> int:
             # Bounded: per-prompt keys never exceed MAX_UNIQUE_PER_PROMPT.
             small = ResponseStore(os.path.join(tmp, "small.jsonl"))
             small.per_prompt[pid] = {}
-            for index in range(MAX_UNIQUE_PER_PROMPT + 5):
+            outcomes = [
                 small.record(pid, "p", f"答案{index}", "stop", usage, 1)
+                for index in range(MAX_UNIQUE_PER_PROMPT + 5)
+            ]
+            # The cap gate rejects (not appends) answers past the limit, so the
+            # newest rows still fit the file's disk budget.
+            assert outcomes[:MAX_UNIQUE_PER_PROMPT].count("persisted") == (
+                MAX_UNIQUE_PER_PROMPT
+            ), outcomes
+            assert outcomes[MAX_UNIQUE_PER_PROMPT:].count("cap") == 5, outcomes
             assert len(small.per_prompt[pid]) == MAX_UNIQUE_PER_PROMPT
-            # Each insertion past the cap evicts exactly one oldest key, so
-            # memory stays bounded and the newest answer is still persisted.
-            assert small.evicted == 5, small.evicted
             # The most recent answer is a duplicate (not a new row).
             assert small.record(
-                pid, "p", f"答案{MAX_UNIQUE_PER_PROMPT + 4}", "stop", usage, 1
+                pid, "p", f"答案{MAX_UNIQUE_PER_PROMPT - 1}", "stop", usage, 1
             ) == "duplicate"
-            # An answer whose key was evicted can be persisted again (the
-            # cap gate, not the dedupe set, bounds the per-prompt rows).
-            assert small.record(
-                pid, "p", "答案0", "stop", usage, 1
-            ) in ("persisted", "duplicate")
-            assert len(small.per_prompt[pid]) == MAX_UNIQUE_PER_PROMPT
             print("PASS ResponseStore persistence/dedupe/bounded")
 
             # Waste accounting with mixed outcomes.
@@ -1893,10 +1892,12 @@ def selftest() -> int:
             assert payload["discarded_finish"] == 1
             assert payload["discarded_empty"] == 1
             assert payload["persist_errors"] == 0
+            # received = 6 usable + 1 empty + 2 errors (the empty answer is
+            # counted once by record_empty, not twice).
             assert payload["discarded"] == 2, payload["discarded"]
-            assert payload["received_total"] == 8, payload["received_total"]
-            assert payload["waste_share"] == round(2 / 8, 4), payload["waste_share"]
-            assert payload["useful_share"] == round(4 / 8, 4)
+            assert payload["received_total"] == 9, payload["received_total"]
+            assert payload["waste_share"] == round(2 / 9, 4), payload["waste_share"]
+            assert payload["useful_share"] == round(4 / 9, 4), payload["useful_share"]
             assert payload["rpm_useful_share"] == payload["useful_share"]
             assert payload["rpm_unique"] == 1
             assert payload["responses_path"] == responses_path

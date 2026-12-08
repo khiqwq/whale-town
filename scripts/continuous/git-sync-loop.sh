@@ -121,11 +121,31 @@ merge_edit_branches() {
     [[ -n "$br" ]] || continue
     git merge-base --is-ancestor "$br" HEAD 2>/dev/null && continue
     echo "merge $br"
-    if ! git -c user.email=whale-bot@local -c user.name=WhaleBot \
+    if git -c user.email=whale-bot@local -c user.name=WhaleBot \
       merge --no-edit --no-ff "$br"; then
-      echo "conflict merging $br; aborting"
-      git merge --abort 2>/dev/null || true
+      continue
     fi
+    # Auto-resolve the scripts/continuous/ tooling conflicts: the worktree's
+    # script never ran, so main's version is the live one and wins.  Everything
+    # else is aborted untouched for a human/agent to reconcile.
+    local ours_ok=1 f
+    while IFS= read -r f; do
+      [[ -n "$f" ]] || continue
+      if [[ "$f" == scripts/continuous/* ]]; then
+        git checkout --ours -- "$f" 2>/dev/null && git add -- "$f" 2>/dev/null || ours_ok=0
+      else
+        ours_ok=0
+      fi
+    done < <(git diff --name-only --diff-filter=U 2>/dev/null || true)
+    if (( ours_ok == 1 )) && ! git diff --name-only --diff-filter=U | grep -q .; then
+      if git -c user.email=whale-bot@local -c user.name=WhaleBot \
+        commit --no-edit >/dev/null 2>&1; then
+        echo "resolved scripts/continuous conflicts for $br (main wins)"
+        continue
+      fi
+    fi
+    echo "conflict merging $br; aborting"
+    git merge --abort 2>/dev/null || true
   done < <(git for-each-ref --format='%(refname:short)' refs/heads/wha1 2>/dev/null || true)
 }
 
