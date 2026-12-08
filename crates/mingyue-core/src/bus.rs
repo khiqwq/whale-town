@@ -26,7 +26,6 @@ struct BusInner {
     keep: usize,
     log_file: Option<PathBuf>,
     fh: Option<File>,
-    emits: u64,
 }
 
 pub struct Bus {
@@ -77,7 +76,6 @@ impl Bus {
                 keep,
                 log_file,
                 fh: None,
-                emits: 0,
             }),
             tx,
             listeners: RwLock::new(Vec::new()),
