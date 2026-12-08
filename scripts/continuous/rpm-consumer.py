@@ -14,14 +14,28 @@ Modes
         Print a task section for worker ``a3``.  The first line is
         ``KEYS:<k1>,<k2>``; the rest is the prompt text.  With no claimable
         insight the section is empty (the worker must then idle instead of
-        spending a request that can only be discarded).
+        spending a request that can only be discarded).  This is read-only.
 
     rpm-consumer.py --wid a3 --out PATH
         Same, written atomically to PATH (used by dsh-worker-loop.sh).
 
-    rpm-consumer.py --commit --wid a3 --keys k1,k2
-        Mark those insights consumed by ``a3`` (call after a successful dsh
-        run).  Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
+    rpm-consumer.py --claim --wid a3 [--out PATH]
+        Same as ``--wid`` but records an idempotent claim, so the supervisor's
+        ``--peek`` sees that this worker is *about* to spend a request.
+
+    rpm-consumer.py --peek [--wid a3] --json
+        Machine summary for orchestration (supervisor gate / write-status):
+        ``{"claimable": n, "pending": n, "done": n, "waiters": [...]}``.
+        ``claimable`` counts insights this worker could take right now.
+
+    rpm-consumer.py --commit --wid a3 --keys k1,k2 [--verdict applied|rejected|no-work]
+        Mark those insights consumed by ``a3`` (call after a dsh run, whatever
+        its outcome).  ``applied``/``rejected`` additionally close the matching
+        taskboard rows, so the same insight never re-enters the queue.
+        Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
+
+    rpm-consumer.py --verdict applied|rejected --id ID [--note TEXT]
+        Record a verdict for one taskboard row id.
 
     rpm-consumer.py --status
         Print a short JSON summary (for debugging / write-status).
@@ -37,6 +51,8 @@ Selection
 * an insight is skipped when it was consumed less than
   ``RPM_INSIGHT_REUSE_SEC`` (3600) seconds ago, and when its text looks like
   a secret;
+* an insight is skipped forever when it was *rejected* (「不成立」) or when it
+  is ``done`` on the taskboard: re-feeding a disproved answer is pure 空转;
 * insights whose source file mtime is older than ``RPM_INSIGHT_MAX_AGE_SEC``
   (86400) are ignored entirely.
 
@@ -71,9 +87,18 @@ INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
 CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
     RUNTIME, "rpm", "consumed.json"
 )
+TASKBOARD_PATH = os.environ.get("RPM_TASKBOARD_PATH") or os.path.join(
+    RUNTIME, "taskboard.json"
+)
+
+
 def lock_path() -> str:
     """Lock lives next to the *current* consumed file (honours env overrides)."""
     return os.path.join(os.path.dirname(CONSUMED_PATH) or ".", "consumed.lock")
+
+
+def board_lock_path() -> str:
+    return os.path.join(os.path.dirname(TASKBOARD_PATH) or ".", "taskboard.lock")
 
 
 LOCK_PATH = lock_path()
@@ -84,6 +109,7 @@ TEXT_CAP = 160
 TAG_CAP = 24
 MAX_ITEMS = 3
 CONSUMED_CAP = 5000
+VERDICTS = ("applied", "rejected", "no-work")
 NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
 
 # Anything matching one of these is dropped (and redacted inside kept text).
@@ -131,6 +157,11 @@ def insight_key(text: str) -> str:
     return hashlib.sha1(normalize_text(text).encode("utf-8", "replace")).hexdigest()
 
 
+def board_id(text: str) -> str:
+    """Same id taskboard.py derives from an answer (sha256, 16 hex chars)."""
+    return hashlib.sha256(re.sub(r"\s+", "", str(text or "")).encode("utf-8")).hexdigest()[:16]
+
+
 def looks_secret(text: str) -> bool:
     return any(p.search(text) for p in _SECRET_PATTERNS)
 
@@ -175,16 +206,38 @@ def file_age_sec(path: str) -> float | None:
         return None
 
 
+class FileLock:
+    """Exclusive flock on a sidecar file (shared across processes)."""
+
+    def __init__(self, path: str = "") -> None:
+        self.path = path or lock_path()
+        self.fh = None
+
+    def __enter__(self) -> "FileLock":
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.fh = open(self.path, "a+")
+        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        if self.fh is not None:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
+
+
+ConsumedLock = FileLock  # backwards-compatible name
+
+
 # ---------------------------------------------------------------------------
 # insights
 # ---------------------------------------------------------------------------
 
 
 def load_insights(now: float) -> list[dict[str, Any]]:
-    try:
-        age = file_age_sec(INSIGHTS_PATH)
-    except OSError:
-        return []
+    age = file_age_sec(INSIGHTS_PATH)
     if age is None:
         return []
     if age > MAX_AGE_SEC:
@@ -224,6 +277,7 @@ def load_insights(now: float) -> list[dict[str, Any]]:
                 "hits": hits,
                 "ts": ts,
                 "key": insight_key(text),
+                "board_id": board_id(text),
             }
         )
     items.sort(key=lambda it: (-it["hits"], -it["ts"], it["tag"]))
@@ -231,28 +285,56 @@ def load_insights(now: float) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# consumption state (flock + atomic write)
+# taskboard (shared with taskboard.py; same on-disk format)
 # ---------------------------------------------------------------------------
 
 
-class ConsumedLock:
-    def __init__(self, path: str | None = None) -> None:
-        self.path = path or lock_path()
-        self.fh = None
+def load_board() -> dict[str, Any]:
+    try:
+        with open(TASKBOARD_PATH, encoding="utf-8", errors="replace") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"pending": [], "done": {}}
 
-    def __enter__(self) -> "ConsumedLock":
-        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
-        self.fh = open(self.path, "a+")
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        return self
 
-    def __exit__(self, *exc: Any) -> None:
-        if self.fh is not None:
-            try:
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                self.fh.close()
-                self.fh = None
+def write_board(board: dict[str, Any]) -> None:
+    directory = os.path.dirname(os.path.abspath(TASKBOARD_PATH)) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".consumed-board.", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(board, fh, ensure_ascii=False, separators=(",", ":"))
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, TASKBOARD_PATH)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def board_pending_ids(board: dict[str, Any]) -> set[str]:
+    return {
+        str(row.get("id"))
+        for row in (board.get("pending") or [])
+        if isinstance(row, dict) and row.get("id")
+    }
+
+
+def board_done(board: dict[str, Any]) -> dict[str, Any]:
+    done = board.get("done")
+    return done if isinstance(done, dict) else {}
+
+
+# ---------------------------------------------------------------------------
+# consumption state (flock + atomic write)
+# ---------------------------------------------------------------------------
 
 
 def load_consumed() -> dict[str, dict[str, Any]]:
@@ -301,6 +383,8 @@ def write_consumed(entries: dict[str, dict[str, Any]]) -> None:
 def is_available(entry: dict[str, Any] | None, now: float) -> bool:
     if not entry:
         return True
+    if str(entry.get("verdict") or "") == "rejected":
+        return False  # disproved by a worker: never ask the same question again
     try:
         consumed = int(entry.get("ts_consumed") or 0)
     except (TypeError, ValueError):
@@ -315,13 +399,7 @@ def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool
     already committed is only fed again after RPM_INSIGHT_REUSE_SEC, so each
     response is used once per window instead of being re-fed forever.
     """
-    if not entry:
-        return True
-    try:
-        consumed = int(entry.get("ts_consumed") or 0)
-    except (TypeError, ValueError):
-        consumed = 0
-    return (now - consumed) >= reuse_sec()
+    return is_available(entry, now)
 
 
 # ---------------------------------------------------------------------------
@@ -329,15 +407,32 @@ def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool
 # ---------------------------------------------------------------------------
 
 
-def select(wid: str, now: float) -> list[dict[str, Any]]:
+def _blocked(item: dict[str, Any], consumed: dict[str, Any], done: dict[str, Any]) -> bool:
+    if item["board_id"] in done:
+        return True  # already settled on the taskboard
+    entry = consumed.get(item["key"]) or {}
+    return str(entry.get("verdict") or "") == "rejected"
+
+
+def select(
+    wid: str,
+    now: float,
+    items: list[dict[str, Any]] | None = None,
+    consumed: dict[str, Any] | None = None,
+    done: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     n_an = env_int("DSH_ANALYZE_WORKERS", 6)
     offset = worker_offset(wid, n_an)
     if offset is None:
         log(f"cannot parse worker id {wid!r}; using offset 0")
         offset = 0
     total = n_workers()
-    items = load_insights(now)
-    consumed = load_consumed()
+    if items is None:
+        items = load_insights(now)
+    if consumed is None:
+        consumed = load_consumed()
+    if done is None:
+        done = board_done(load_board())
     picked: list[dict[str, Any]] = []
     # Walk this worker's disjoint slice in order; fall back to the next slot
     # only when the slice is exhausted, so workers stay on different items.
@@ -346,6 +441,8 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
         if start >= len(items):
             break
         item = items[start]
+        if _blocked(item, consumed, done):
+            continue
         entry = consumed.get(item["key"])
         if not is_available_for(entry, wid, now):
             continue
@@ -365,7 +462,24 @@ SECTION_HEADER = (
 )
 
 
-def cmd_prompt(wid: str, out_path: str | None = None) -> int:
+def _claim(wid: str, keys: list[str]) -> None:
+    """Idempotent claim: record that ``wid`` is about to work on ``keys``."""
+    if not keys:
+        return
+    now = int(time.time())
+    with ConsumedLock():
+        entries = load_consumed()
+        for key in keys:
+            entry = entries.get(key)
+            if entry is None:
+                entries[key] = {"ts_first_seen": now, "ts_claimed": now, "wid": wid}
+            else:
+                entry["ts_claimed"] = now
+                entry["wid"] = wid
+        write_consumed(entries)
+
+
+def cmd_prompt(wid: str, out_path: str | None = None, claim: bool = False) -> int:
     now = time.time()
     picked = select(wid, now)
     keys = [p["key"] for p in picked]
@@ -386,17 +500,62 @@ def cmd_prompt(wid: str, out_path: str | None = None) -> int:
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(text)
         os.replace(tmp, out_path)
-        return 0
-    try:
-        sys.stdout.write(text)
-    except BrokenPipeError:
-        return 0
+    else:
+        try:
+            sys.stdout.write(text)
+        except BrokenPipeError:
+            return 0
+    if claim:
+        _claim(wid, keys)
     return 0
 
 
-def cmd_commit(wid: str, keys: list[str]) -> int:
+def _mark_done(entries: dict[str, Any], item: dict[str, Any], verdict: str, wid: str, now: int) -> None:
+    entry = entries.get(item["key"])
+    if entry is None:
+        entry = {"ts_first_seen": now}
+        entries[item["key"]] = entry
+    entry["ts_consumed"] = now
+    entry["wid"] = wid
+    entry["verdict"] = verdict
+    entry["cycles"] = int(entry.get("cycles") or 0) + 1
+
+
+def _close_board(board: dict[str, Any], item: dict[str, Any], verdict: str, note: str, now: int) -> bool:
+    """Move a matching pending row to done.  Returns True if anything changed."""
+    done = board_done(board)
+    pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+    changed = False
+    for row in list(pending):
+        same = str(row.get("id")) == item["board_id"] or content_key_match(row, item)
+        if not same:
+            continue
+        pending.remove(row)
+        done[item["board_id"]] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": item["tag"]}
+        changed = True
+    if changed:
+        board["pending"] = pending
+        board["done"] = done
+        board["ts"] = now
+    return changed
+
+
+def content_key_match(row: dict[str, Any], item: dict[str, Any]) -> bool:
+    """True when a pending row was queued from the same answer text.
+
+    The board truncates titles to 200 chars, so compare the shared prefix of
+    the first 40 characters (a cheap, collision-safe identity check).
+    """
+    title = normalize_text(row.get("title"))[:40]
+    if len(title) < 20:
+        return False
+    return normalize_text(item["text"])[:40] == title
+
+
+def cmd_commit(wid: str, keys: list[str], verdict: str = "consumed", note: str = "") -> int:
     keys = [k.strip() for k in keys if k and k.strip()]
     now = int(time.time())
+    settled = 0
     with ConsumedLock():
         entries = load_consumed()
         n_new = n_upd = 0
@@ -418,9 +577,95 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
                 entry["wid"] = wid
                 entry["cycles"] = int(entry.get("cycles") or 0) + 1
                 entry.setdefault("ts_first_seen", now)
+                if verdict in ("applied", "rejected"):
+                    entry["verdict"] = verdict
                 n_upd += 1
         write_consumed(entries)
-    log(f"commit wid={wid} new={n_new} updated={n_upd} total={len(entries)}")
+    # Close the taskboard rows for these insights (applied or rejected):
+    # a settled insight must not come back through taskboard.py.
+    if verdict in ("applied", "rejected") and keys:
+        by_key = {it["key"]: it for it in load_insights(now)}
+        with FileLock(board_lock_path()):
+            board = load_board()
+            for key in keys:
+                item = by_key.get(key)
+                if item is None:
+                    continue
+                if _close_board(board, item, verdict, note, now):
+                    settled += 1
+            if settled:
+                write_board(board)
+    log(f"commit wid={wid} verdict={verdict} new={n_new} updated={n_upd} total={len(entries)} board_closed={settled}")
+    return 0
+
+
+def cmd_verdict(ids: list[str], verdict: str, note: str = "") -> int:
+    if verdict not in VERDICTS:
+        log(f"unknown verdict {verdict!r}")
+        return 2
+    now = int(time.time())
+    moved = 0
+    with FileLock(board_lock_path()):
+        board = load_board()
+        pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+        done = board_done(board)
+        wanted = set(ids)
+        for row in list(pending):
+            if str(row.get("id")) not in wanted:
+                continue
+            pending.remove(row)
+            done[str(row.get("id"))] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": row.get("tag")}
+            moved += 1
+        if moved:
+            board["pending"] = pending
+            board["done"] = done
+            board["ts"] = now
+            write_board(board)
+    log(f"verdict={verdict} moved={moved}/{len(wanted)}")
+    return 0
+
+
+def cmd_peek(wid: str | None) -> int:
+    now = time.time()
+    items = load_insights(now)
+    consumed = load_consumed()
+    board = load_board()
+    done = board_done(board)
+    pending_ids = board_pending_ids(board)
+    def in_flight(key: str) -> bool:
+        # Claimed by a run that has not committed yet: already being worked.
+        entry = consumed.get(key) or {}
+        return int(entry.get("ts_claimed") or 0) > int(entry.get("ts_consumed") or 0)
+
+    if wid:
+        claimable = sum(1 for it in select(wid, now, items, consumed, done) if not in_flight(it["key"]))
+    else:
+        claimable = sum(
+            1
+            for it in items
+            if not _blocked(it, consumed, done) and is_available(consumed.get(it["key"]), now)
+        )
+    waiters = sorted(
+        {
+            str(v.get("wid"))
+            for v in consumed.values()
+            if isinstance(v, dict)
+            and v.get("wid")
+            and int(v.get("ts_claimed") or 0) > int(v.get("ts_consumed") or 0)
+        }
+    )
+    pending_rows = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+    pending_open = [row for row in pending_rows if str(row.get("id")) in pending_ids]
+    payload = {
+        "ts": int(now),
+        "insights": len(items),
+        "claimable": claimable,
+        "pending": len(pending_open),
+        "done": len(done),
+        "waiters": waiters,
+        "wid": wid,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -428,13 +673,23 @@ def cmd_status() -> int:
     now = time.time()
     items = load_insights(now)
     consumed = load_consumed()
-    available = [it for it in items if is_available(consumed.get(it["key"]), now)]
+    done = board_done(load_board())
+    available = [
+        it for it in items if not _blocked(it, consumed, done) and is_available(consumed.get(it["key"]), now)
+    ]
+    verdicts: dict[str, int] = {}
+    for entry in consumed.values():
+        verdict = str(entry.get("verdict") or "consumed")
+        verdicts[verdict] = verdicts.get(verdict, 0) + 1
     payload = {
         "insights_path": INSIGHTS_PATH,
         "consumed_path": CONSUMED_PATH,
+        "taskboard_path": TASKBOARD_PATH,
         "insights": len(items),
         "available": len(available),
         "consumed": len(consumed),
+        "verdicts": verdicts,
+        "board_done": len(done),
         "insights_age_sec": file_age_sec(INSIGHTS_PATH),
         "n_workers": n_workers(),
         "reuse_sec": reuse_sec(),
@@ -454,10 +709,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
     ap.add_argument("--status", action="store_true", help="print JSON status")
     ap.add_argument("--out", help="write the section to this file (atomic) instead of stdout")
+    ap.add_argument("--claim", action="store_true", help="record an idempotent claim for the picked keys")
+    ap.add_argument("--peek", action="store_true", help="print claimable/pending JSON for orchestration")
+    ap.add_argument("--json", action="store_true", help="(with --peek) JSON output")
+    ap.add_argument("--verdict", choices=VERDICTS, help="verdict for --commit or --id")
+    ap.add_argument("--id", action="append", default=[], help="taskboard row id (with --verdict)")
+    ap.add_argument("--note", default="", help="short note stored with the verdict")
     args = ap.parse_args(argv)
 
     if args.status:
         return cmd_status()
+    if args.peek:
+        return cmd_peek((args.wid or "").strip() or None)
 
     wid = (args.wid or "").strip()
     if args.commit or args.mark:
@@ -473,11 +736,16 @@ def main(argv: list[str] | None = None) -> int:
         if not keys:
             log("nothing to commit")
             return 0
-        return cmd_commit(wid, keys)
+        return cmd_commit(wid, keys, args.verdict or "consumed", args.note)
+
+    if args.id:
+        if args.verdict not in ("applied", "rejected"):
+            ap.error("--id requires --verdict applied|rejected")
+        return cmd_verdict(args.id, args.verdict, args.note)
 
     if not wid:
         ap.error("--wid is required")
-    return cmd_prompt(wid, args.out)
+    return cmd_prompt(wid, args.out, claim=bool(args.claim))
 
 
 if __name__ == "__main__":

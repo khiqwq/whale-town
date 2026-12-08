@@ -414,6 +414,17 @@ ensure_tailscale() {
   start_bg "tailscale-keepalive" "$ts_script" bash "$ts_script"
 }
 
+# Durable dsh browser UI on 127.0.0.1:8788 (exposed on the tailnet by the
+# keepalive's TCP forward on 8788).  The loop itself restarts dsh web.
+# (Restored: a git-sync merge that kept only main's side had dropped this.)
+ensure_dsh_web() {
+  command -v dsh >/dev/null 2>&1 || return 0
+  local web_script
+  web_script=$(script_path dsh-web.sh)
+  [[ -f "$web_script" ]] || return 0
+  start_bg "dsh-web" "dsh-web.sh" bash "$web_script"
+}
+
 # Pause-aware RPM hammer.  While $RUNTIME/RPM_PAUSED exists (or RPM_PAUSED=1)
 # the hammer is not (re)started; the pause is logged once per quarter-hour and
 # again on resume, not every cycle.
@@ -462,6 +473,52 @@ dsh_credential_ok() {
   return 1
 }
 
+# ---------------------------------------------------------------------------
+# Wait-for-work gate
+# ---------------------------------------------------------------------------
+# A dsh run costs one model turn and ~20k prompt tokens.  Spawning it when the
+# insight queue is empty only produces "答完即丢" spin (and 空转 when the model
+# answers something that was already settled).  Before starting any worker the
+# supervisor asks rpm-consumer.py --peek whether *this* worker could claim work
+# right now, and skips the start otherwise.  A worker whose pid exists is busy
+# or sleeping on its own, so it is never gated.
+DSH_GATE_LOGGED=""
+worker_should_start() {
+  local wid="$1" pidfile="$RUNTIME/workers/$2.pid" consumer pid out rc
+  [[ "${DSH_GATE:-1}" == "1" ]] || return 0
+  consumer=$(script_path rpm-consumer.py)
+  [[ -f "$consumer" ]] || return 0
+  if [[ -f "$pidfile" ]]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if pid_matches "$pid" "dsh-worker-loop.sh $wid"; then return 1; fi
+  fi
+  out=$(timeout 15 env WHALE_ROOT="$ROOT" DSH_ANALYZE_WORKERS="$N_ANALYZE" \
+    DSH_EDIT_WORKERS="$N_EDIT" python3 "$consumer" --peek --wid "$wid" --json 2>/dev/null) || rc=$?
+  rc=${rc:-0}
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+    # Never let a broken peek stall the pipeline: fall back to starting.
+    return 0
+  fi
+  local claimable waiters
+  claimable=$(printf '%s' "$out" | sed -n 's/.*"claimable": *\([0-9]*\).*/\1/p')
+  waiters=$(printf '%s' "$out" | sed -n 's/.*"waiters": *\([0-9]*\).*/\1/p')
+  claimable=${claimable:-0}
+  waiters=${waiters:-0}
+  if (( claimable > 0 && waiters > 0 )); then
+    # Another worker already holds a claim on the only claimable insight(s).
+    return 1
+  fi
+  if (( claimable > 0 )); then
+    DSH_GATE_LOGGED=""
+    return 0
+  fi
+  if [[ "$DSH_GATE_LOGGED" != "idle" ]]; then
+    logf "[supervisor] no claimable insight; dsh workers wait (no request spent)"
+    DSH_GATE_LOGGED="idle"
+  fi
+  return 1
+}
+
 ensure_workers() {
   local i=0 dsh git wid
   dsh=$(script_path dsh-worker-loop.sh)
@@ -490,13 +547,17 @@ ensure_workers() {
   DSH_CRED_MISSING_LOGGED=0
   while [[ $i -lt $N_ANALYZE ]]; do
     wid="a$i"
-    start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
+    if worker_should_start "$wid" "dsh-analyze-$i"; then
+      start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
+    fi
     i=$((i+1))
   done
   i=0
   while [[ $i -lt $N_EDIT ]]; do
     wid="e$i"
-    start_bg "dsh-edit-$i" "$dsh $wid" bash "$dsh" "$wid" edit "$RUNTIME/logs/dsh-worker-$wid.log"
+    if worker_should_start "$wid" "dsh-edit-$i"; then
+      start_bg "dsh-edit-$i" "$dsh $wid" bash "$dsh" "$wid" edit "$RUNTIME/logs/dsh-worker-$wid.log"
+    fi
     i=$((i+1))
   done
   ensure_rpm_hammer
@@ -589,6 +650,7 @@ prune_pidfiles() {
       rpm-hammer) marker="rpm-hammer.py" ;;
       git-sync) marker="git-sync-loop.sh" ;;
       tailscale-keepalive) marker="tailscale-keepalive.sh" ;;
+      dsh-web) marker="dsh-web.sh" ;;
       *) continue ;;
     esac
     if ! pid_matches "$pid" "$marker"; then rm -f "$f" 2>/dev/null || true; fi
@@ -605,6 +667,7 @@ while true; do
   fi
   ensure_mingyue || true
   ensure_tailscale || true
+  ensure_dsh_web || true
   ensure_workers || true
   prune_pidfiles || true
   reap_stray_workers || true

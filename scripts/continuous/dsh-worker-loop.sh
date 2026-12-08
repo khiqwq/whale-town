@@ -38,6 +38,10 @@ SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
 JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
 MAX_RUNS="${DSH_WORKER_MAX_RUNS:-3}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
+# While the hammer is paused nothing new is published, so an idle worker must
+# poll slowly (it wakes immediately when new insights appear or on resume).
+PAUSED_IDLE_SEC="${DSH_PAUSED_IDLE_SEC:-120}"
+PAUSED_FILE="${RPM_PAUSED_FILE:-$RUNTIME/RPM_PAUSED}"
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
 [[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=3
@@ -95,18 +99,34 @@ mkdir -p "$SECTIONS"
 MY_SECTION="$SECTIONS/$WID.md"
 
 # Top advisory lines from a focus file (headers/HTML comments skipped).
+# Bounded twice: line count AND total characters, so a large prompt pool cannot
+# turn every dsh task into a wall of low-trust text.
 focus_snippet() {
-  local file="$1" limit="${2:-8}" line out=""
+  local file="$1" limit="${2:-8}" budget="${3:-900}" line out="" n
   [[ -f "$file" ]] || { printf ''; return 0; }
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in ''|'#'*|'<!--'*|'('*) continue ;; esac
     line="${line#- }"
-    out+="- ${line:0:180}"$'\n'
+    n=$(( ${#line} + 3 ))
+    if (( n > budget )); then
+      (( budget < 40 )) && break
+      line="${line:0:$((budget - 3))}"
+      n=$budget
+    fi
+    out+="- ${line}"$'\n'
+    budget=$(( budget - n ))
     limit=$(( limit - 1 ))
-    (( limit > 0 )) || break
+    (( limit > 0 && budget > 0 )) || break
   done <"$file"
   printf '%s' "$out"
+}
+
+# Paused = the hammer publishes nothing new; idle slowly instead of polling.
+rpm_paused_now() {
+  [[ -e "$PAUSED_FILE" ]] && return 0
+  case "${RPM_PAUSED:-}" in 1|true|TRUE|yes|on) return 0 ;; esac
+  return 1
 }
 
 # Rotating focus: each run re-reads the latest CodeFlow-published advice, so
@@ -193,7 +213,10 @@ while (( runs < MAX_RUNS )); do
   #    something" run would only answer and be discarded (空转).
   rm -f "$MY_SECTION"
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
-    if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+    # --claim records (idempotently) that this worker is about to spend a
+    # request on these keys, so the supervisor's peek gate can tell "idle"
+    # from "already working" and never spawn a duplicate run.
+    if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --claim --out "$MY_SECTION" >>"$LOG" 2>&1; then
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
   else
@@ -201,13 +224,25 @@ while (( runs < MAX_RUNS )); do
   fi
   # An empty section (or one without a "## " work block) == nothing to do.
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
-    echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
-    sleep "$SLEEP_SEC"
+    if rpm_paused_now; then
+      echo "$(date -Is) worker $WID no claimable insight (RPM paused); idle ${PAUSED_IDLE_SEC}s (no request spent)" >>"$LOG"
+      sleep "$PAUSED_IDLE_SEC"
+    else
+      echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+      sleep "$SLEEP_SEC"
+    fi
     continue
   fi
   KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
 
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
+  # Worktrees are snapshotted by git-sync-loop.sh, so a worktree is often
+  # already dirty before a run.  Remember that, otherwise every run looks
+  # like it "made no changes".
+  DIRTY_BEFORE=0
+  if [[ "$MODE" == "edit" ]]; then
+    DIRTY_BEFORE=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+  fi
   rc=0
   # Capture only THIS run's output: grepping the tail of the whole log let a
   # previous run's error trigger a bogus resume and, worse, commit keys for a
@@ -255,23 +290,44 @@ while (( runs < MAX_RUNS )); do
   echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
 
-  # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
-  #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
-  if [[ -f "$LOG" ]]; then
-    printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL' \
-      && echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
+  # 1b) Self-verify + verdict.  A "successful" dsh run that never called a
+  #     model (MISSING_CREDENTIAL) is spin, not work.  Otherwise the run gets a
+  #     verdict so the answer is *settled* instead of being re-fed forever:
+  #       applied  -> edit run changed the worktree (git-sync snapshots it)
+  #       no-work  -> edit run finished clean, or analyze found nothing
+  #       rejected -> the final answer says 「不成立」 for these insights
+  #     A timeout (124) / crash keeps the keys claimable for a later run.
+  verdict=""
+  no_model=0
+  printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL' && no_model=1
+  if (( no_model == 1 )); then
+    echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
+  elif [[ "$rc" -ne 124 ]]; then
+    rejected=0
+    printf '%s' "$RUN_OUT" | grep -q '不成立\|NO-WORK' && rejected=1
     if [[ "$MODE" == "edit" ]]; then
-      if git -C "$WORKDIR" status --porcelain 2>/dev/null | grep -q .; then
+      DIRTY_AFTER=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+      if [[ "${DIRTY_AFTER:-0}" -gt "${DIRTY_BEFORE:-0}" ]]; then
+        verdict="applied"
         echo "$(date -Is) worker $WID run=$runs produced worktree changes (git-sync snapshots)" >>"$LOG"
+      elif (( rejected == 1 )); then
+        verdict="rejected"
       else
-        echo "$(date -Is) worker $WID run=$runs made no changes" >>"$LOG"
+        verdict="no-work"
       fi
+    elif (( rejected == 1 )); then
+      verdict="rejected"
+    else
+      verdict="no-work"
     fi
+    echo "$(date -Is) worker $WID run=$runs verdict=$verdict" >>"$LOG"
   fi
 
-  # 2) Mark consumed only when the run actually finished (timeout 124 = no).
+  # 2) Mark consumed only when the run actually finished (timeout 124 = no);
+  #    applied/rejected also close the matching taskboard rows.
   if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
-    python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
+    python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" \
+      ${verdict:+--verdict "$verdict"} >>"$LOG" 2>&1 || true
   fi
   rm -f "$MY_SECTION"
 done

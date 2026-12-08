@@ -17,6 +17,7 @@ Usage: taskboard.py --once [--json]   (no network, safe to run anytime)
 """
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -47,6 +48,28 @@ _STOPWORDS = re.compile(
 
 def content_key(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
+
+
+class BoardLock:
+    """Exclusive flock shared with rpm-consumer.py (done-marking)."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.fh = None
+
+    def __enter__(self) -> "BoardLock":
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.fh = open(self.path, "a+")
+        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.fh is not None:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
 
 
 def read_board() -> dict:
@@ -121,6 +144,16 @@ def main(argv: list[str]) -> int:
         print("usage: taskboard.py --once", file=sys.stderr)
         return 2
     now = int(time.time())
+    with BoardLock(os.path.join(os.path.dirname(os.path.abspath(BOARD)), "taskboard.lock")):
+        added, pending_len = _update(now)
+    if "--json" in argv:
+        print(json.dumps({"added": added, "pending": pending_len}, ensure_ascii=False))
+    else:
+        print(f"taskboard: +{added} pending={pending_len}")
+    return 0
+
+
+def _update(now: int) -> tuple[int, int]:
     board = read_board()
     pending = [row for row in board.get("pending", []) if isinstance(row, dict)]
     done = board.get("done") if isinstance(board.get("done"), dict) else {}
@@ -132,7 +165,7 @@ def main(argv: list[str]) -> int:
             continue
         item_id = content_key(text)
         if item_id in known:
-            continue
+            continue  # pending, done, or already settled by a worker verdict
         pending.append(
             {
                 "id": item_id,
@@ -150,11 +183,7 @@ def main(argv: list[str]) -> int:
     pending = pending[:MAX_ITEMS]
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
-    if "--json" in argv:
-        print(json.dumps({"added": added, "pending": len(pending)}, ensure_ascii=False))
-    else:
-        print(f"taskboard: +{added} pending={len(pending)}")
-    return 0
+    return added, len(pending)
 
 
 if __name__ == "__main__":

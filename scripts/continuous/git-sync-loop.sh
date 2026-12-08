@@ -114,6 +114,42 @@ commit_dirty_worktrees() {
   done
 }
 
+# Git helpers that read from explicit object ids, so they work on conflict
+# stages even when a malformed GIT_CONFIG_* environment breaks `git show`.
+git_show_ref() { git cat-file -p "$1" 2>/dev/null; }
+
+# Pick the side of a conflict for one file and return it on stdout (exit 1 if
+# the file should stay unresolved).  `git merge-file --union` keeps every line
+# from both sides, which is exactly what we want for our own scripts: both
+# versions are partial views of the same tooling, and dropping either loses
+# work (this is how we1's rpm-hammer fixes were silently lost before).
+resolve_side() {
+  local base="$1" ours="$2" theirs="$3" merged theirs_file base_file
+  merged=$(mktemp "${TMPDIR:-/tmp}/whale-merge.XXXXXX") || return 1
+  theirs_file=$(mktemp "${TMPDIR:-/tmp}/whale-theirs.XXXXXX") || { rm -f "$merged"; return 1; }
+  base_file=$(mktemp "${TMPDIR:-/tmp}/whale-base.XXXXXX") || { rm -f "$merged" "$theirs_file"; return 1; }
+  if ! git_show_ref "$ours" >"$merged" 2>/dev/null || ! git_show_ref "$theirs" >"$theirs_file" 2>/dev/null; then
+    rm -f "$merged" "$theirs_file" "$base_file"
+    return 1
+  fi
+  # A file present on only one side (add/add or delete/modify) is left to a
+  # human: silently resurrecting or dropping it is how work got lost before.
+  if [[ ! -s "$merged" || ! -s "$theirs_file" ]]; then
+    rm -f "$merged" "$theirs_file" "$base_file"
+    return 1
+  fi
+  if ! git_show_ref "$base" >"$base_file" 2>/dev/null; then
+    : >"$base_file"
+  fi
+  if git merge-file --union -q "$merged" "$base_file" "$theirs_file" 2>/dev/null; then
+    cat "$merged"
+    rm -f "$merged" "$theirs_file" "$base_file"
+    return 0
+  fi
+  rm -f "$merged" "$theirs_file" "$base_file"
+  return 1
+}
+
 # Merge committed wha1/* branches into main before staging/pushing.
 merge_edit_branches() {
   local br
@@ -125,14 +161,20 @@ merge_edit_branches() {
       merge --no-edit --no-ff "$br"; then
       continue
     fi
-    # Auto-resolve the scripts/continuous/ tooling conflicts: the worktree's
-    # script never ran, so main's version is the live one and wins.  Everything
-    # else is aborted untouched for a human/agent to reconcile.
-    local ours_ok=1 f
+    # Auto-resolve the scripts/continuous/ tooling conflicts by keeping BOTH
+    # sides (union merge).  Earlier this took "ours" (main) unconditionally,
+    # which silently threw away the branch's fixes; that is why fixes had to
+    # be redone by hand.  Anything else is aborted untouched for a human/agent.
+    local ours_ok=1 f merged
     while IFS= read -r f; do
       [[ -n "$f" ]] || continue
       if [[ "$f" == scripts/continuous/* ]]; then
-        git checkout --ours -- "$f" 2>/dev/null && git add -- "$f" 2>/dev/null || ours_ok=0
+        merged=$(resolve_side ":1:$f" ":2:$f" ":3:$f" "$br" "$f") || { ours_ok=0; continue; }
+        if printf '%s\n' "$merged" >"$f" && git add -- "$f" 2>/dev/null; then
+          echo "union-merged $f from $br"
+        else
+          ours_ok=0
+        fi
       else
         ours_ok=0
       fi
@@ -140,7 +182,7 @@ merge_edit_branches() {
     if (( ours_ok == 1 )) && ! git diff --name-only --diff-filter=U | grep -q .; then
       if git -c user.email=whale-bot@local -c user.name=WhaleBot \
         commit --no-edit >/dev/null 2>&1; then
-        echo "resolved scripts/continuous conflicts for $br (main wins)"
+        echo "resolved scripts/continuous conflicts for $br (union: both sides kept)"
         continue
       fi
     fi
