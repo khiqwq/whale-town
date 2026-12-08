@@ -24,7 +24,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify};
 use wt_wo::atomic_write_str;
 
-/// Default `parallel_thinkers` when `brain.json` has no saved value (clamped to `1..=MAX_PARALLEL_THINKERS` on load; a runtime value of `0` still means "unlimited" — see `state()`).
+/// Default `parallel_thinkers` when `brain.json` has no saved value. A saved value is
+/// clamped to `0..=UNLIMITED_PARALLEL_THINKERS` by `clamp_parallel_thinkers`, where `0`
+/// is preserved and means "unlimited" (resolved to `UNLIMITED_PARALLEL_THINKERS` by the scheduler).
 pub const DEFAULT_PARALLEL_THINKERS: usize = 3;
 /// Upper bound applied to a `parallel_thinkers` value loaded from `brain.json`.
 pub const MAX_PARALLEL_THINKERS: usize = 8;

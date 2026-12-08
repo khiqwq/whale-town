@@ -758,6 +758,11 @@ fn test_brain_settings_clamp_persisted_values() {
     assert_eq!(clamp_parallel_thinkers(MAX_PARALLEL_THINKERS), MAX_PARALLEL_THINKERS);
     assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
 
+    // Documented default must itself be a valid (non-unlimited) worker count, so the
+    // doc comment and the clamp agree.
+    assert!((1..=UNLIMITED_PARALLEL_THINKERS).contains(&DEFAULT_PARALLEL_THINKERS));
+    assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
+
     // `0` means "unlimited" for the hourly cap, so it must survive the clamp.
     assert_eq!(clamp_max_cycles_per_hour(0), DEFAULT_MAX_CYCLES_PER_HOUR);
     assert_eq!(clamp_max_cycles_per_hour(10_000), MAX_CYCLES_PER_HOUR);
