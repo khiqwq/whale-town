@@ -2,14 +2,36 @@
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
+# Neutralize a malformed inherited GIT_CONFIG_COUNT/GIT_CONFIG_KEY_n env
+# (e.g. GIT_CONFIG_COUNT=1 with no GIT_CONFIG_KEY_0) before anything runs git.
+if [[ -f "$ROOT/scripts/continuous/git-env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/continuous/git-env.sh"
+elif [[ -f "$RUNTIME/git-env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$RUNTIME/git-env.sh"
+else
+  unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS 2>/dev/null || true
+  export GIT_TERMINAL_PROMPT=0
+  export GIT_OPTIONAL_LOCKS="${GIT_OPTIONAL_LOCKS:-0}"
+fi
+
 # shellcheck disable=SC1091
 set -a; source "$RUNTIME/env"; set +a
 export PATH="/home/box/.cargo/bin:/home/box/.local/bin:${PATH_EXTRA:-}:$PATH"
 export DSH_PERMISSION_MODE=danger-full-access
-case "${DSH_TELEMETRY_MODE:-DISABLED}" in
-  OFF|off|0|"") export DSH_TELEMETRY_MODE=DISABLED ;;
-  *) export DSH_TELEMETRY_MODE="${DSH_TELEMETRY_MODE:-DISABLED}" ;;
+
+# dsh only accepts FEEDBACK_ONLY or DISABLED (anything else, e.g. OFF, makes
+# dsh log "invalid config: $.mode expected FEEDBACK_ONLY|DISABLED" and drop the
+# telemetry plugin).  Normalize every possible spelling; never crash under
+# `set -u` when the variable is unset.  Exported, so every child dsh worker
+# inherits it (dsh-worker-loop.sh also re-normalizes defensively).
+case "${DSH_TELEMETRY_MODE:-}" in
+  OFF|off|0|false|""|DISABLED|disabled) DSH_TELEMETRY_MODE=DISABLED ;;
+  FEEDBACK_ONLY|feedback_only|1|true|ON|on) DSH_TELEMETRY_MODE=FEEDBACK_ONLY ;;
+  *) DSH_TELEMETRY_MODE=DISABLED ;;
 esac
+export DSH_TELEMETRY_MODE
 export CODEFLOW_UA="${CODEFLOW_UA:-Mozilla/5.0 (compatible; whale-supervisor/1.0)}"
 
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
@@ -25,8 +47,19 @@ echo $$ >"$RUNTIME/supervisor.pid"
 
 N_ANALYZE="${DSH_ANALYZE_WORKERS:-6}"
 N_EDIT="${DSH_EDIT_WORKERS:-2}"
-export RPM_HAMMER_CONCURRENCY="${RPM_HAMMER_CONCURRENCY:-220}"
-export RPM_TARGET="${RPM_TARGET:-5000}"
+# Target is 100000 RPM; ~40 concurrent requests covers one RPM, so size the
+# hammer to the target but never go below 220 or above 1000.
+export RPM_TARGET="${RPM_TARGET:-100000}"
+[[ "$RPM_TARGET" =~ ^[0-9]+$ ]] || RPM_TARGET=100000
+if (( RPM_TARGET < 1 )); then RPM_TARGET=100000; fi
+_rpm_conc=$(( (RPM_TARGET + 39) / 40 ))
+if (( _rpm_conc < 220 )); then _rpm_conc=220; fi
+if (( _rpm_conc > 1000 )); then _rpm_conc=1000; fi
+export RPM_HAMMER_CONCURRENCY="${RPM_HAMMER_CONCURRENCY:-$_rpm_conc}"
+unset _rpm_conc
+# RPM_PAUSED is a file marker read by rpm-hammer.py itself; if it is also set
+# as a variable, pass it through untouched.
+if [[ -n "${RPM_PAUSED+x}" ]]; then export RPM_PAUSED; fi
 export RPM_STATS_PATH="$RUNTIME/rpm-stats.json"
 export RPM_ADVISORY_DIR="$RUNTIME/rpm"
 export RPM_PLAYBOOK_PATH="$ROOT/state/mingyue/playbook.md"
@@ -42,6 +75,23 @@ pid_matches() {
 }
 
 alive() { pid_matches "${1:-}" "${2:-}"; }
+
+# Find an already-running process whose cmdline matches a regex (pgrep -f),
+# regardless of who owns it.  Used as a fallback when a pidfile is missing,
+# stale or unreadable (e.g. a keepalive started as root under sudo).
+find_matching_pid() {
+  local pattern="${1:-}" me=$$
+  [[ -n "$pattern" ]] || return 1
+  pgrep -f -- "$pattern" 2>/dev/null | while IFS= read -r p; do
+    [[ "$p" == "$me" ]] && continue
+    # Skip this shell's own parent chain (a `bash -c "...pgrep..."` caller).
+    local cmd
+    cmd=$(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null) || continue
+    [[ "$cmd" == *pgrep* || "$cmd" == *pkill* ]] && continue
+    printf '%s\n' "$p"
+    break
+  done
+}
 
 script_path() {
   local name="$1"
@@ -95,6 +145,18 @@ start_bg() {
   failures=$(state_get "$state" failures 0)
   last_start=$(state_get "$state" last_start 0)
   next_start=$(state_get "$state" next_start 0)
+
+  if [[ -n "$pid" ]] && ! pid_matches "$pid" "$marker"; then
+    # pidfile missing/stale: recover an already-running worker by cmdline so a
+    # restart never doubles the pool.
+    local found
+    found=$(find_matching_pid "$(printf '%s' "$marker" | sed 's/[.[\*^$]/\\&/g')" | head -n 1 || true)
+    if [[ -n "$found" ]] && pid_matches "$found" "$marker"; then
+      pid="$found"
+      echo "$pid" >"$pidfile"
+      echo "[supervisor] $name already running pid=$pid (recovered from cmdline)" >>"$RUNTIME/logs/supervisor.log"
+    fi
+  fi
 
   if [[ -n "$pid" ]] && pid_matches "$pid" "$marker"; then
     if (( last_start == 0 )); then
@@ -227,9 +289,19 @@ ensure_tailscale() {
   ts_script=$(script_path tailscale-keepalive.sh)
   [[ -f "$ts_script" ]] || return 0
   pidfile="$RUNTIME/workers/tailscale-keepalive.pid"
+  pid=""
   if [[ -f "$pidfile" ]]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
     if pid_matches "$pid" "tailscale-keepalive.sh"; then return 0; fi
+  fi
+  # A root-owned keepalive (started with sudo, or an unreadable/root-owned
+  # pidfile) must never be duplicated: look it up by cmdline before starting.
+  local stray
+  stray=$(find_matching_pid 'tailscale-keepalive\.sh' | head -n 1 || true)
+  if [[ -n "$stray" ]] && pid_matches "$stray" "tailscale-keepalive"; then
+    echo "$stray" >"$pidfile" 2>/dev/null || true
+    echo "[supervisor] tailscale keepalive already running pid=$stray; not starting another" >>"$RUNTIME/logs/supervisor.log"
+    return 0
   fi
   # The keepalive may need sudo for up/serve/daemon restart; don't start it
   # where sudo would prompt interactively.
@@ -258,7 +330,7 @@ ensure_workers() {
   start_bg git-sync "git-sync-loop.sh" bash "$git"
 }
 
-echo "$(date -Is) supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY" >>"$RUNTIME/logs/supervisor.log"
+echo "$(date -Is) supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY rpm_target=$RPM_TARGET telemetry=$DSH_TELEMETRY_MODE rpm_paused=${RPM_PAUSED-<unset>} root=$ROOT" >>"$RUNTIME/logs/supervisor.log"
 while true; do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     python3 "$(script_path write-status.py)" >/dev/null || true

@@ -18,6 +18,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use wt_protocol::global_registry;
 
+/// Advisory answers older than this are treated as a dead pipeline, not advice.
+const PLAYBOOK_MAX_AGE_SEC: u64 = 3600;
+
 /// Visibility scope of an [`AgentTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolScope {
@@ -278,7 +281,20 @@ pub fn verb_table_for(allowed: Option<&[String]>) -> String {
 /// Kept outside the rules block so it can never silently become policy.
 fn playbook_block(ctx: &HubContext) -> String {
     let path = ctx.state_dir.join("playbook.md");
-    let Ok(txt) = std::fs::read_to_string(path) else {
+    // A stale playbook is worse than none: the publisher (rpm-hammer.py)
+    // refreshes it every few seconds while live. If it has not moved for an
+    // hour the pipeline is down, so fall back to the pure rules prompt.
+    if let Ok(meta) = std::fs::metadata(&path) {
+        let fresh = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .map_or(false, |age| age.as_secs() <= PLAYBOOK_MAX_AGE_SEC);
+        if !fresh {
+            return String::new();
+        }
+    }
+    let Ok(txt) = std::fs::read_to_string(&path) else {
         return String::new();
     };
     let mut lines: Vec<String> = Vec::new();
