@@ -221,8 +221,7 @@ while (( runs < MAX_RUNS )); do
     # one (then respawn it into a second, redundant request).
     ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
     HB_TICKER=$!
-    timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --approval-policy never --permission-mode danger-full-access \
-      "${PATCH_ARGS[@]}" \
+    timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile whale --approval-policy never --permission-mode danger-full-access \
       --add-dir "$ROOT" --add-dir "$WORKDIR" \
       "$(build_task)" || rc=$?
     kill "$HB_TICKER" 2>/dev/null || true
@@ -241,8 +240,8 @@ while (( runs < MAX_RUNS )); do
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
         resume_rc=0
-        timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --session-id "$SID" --approval-policy never \
-          --permission-mode danger-full-access "${PATCH_ARGS[@]}" \
+        timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile whale --session-id "$SID" --approval-policy never \
+          --permission-mode danger-full-access \
           --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
           || resume_rc=$?
         echo "dsh_resume_exit:$resume_rc" >>"$LOG"
