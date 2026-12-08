@@ -464,8 +464,10 @@ ensure_workers() {
 # and it is not one of our live workers (pid files / our descendants).
 # True if pid (or an ancestor within 4 hops) is a live supervised worker loop.
 is_worker_descendant() {
+  # Walk a generous number of hops: a worker loop -> `timeout` -> dsh -> node
+  # helper can be 4+ levels deep; the walk stops at init/pid 1 anyway.
   local pid="$1" hop=0
-  while [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && hop < 4 )); do
+  while [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && hop < 16 )); do
     if is_supervised "$pid"; then return 0; fi
     pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
     hop=$(( hop + 1 ))
@@ -485,6 +487,11 @@ reap_stray_workers() {
       [[ "$pid" =~ ^[0-9]+$ ]] || continue
       [[ "$pid" == "$SELF_PID" ]] && continue
       if is_worker_descendant "$pid"; then continue; fi
+      # A process belonging to another WHALE_ROOT (test sandbox, second tree)
+      # is not ours to reap.
+      local cwd
+      cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+      if [[ -n "$cwd" && "$cwd" != "$ROOT" && "$cwd" != "$ROOT"/* ]]; then continue; fi
       ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
       cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
       if [[ "$round" == 1 ]]; then
