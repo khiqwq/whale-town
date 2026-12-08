@@ -119,7 +119,9 @@ pids_with_cmd() {
   for pid in /proc/[0-9]*; do
     pid="${pid#/proc/}"
     [[ "$pid" == "$SELF_PID" ]] && continue
-    cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) 2>/dev/null || continue
+    # A process can exit between the glob and the read; redirect the whole
+    # group so the supervisor log never fills with /proc/<pid>/cmdline noise.
+    cmdline=$({ tr '\0' ' ' <"/proc/$pid/cmdline"; } 2>/dev/null) || continue
     [[ -n "$cmdline" ]] || continue
     # Never touch the sandbox/harness supervisor tree.
     [[ "$cmdline" == *sand-supervisor* ]] && continue
