@@ -7,8 +7,8 @@ from collections import deque
 BASE = os.environ.get("CODEFLOW_BASE_URL", "https://codeflow.sh/v1").rstrip("/")
 MODEL = os.environ.get("CODEFLOW_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-CONCURRENCY = int(os.environ.get("RPM_HAMMER_CONCURRENCY", "28"))
-TARGET_RPM = float(os.environ.get("RPM_TARGET", "500"))
+CONCURRENCY = int(os.environ.get("RPM_HAMMER_CONCURRENCY", "220"))
+TARGET_RPM = float(os.environ.get("RPM_TARGET", "5000"))
 STATS_PATH = os.environ.get("RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json")
 UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/1.0)")
 

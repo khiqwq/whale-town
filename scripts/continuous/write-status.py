@@ -51,6 +51,14 @@ if int(day) >= 20261214:
     phase = 'stopped_deadline'
 
 local = subprocess.check_output(['date','-Is'], env={**os.environ,'TZ':'Asia/Tokyo'}).decode().strip()
+cred_count = len(list(pathlib.Path('/workspace/whale-town/credentials').glob('*.json')))
+mode_cfg = 'live'
+try:
+    mode_cfg = json.loads(pathlib.Path('/workspace/whale-town/mingyue.json').read_text()).get('mode','live')
+except Exception:
+    pass
+mode = f"{mode_cfg}+dsh+rpm"
+creds = f"{cred_count}-loaded" if cred_count else 'none'
 out = {
   'ok': True,
   'phase': phase,
@@ -63,10 +71,10 @@ out = {
   'rpm_hammer_pid': hammer,
   'git_sync_pid': gitp,
   'approx_rpm': rpm,
-  'target_rpm': float(os.environ.get('RPM_TARGET','500')),
-  'mode': 'observe+dsh+rpm',
+  'target_rpm': float(os.environ.get('RPM_TARGET','5000')),
+  'mode': mode,
   'deadline': '2026-12-13 Asia/Tokyo',
-  'credentials': 'none-observe',
+  'credentials': creds,
 }
 (R/'status.json').write_text(json.dumps(out, ensure_ascii=False)+'\n')
 print(json.dumps(out))

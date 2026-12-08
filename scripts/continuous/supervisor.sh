@@ -14,8 +14,8 @@ echo $$ > "$RUNTIME/supervisor.pid"
 
 N_ANALYZE="${DSH_ANALYZE_WORKERS:-6}"
 N_EDIT="${DSH_EDIT_WORKERS:-2}"
-export RPM_HAMMER_CONCURRENCY="${RPM_HAMMER_CONCURRENCY:-20}"
-export RPM_TARGET="${RPM_TARGET:-500}"
+export RPM_HAMMER_CONCURRENCY="${RPM_HAMMER_CONCURRENCY:-220}"
+export RPM_TARGET="${RPM_TARGET:-5000}"
 export RPM_STATS_PATH="$RUNTIME/rpm-stats.json"
 
 alive() { [[ -n "${1:-}" ]] && kill -0 "$1" 2>/dev/null; }
@@ -45,7 +45,7 @@ ensure_mingyue() {
     return 0
   fi
   if [[ -x "$bin" ]]; then
-    nohup "$bin" --no-browser >>"$RUNTIME/logs/mingyue.log" 2>&1 &
+    nohup "$bin" --live --no-browser >>"$RUNTIME/logs/mingyue.log" 2>&1 &
     echo $! >"$pidfile"
   fi
 }
