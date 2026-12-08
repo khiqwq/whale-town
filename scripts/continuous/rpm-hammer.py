@@ -2000,6 +2000,39 @@ def selftest() -> int:
                         os.environ[name] = value
             print("PASS paused detection")
 
+        # End-to-end consumer: a persisted answer reaches the focus file that
+        # dsh-worker-loop.sh injects, so nothing is answered-and-discarded.
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-e2e-"
+        ) as tmp:
+            responses_path = os.path.join(tmp, "responses.jsonl")
+            store = InsightStore()
+            saved = (globals()["FOCUS_PATH"], globals()["RESPONSES"])
+            saved_env = os.environ.get("RPM_ADVISORY_DIR")
+            try:
+                globals()["FOCUS_PATH"] = os.path.join(tmp, "dsh-focus.md")
+                globals()["RESPONSES"] = ResponseStore(responses_path)
+                os.environ["RPM_ADVISORY_DIR"] = os.path.join(tmp, "rpm")
+                store.add("code", "q", "把 WorldCache 键改为 u64 哈希", "stop")
+                assert RESPONSES.record(
+                    "code:abc", "q", "把 WorldCache 键改为 u64 哈希", "stop", {}, 1
+                ) == "persisted"
+                publish_focus(store)
+                for path in focus_paths():
+                    with open(path, encoding="utf-8") as handle:
+                        body = handle.read()
+                    assert "WorldCache" in body, (path, body)
+                stats_payload = build_stats_payload(STATS, store)
+                assert stats_payload["persisted"] >= 0
+                assert "pause_episodes" in stats_payload
+            finally:
+                globals()["FOCUS_PATH"], globals()["RESPONSES"] = saved
+                if saved_env is None:
+                    os.environ.pop("RPM_ADVISORY_DIR", None)
+                else:
+                    os.environ["RPM_ADVISORY_DIR"] = saved_env
+        print("PASS end-to-end focus consumer")
+
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM
         assert MAX_WINDOW >= MAX_TARGET_RPM

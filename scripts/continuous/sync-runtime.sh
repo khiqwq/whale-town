@@ -23,6 +23,7 @@ FILES=(
   dsh-worker-loop.sh
   git-sync-loop.sh
   rpm-hammer.py
+  rpm-ctl.sh
   rpm-consumer.py
   write-status.py
   whale-guard.md

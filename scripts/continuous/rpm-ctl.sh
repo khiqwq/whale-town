@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# One-key workflow control for the CodeFlow RPM loop.
+#
+#   rpm-ctl.sh pause [reason]   # create .runtime/RPM_PAUSED (hammer idles, 0 requests)
+#   rpm-ctl.sh resume           # remove it (supervisor restarts the hammer)
+#   rpm-ctl.sh status           # paused? usable RPM, persisted/discarded, consumers
+#   rpm-ctl.sh smoke            # paused end-to-end self-check (no network requests)
+#
+# The hammer polls the sentinel every 5s; the supervisor starts/stops it on the
+# same sentinel.  Resuming is deliberate: verify `rpm-ctl.sh status` first and
+# check that answers are persisted (state/rpm/responses.jsonl) and consumed by
+# the dsh workers (.runtime/rpm/optimization.md, .runtime/workers/*.task).
+set -euo pipefail
+ROOT="${WHALE_ROOT:-/workspace/whale-town}"
+RUNTIME="$ROOT/.runtime"
+CMD="${1:-status}"
+PAUSED_FILE="$RUNTIME/RPM_PAUSED"
+
+case "$CMD" in
+  pause)
+    printf 'paused_at=%s reason=%s\n' "$(date -Is)" "${2:-manual}" >"$PAUSED_FILE"
+    echo "[rpm-ctl] paused ($PAUSED_FILE)"
+    ;;
+  resume)
+    rm -f "$PAUSED_FILE"
+    echo "[rpm-ctl] resumed; supervisor will start the hammer within 20s"
+    ;;
+  status)
+    python3 - "$RUNTIME" <<'PY'
+import json, os, sys, time
+rt = sys.argv[1]
+def load(name, default=None):
+    try:
+        return json.load(open(os.path.join(rt, name), encoding="utf-8"))
+    except Exception:
+        return default
+stats = load("rpm-stats.json") or {}
+status = load("status.json") or {}
+paused = os.path.exists(os.path.join(rt, "RPM_PAUSED")) or str(stats.get("paused")).lower() == "true"
+print(f"paused={int(paused)}  usable_rpm={stats.get('usable_rpm')}  "
+      f"attempt_rpm={stats.get('attempt_rpm')}  reasoning_effort={stats.get('reasoning_effort')}  "
+      f"reasoning_tokens={stats.get('reasoning_tokens')}")
+print(f"received={stats.get('received_total')}  persisted={stats.get('persisted')}  "
+      f"duplicates={stats.get('discarded_duplicate')}  discarded={stats.get('discarded')}  "
+      f"waste_share={stats.get('waste_share')}")
+print(f"focus={status.get('focus_path')}  focus_age_sec={status.get('focus_age_sec')}  "
+      f"workers={status.get('dsh_workers_alive')}  hammer_pid={status.get('rpm_hammer_pid')}")
+PY
+    ;;
+  smoke)
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    echo "[rpm-ctl] selftest"
+    python3 "$ROOT/scripts/continuous/rpm-hammer.py" --selftest
+    echo "[rpm-ctl] dry-run payloads (no network)"
+    RPM_FOCUS_PATH="$tmp/focus.md" RPM_ADVISORY_DIR="$tmp/rpm" python3 "$ROOT/scripts/continuous/rpm-hammer.py" --dry-run \
+      | python3 -c 'import json,sys; d=json.load(sys.stdin); print("paused=%s pool=%s reasoning_effort=%s" % (d["paused"], d["prompt_pool_size"], d["requests"][0]["payload"].get("reasoning_effort")))'
+    echo "[rpm-ctl] shell/python syntax"
+    for f in "$ROOT"/scripts/continuous/*.sh; do bash -n "$f"; done
+    python3 -m py_compile "$ROOT"/scripts/continuous/*.py
+    python3 "$ROOT/scripts/continuous/write-status.py" >/dev/null
+    echo "[rpm-ctl] smoke ok"
+    ;;
+  *)
+    echo "usage: $0 {pause [reason]|resume|status|smoke}" >&2
+    exit 2
+    ;;
+esac
