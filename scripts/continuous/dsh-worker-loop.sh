@@ -1,19 +1,60 @@
 #!/usr/bin/env bash
-# One durable dsh headless iteration loop (analyze or edit).
+# One dsh worker loop: run `dsh` repeatedly with a single fixed task.
+#
+# Usage: dsh-worker-loop.sh <WID> [analyze|edit] [LOGPATH]
+#
+# * Logs to LOGPATH when given (the supervisor passes
+#   .runtime/logs/dsh-worker-<WID>.log), otherwise the same path is derived.
+# * Between runs it sleeps DSH_WORKER_SLEEP_SEC (default 60) plus 0..jitter so
+#   the same prompt is never re-issued immediately (answer-and-discard spin).
+# * Exits 0 after DSH_WORKER_MAX_RUNS (default 3) consecutive runs so the
+#   supervisor can replace the process with fresh context.
+# * Holds .runtime/workers/<name>.lock so only one loop (and thus one dsh)
+#   runs per worker; a second copy exits immediately.
+# * Every child `dsh` runs under `timeout DSH_RUN_TIMEOUT_SEC`.
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
 # shellcheck disable=SC1091
-set -a; source "$RUNTIME/env"; set +a
-export PATH="/home/box/.cargo/bin:/home/box/.local/bin:${PATH:-}"
-export DSH_PERMISSION_MODE=danger-full-access
-export DSH_TELEMETRY_MODE="${DSH_TELEMETRY_MODE:-OFF}"
+if [[ -f "$ROOT/scripts/continuous/env-lib.sh" ]]; then
+  source "$ROOT/scripts/continuous/env-lib.sh"
+else
+  source "$RUNTIME/env-lib.sh"
+fi
+whale_load_env "$ROOT"
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 
 WID="${1:?worker id}"
-MODE="${2:-analyze}" # analyze | edit
-LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
+MODE="${2:-analyze}"
+LOG="${3:-$RUNTIME/logs/dsh-worker-${WID}.log}"
+if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
+  # Never log into another worker's file (supervisor/status read per-WID logs).
+  LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
+fi
 WT="$RUNTIME/worktrees/w${WID}"
-mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees"
+mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers"
+
+SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
+JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
+MAX_RUNS="${DSH_WORKER_MAX_RUNS:-3}"
+RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
+[[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
+[[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
+[[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=3
+[[ "$RUN_TIMEOUT" =~ ^[0-9]+$ ]] || RUN_TIMEOUT=1800
+(( MAX_RUNS >= 1 )) || MAX_RUNS=1
+
+# One loop per worker.  The lock fd (9) is inherited by the child dsh, so a
+# second loop started for the same WID cannot slip in while dsh still runs.
+exec 9>"$RUNTIME/workers/dsh-worker-${WID}.lock"
+if ! flock -n 9; then
+  echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
+  exit 0
+fi
+
+HEARTBEAT="$RUNTIME/workers/dsh-worker-${WID}.beat"
+CURRENT_RUN="$RUNTIME/workers/dsh-worker-${WID}.run"
+echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
 
 cd "$ROOT"
 if [[ "$MODE" == "edit" ]]; then
@@ -23,29 +64,199 @@ if [[ "$MODE" == "edit" ]]; then
       git worktree add -f "$WT" "wha1/w${WID}" >>"$LOG" 2>&1 || \
       git worktree add -f "$WT" HEAD >>"$LOG" 2>&1 || true
   fi
-  WORKDIR="$WT"
-  if [[ ! -d "$WORKDIR" ]]; then WORKDIR="$ROOT"; fi
+  WORKDIR="$WT"; [[ -d "$WORKDIR" ]] || WORKDIR="$ROOT"
 else
   WORKDIR="$ROOT"
 fi
 
-TASK_ANALYZE="You are optimizing the whale-town (Mingyue) Rust project at $WORKDIR. Read README.md and crates/, identify one concrete improvement (perf, correctness, docs, DX). Do NOT modify secrets, .runtime/env, mingyue.secrets.json, or credentials. Prefer small safe code/docs changes. If you change code, keep builds green. Summarize what you did in <=10 lines."
-TASK_EDIT="You are a coding agent iterating on whale-town at $WORKDIR. Inspect recent commits and code; implement one small high-value improvement (bugfix, perf, test, or clearer docs). Never touch secrets/credentials/.runtime/env/mingyue.secrets.json. Commit is handled externally — just edit files. End with a short summary."
+TASK="【Whale】子代理可无限创建、尽快完成；CodeFlow RPM 可达 100000，随便打有用请求。优化 whale-town@$WORKDIR：消除答完即丢的空转、reasoning 浪费(reasoning_effort=none)、打通工作流。修好前保持 RPM_PAUSED=1。勿碰 secrets/credentials/.runtime/env/mingyue.secrets.json。自由使用 subagent/team/workflow。改完短总结。"
 
-while true; do
-  # hard stop date Asia/Tokyo
-  if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
-    echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"
-    exit 0
+# --- reasoning waste guard -------------------------------------------------
+# Never inherit a "think first" profile: CodeFlow DeepSeek-V4.1-Flash burns the
+# whole max_tokens budget on hidden reasoning when reasoning_effort is omitted
+# or anything but "none", which turns every call into an empty/length waste.
+# The overlay is a no-op if the profile already forces off -> "none".
+PATCH_FILE="${DSH_PATCH_FILE:-$ROOT/scripts/continuous/dsh-codeflow.patch.yml}"
+PATCH_ARGS=()
+if [[ -f "$PATCH_FILE" ]]; then PATCH_ARGS=(--patch "$PATCH_FILE"); fi
+RUN_ENV_FILE="${DSH_RUN_ENV_FILE:-$RUNTIME/env}"
+if [[ -z "${CODEFLOW_API_KEY:-}" && -r "$RUN_ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  set +u; source "$RUN_ENV_FILE"; set -u
+fi
+export RPM_REASONING_EFFORT="${RPM_REASONING_EFFORT:-none}"
+export DSH_MODEL_REASONING_EFFORT="${DSH_MODEL_REASONING_EFFORT:-none}"
+GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
+
+# Run-local work list (written by rpm-consumer.py --once): reviewed CodeFlow
+# insights are consumed at most once, by exactly one worker.
+SECTIONS="$RUNTIME/workers/sections"
+mkdir -p "$SECTIONS"
+MY_SECTION="$SECTIONS/$WID.md"
+
+# Top advisory lines from a focus file (headers/HTML comments skipped).
+focus_snippet() {
+  local file="$1" limit="${2:-8}" line out=""
+  [[ -f "$file" ]] || { printf ''; return 0; }
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*|'<!--'*|'('*) continue ;; esac
+    line="${line#- }"
+    out+="- ${line:0:180}"$'\n'
+    limit=$(( limit - 1 ))
+    (( limit > 0 )) || break
+  done <"$file"
+  printf '%s' "$out"
+}
+
+# Rotating focus: each run re-reads the latest CodeFlow-published advice, so
+# answers persisted by the hammer are actually consumed by a later run.
+build_task() {
+  local task="$TASK"
+  if [[ "$MODE" == "analyze" ]]; then
+    task+=$'\n\n【只读分析】本轮只读不写：不要编辑文件、不要 git 操作，结论写进最终回复（≤40 行：文件:行 + 具体改法 + 验证方式）。'
+  else
+    task+=$'\n\n【编辑】只改 '"$WORKDIR"' 内的文件；改完跑最小验证（cargo check -p <crate> / python3 -m py_compile / bash -n）。'
   fi
-  TASK="$TASK_ANALYZE"
-  [[ "$MODE" == "edit" ]] && TASK="$TASK_EDIT"
+  if [[ -f "$GUARD_FILE" ]]; then
+    task+=$'\n\n'"$(cat "$GUARD_FILE")"
+  fi
+  if [[ -s "$MY_SECTION" ]]; then
+    task+=$'\n\n'"$(cat "$MY_SECTION")"
+  fi
+  local focus_file="$RUNTIME/rpm/optimization.md" snip
+  [[ -f "$focus_file" ]] || focus_file="$RUNTIME/dsh-focus.md"
+  snip=$(focus_snippet "$focus_file" 8)
+  if [[ -n "$snip" ]]; then
+    task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
+  fi
+  if [[ -f "$RUNTIME/rpm-insights.json" ]]; then
+    local ins
+    ins=$(timeout 5 python3 - "$RUNTIME/rpm-insights.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for row in (data.get("top") or [])[:3]:
+    text = " ".join(str(row.get("text") or "").split())[:160]
+    if text:
+        print(f"- [{row.get('tag', 'rpm')}] {text}")
+PY
+)
+    if [[ -n "$ins" ]]; then
+      task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
+    fi
+  fi
+  if [[ -s "$RUNTIME/taskboard.json" ]]; then
+    local pending
+    pending=$(timeout 5 python3 - "$RUNTIME/taskboard.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+rows = data.get("pending") or []
+for row in rows[:3]:
+    title = " ".join(str(row.get("title") or "").split())[:140]
+    if title:
+        print(f"- [{row.get('tag', 'rpm')}] {title}")
+PY
+)
+    if [[ -n "$pending" ]]; then
+      task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
+    fi
+  fi
+  task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
+  printf '%s' "$task"
+}
+
+echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s patch=${PATCH_ARGS[*]:-none} ====" >>"$LOG"
+
+runs=0
+while (( runs < MAX_RUNS )); do
+  if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
+    echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"; exit 0
+  fi
+  if (( runs > 0 )); then
+    delay=$(( SLEEP_SEC + RANDOM % (JITTER_SEC + 1) ))
+    echo "$(date -Is) worker $WID backoff ${delay}s before run $((runs + 1))/$MAX_RUNS" >>"$LOG"
+    sleep "$delay"
+    if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
+      echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"; exit 0
+    fi
+  fi
+  runs=$(( runs + 1 ))
+
+  # 1) Claim a reviewed work item for THIS run (disjoint per worker, at most
+  #    once per insight).  No item -> no request: an ungrounded "go optimize
+  #    something" run would only answer and be discarded (空转).
+  rm -f "$MY_SECTION"
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
+    fi
+  else
+    printf '## 本次工单\n- 无消费者（rpm-consumer.py 缺失）；只做只读分析。\n' >"$MY_SECTION"
+  fi
+  # An empty section (or one without a "## " work block) == nothing to do.
+  if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
+    echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+    sleep "$SLEEP_SEC"
+    continue
+  fi
+  KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
+
+  echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
+  rc=0
   {
-    echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR ===="
+    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
-    timeout 900 dsh --profile whale --approval-policy never --permission-mode danger-full-access \
+    timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --approval-policy never --permission-mode danger-full-access \
+      "${PATCH_ARGS[@]}" \
       --add-dir "$ROOT" --add-dir "$WORKDIR" \
-      "$TASK" || echo "dsh_exit:$?"
+      "$(build_task)" || rc=$?
+    echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
-  sleep "${DSH_WORKER_SLEEP_SEC:-8}"
+  # 2) Retry the SAME session once on a transient model error: a completed
+  #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
+  #    gets one continuation instead of a fresh, contextless prompt.
+  if [[ "$rc" -ne 124 && -n "${DSH_RETRY_ON_ERROR:-1}" && "$DSH_RETRY_ON_ERROR" != 0 ]]; then
+    if tail -n 400 "$LOG" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
+       ! tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL'; then
+      SID=$(sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' "$LOG" | tail -n 1)
+      if [[ -n "$SID" ]]; then
+        echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
+        timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --session-id "$SID" --approval-policy never \
+          --permission-mode danger-full-access "${PATCH_ARGS[@]}" \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
+          || echo "dsh_resume_exit:$?" >>"$LOG"
+      fi
+    fi
+  fi
+  echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
+  cd "$ROOT"
+
+  # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
+  #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
+  if [[ -f "$LOG" ]]; then
+    tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL' \
+      && echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
+    if [[ "$MODE" == "edit" ]]; then
+      if git -C "$WORKDIR" status --porcelain 2>/dev/null | grep -q .; then
+        echo "$(date -Is) worker $WID run=$runs produced worktree changes (git-sync snapshots)" >>"$LOG"
+      else
+        echo "$(date -Is) worker $WID run=$runs made no changes" >>"$LOG"
+      fi
+    fi
+  fi
+
+  # 2) Mark consumed only when the run actually finished (timeout 124 = no).
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+    python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
+  fi
+  rm -f "$MY_SECTION"
 done
+rm -f "$CURRENT_RUN" 2>/dev/null || true
+echo "$(date -Is) worker $WID reached max_runs=$MAX_RUNS; exit for supervisor respawn" >>"$LOG"
+exit 0
