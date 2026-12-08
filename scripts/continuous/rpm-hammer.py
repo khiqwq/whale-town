@@ -7,7 +7,7 @@ from collections import deque
 BASE = os.environ.get("CODEFLOW_BASE_URL", "https://codeflow.sh/v1").rstrip("/")
 MODEL = os.environ.get("CODEFLOW_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-CONCURRENCY = int(os.environ.get("RPM_HAMMER_CONCURRENCY", "24"))
+CONCURRENCY = int(os.environ.get("RPM_HAMMER_CONCURRENCY", "28"))
 TARGET_RPM = float(os.environ.get("RPM_TARGET", "500"))
 STATS_PATH = os.environ.get("RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json")
 UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/1.0)")
@@ -15,8 +15,26 @@ UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/1.
 lock = threading.Lock()
 ok = 0
 err = 0
-lat = deque(maxlen=200)
+lat = deque(maxlen=400)
+window = deque()  # ok timestamps
 stop = threading.Event()
+# shared pacing: next slot times
+slot_lock = threading.Lock()
+next_slot = time.time()
+
+def schedule_slot():
+    """Token-bucket-ish: one request every 60/TARGET seconds globally."""
+    global next_slot
+    interval = 60.0 / max(TARGET_RPM, 1.0)
+    with slot_lock:
+        now = time.time()
+        if next_slot < now:
+            next_slot = now
+        t = next_slot
+        next_slot += interval
+    delay = t - time.time()
+    if delay > 0:
+        time.sleep(delay)
 
 def one():
     global ok, err
@@ -48,6 +66,7 @@ def one():
             if 200 <= status < 300:
                 ok += 1
                 lat.append(dt)
+                window.append(time.time())
             else:
                 err += 1
     except Exception:
@@ -56,34 +75,22 @@ def one():
             lat.append(time.time() - t0)
 
 def worker():
-    # pace roughly toward target rpm across concurrency
     while not stop.is_set():
+        schedule_slot()
+        if stop.is_set():
+            break
         one()
-        # soft pacing: target rpm / concurrency requests per minute per worker
-        per_min = max(TARGET_RPM / max(CONCURRENCY, 1), 1.0)
-        sleep = 60.0 / per_min
-        # if lagging, sleep less
-        with lock:
-            # crude recent rpm from ok count window handled by reporter
-            pass
-        time.sleep(max(0.05, min(sleep, 2.0)))
 
 def reporter():
-    window = deque()  # timestamps of ok
-    last_ok = 0
     while not stop.is_set():
         time.sleep(2)
+        now = time.time()
         with lock:
             cur_ok, cur_err = ok, err
             avg_lat = (sum(lat) / len(lat)) if lat else None
-        newly = cur_ok - last_ok
-        last_ok = cur_ok
-        now = time.time()
-        for _ in range(newly):
-            window.append(now)
-        while window and now - window[0] > 60:
-            window.popleft()
-        rpm = len(window)
+            while window and now - window[0] > 60:
+                window.popleft()
+            rpm = len(window)
         payload = {
             "ts": int(now),
             "ok": cur_ok,
