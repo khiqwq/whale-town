@@ -177,19 +177,47 @@ consult_step() {
   rm -f "$fsnap"
   [[ -n "$rel" ]] || return 0
 
+  # CodeFlow has no filesystem access: a bare "请阅读文件 $rel" made the model
+  # answer from memory (unverifiable / hallucinated advice) and every answer
+  # was burned.  Ground it on a real, line-numbered excerpt from $rel instead;
+  # without a usable excerpt the consult is skipped (0 requests, no waste).
+  local q="${CONSULT_EXCERPT_LINES:-80}"
+  [[ "$q" =~ ^[0-9]+$ ]] || q=80
+  (( q >= 20 )) || q=20
+  local excerpt="" start lines
+  start=$(( (now + RANDOM) % n + 1 ))
+  for _ in 0 1 2; do
+    # `|| true`: awk exits 2 on a vanished file and `set -e` would kill the worker.
+    excerpt=$(awk -v s="$start" -v q="$q" '
+      NR >= s && NR < s + q { printf "%d\t%s\n", NR, $0 }' "$ROOT/$rel" 2>/dev/null) || true
+    lines=$(printf '%s\n' "$excerpt" | wc -l)
+    (( lines >= 10 )) && break
+    start=1
+  done
+  lines=$(printf '%s\n' "$excerpt" | wc -l)
+  if (( lines < 10 )); then
+    echo "$(date -Is) worker $wid consult skipped (no excerpt for $rel)" >>"$LOG"
+    return 0
+  fi
   qf=$(mktemp)
   rf=$(mktemp)
-  printf '%s\n' "你是 Rust/bash 代码审查顾问。只读任务，不改文件。仓库根目录：$ROOT" \
-    "请阅读文件 $rel，只回答一个问题：这个文件里最值得做的一处【小而有证据】的改进是什么？" \
-    "要求：1) 必须引用该文件中的真实函数名/结构体名/行号或常量；2) 给出具体改法；3) 给出可执行的验证命令（cargo test -p <crate> / bash -n / python3 -m py_compile）；4) 若找不到证据，只回答 NO-WORK。" \
-    "最多 6 行，不要寒暄。" >"$qf"
+  {
+    printf '%s\n' "你是只读代码审查顾问。你没有文件系统访问，也不能声称读过任何文件；只根据下面给出的片段作答。" \
+      "文件：$rel（第 ${start}-$(( start + q - 1 )) 行，行号在每行开头，制表符分隔）"
+    printf '%s\n' "问题：这个片段里最值得做的一处【小而有证据】的改进是什么？"
+    printf '%s\n' "要求：1) 引用片段中的真实函数名/常量/行号；2) 给出具体改法；3) 给出验证命令（cargo test -p <crate> / bash -n / python3 -m py_compile）；4) 片段里找不到证据就只回答 NO-WORK。" \
+      "最多 6 行，不要寒暄。"
+    printf '%s\n' '----- 片段开始 -----'
+    printf '%s\n' "$excerpt"
+    printf '%s\n' '----- 片段结束 -----'
+  } >"$qf"
   if ! jq -n --arg m "${CODEFLOW_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}" --rawfile q "$qf" \
       --argjson mt "$CONSULT_MAX_TOKENS" \
-      '{model:$m, messages:[{role:"user", content:$q}], max_tokens:$mt, reasoning_effort:"none"}' >"$rf" 2>/dev/null; then
+      '{model:$m, messages:[{role:"system", content:"You are a read-only code reviewer with no tools and no filesystem access. Never claim to have read a file; answer only from the excerpt in the user message. Reply NO-WORK when the excerpt shows no evidenced defect."},{role:"user", content:$q}], max_tokens:$mt, reasoning_effort:"none"}' >"$rf" 2>/dev/null; then
     rm -f "$qf" "$rf"
     return 0
   fi
-  echo "$(date -Is) worker $wid consult -> $rel" >>"$LOG"
+  echo "$(date -Is) worker $wid consult -> $rel:${start}-$(( start + q - 1 )) ($lines lines)" >>"$LOG"
   local code
   code=$(curl -sS --max-time "$CONSULT_TIMEOUT_SEC" -o "$rf.out" -w '%{http_code}' \
     -H "Authorization: Bearer ${CODEFLOW_API_KEY}" -H 'Content-Type: application/json' \
