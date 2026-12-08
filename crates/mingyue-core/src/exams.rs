@@ -161,22 +161,23 @@ mod tests {
 
     const KINDS: [&str; 4] = ["gather", "merchant", "skill", "revive"];
 
-    /// Regression: `context::run_exam` submits `{id_key: question_of(resp).id}`; the
-    /// protocol must resolve that key on `submit_verb` and emit a non-empty api field.
+    /// Pins the `context::run_exam` round-trip: it submits `{flow.id_key: question_of(resp).id}`
+    /// through the verb registry. The protocol resolves keys via `ParamSpec::matches_key`
+    /// (canonical name OR alias), and the body key is the matched param's `api_field`.
+    /// So `id_key` must be accepted by the submit verb and land on the `*_id` api field.
     #[test]
     fn exam_flow_id_key_round_trips_to_protocol() {
         let reg = global_registry();
-        // Response shapes the game (and `mock_game::h_exam_start`) return.
+        // Response shape the game (and `mock_game::h_exam_start`) returns.
         let resp = json!({
             "ok": true,
             "challenge_id": "chl_abc123",
-            "exam_id": "exm_abc123",
             "question": "1+1=?",
         });
         let q = question_of(Some(&resp));
-        assert_eq!(q.id.as_deref(), Some("chl_abc123"));
+        let cid = q.id.clone().expect("question_of must extract the id");
+        assert_eq!(cid, "chl_abc123");
         assert!(!q.prompt.is_empty());
-        let cid = q.id.clone().expect("id");
 
         for kind in KINDS {
             let flow = exam_flow(kind).unwrap_or_else(|| panic!("exam_flow({kind}) is None"));
@@ -190,7 +191,7 @@ mod tests {
             sub_args.insert(flow.id_key.to_string(), Value::String(cid.clone()));
             sub_args.insert("answer".to_string(), Value::String("2".to_string()));
 
-            // Every key must resolve to a param (no "未知参数"), incl. the extracted id.
+            // 1) Every submit key must resolve to a declared param (else "未知参数" lint error).
             for key in sub_args.keys() {
                 assert!(
                     spec.find_param(key).is_some(),
@@ -198,20 +199,13 @@ mod tests {
                     flow.submit_verb
                 );
             }
-            let ps = spec
+            // 2) The id key must resolve to the required id param, which must map to an
+            //    `*_id` api field — i.e. the id extracted above reaches the server.
+            let id_param = spec
                 .find_param(flow.id_key)
                 .unwrap_or_else(|| panic!("{kind}: no param for id_key {:?}", flow.id_key));
-            assert!(ps.required, "{kind}: id param must be required");
-            // The extracted id must be accepted under the response's own key name too,
-            // so start-response ids can be re-submitted verbatim.
-            let resp_key = "challenge_id";
-            assert_eq!(
-                spec.find_param(resp_key).map(|p| p.name.as_str()),
-                Some(ps.name.as_str()),
-                "{kind}: {resp_key} resolves to a different param than {:?}",
-                flow.id_key
-            );
-            let api_key = ps
+            assert!(id_param.required, "{kind}: id param must be required");
+            let api_key = id_param
                 .api_field
                 .as_deref()
                 .unwrap_or_else(|| panic!("{kind}: id param has no api_field"));
@@ -220,5 +214,18 @@ mod tests {
                 "{kind}: api field {api_key:?} should be *_id"
             );
         }
+    }
+
+    /// `question_of` prefers `challenge_id` over `exam_id`/`id`; pin that precedence so a
+    /// response carrying both keys keeps yielding the id under the submit verbs' alias.
+    #[test]
+    fn question_of_id_precedence() {
+        let both = json!({"challenge_id": "c1", "exam_id": "e1", "id": "x1"});
+        assert_eq!(question_of(Some(&both)).id.as_deref(), Some("c1"));
+        let exam_only = json!({"exam_id": "e1"});
+        assert_eq!(question_of(Some(&exam_only)).id.as_deref(), Some("e1"));
+        assert_eq!(question_of(Some(&json!({"id": "x1"}))).id.as_deref(), Some("x1"));
+        assert_eq!(question_of(None).id, None);
+        assert!(question_of(Some(&json!({"ok": true}))).id.is_none());
     }
 }

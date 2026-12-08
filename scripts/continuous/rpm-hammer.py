@@ -1388,6 +1388,14 @@ def write_stats(
 ) -> dict:
     stats = stats if stats is not None else STATS
     store = store if store is not None else INSIGHTS
+    # Callers that omit them (reporter/flush_all/selftest) must not hit the
+    # AdvisoryQueue() default-arg bound at *def* time -- that name only exists
+    # after the class, so build_stats_payload used to die with NameError and
+    # rpm-stats.json was never written ("stats write failed" in the log).
+    if responses is None:
+        responses = RESPONSES
+    if advisories is None:
+        advisories = ADVISORIES
     payload = build_stats_payload(stats, store, responses, advisories)
     with _write_lock:
         atomic_write_json(path, payload)
