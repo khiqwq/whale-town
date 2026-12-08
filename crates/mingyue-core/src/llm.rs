@@ -807,6 +807,8 @@ mod tests {
         let mock = MockLlm::start(vec![
             completion(None, Some("想"), "length", None),
             completion(None, Some("还想"), "length", None),
+            // 升级后仍是空 length 时，后续走「空 stop 重试一次」路径，这里给正文终止。
+            completion(Some("正文"), None, "stop", None),
         ])
         .await;
         let c = client_for(&mock, json!({"max_tokens": 5000}));
