@@ -142,6 +142,10 @@ CONSULT_ERR="$CONSULT_DIR/$WID.err"
 # Offsets this worker already answered NO-WORK for (survives supervisor
 # respawns, unlike the in-memory CONSULT_PARKED counter).
 CONSULT_TRIED="$CONSULT_DIR/$WID.tried"
+# Fleet-wide consult counter (see DSH_CONSULT_MAX_TOTAL below).
+CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
+CONSULT_COUNT="$CONSULT_DIR/.total"
+[[ "$CONSULT_MAX_TOTAL" =~ ^[0-9]+$ ]] || CONSULT_MAX_TOTAL=5000
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
@@ -262,6 +266,17 @@ consult_step() {
     return 0
   fi
   echo "$(date -Is) worker $wid consult -> $rel:${start}-$(( start + q - 1 )) ($lines lines)" >>"$LOG"
+  # Count the request *before* sending (under the same lock the check uses) so
+  # concurrent workers cannot overshoot the cap.
+  if (( CONSULT_MAX_TOTAL > 0 )) && command -v flock >/dev/null 2>&1; then
+    (
+      flock -w 5 8 || exit 0
+      local used=0
+      [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+      [[ "$used" =~ ^[0-9]+$ ]] || used=0
+      printf '%s\n' "$(( used + 1 ))" >"$CONSULT_COUNT.tmp.$$" && mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
+    ) 8>>"$CONSULT_DIR/.total.lock" || true
+  fi
   local code
   code=$(curl -sS --max-time "$CONSULT_TIMEOUT_SEC" -o "$rf.out" -w '%{http_code}' \
     -H "Authorization: Bearer ${CODEFLOW_API_KEY}" -H 'Content-Type: application/json' \

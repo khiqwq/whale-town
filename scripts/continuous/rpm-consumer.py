@@ -116,6 +116,7 @@ TAG_CAP = 24
 MAX_ITEMS = 3
 CONSUMED_CAP = 5000
 DISPATCH_HOLD_SEC = max(0, int(os.environ.get("RPM_DISPATCH_HOLD_SEC", "600")))
+REWORK_MAX_SEC = 24 * 3600  # cap for rework_gap_sec()
 NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
 
 # Anything matching one of these is dropped (and redacted inside kept text).
@@ -495,7 +496,33 @@ def is_available_for(
         worked = 0
     if consumed <= 0 and worked > 0 and (now - worked) < DISPATCH_HOLD_SEC:
         return False
-    return (now - consumed) >= reuse_sec()
+    try:
+        cycles = int(entry.get("cycles") or 0)
+    except (TypeError, ValueError):
+        cycles = 0
+    return (now - consumed) >= rework_gap_sec(cycles)
+
+
+def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) -> bool:
+    """A claimable insight must be *new work*, not a known non-issue.
+
+    ``select()`` used to re-offer every committed insight after the flat reuse
+    window, so workers re-verified answers already acted on (or already proven
+    "不成立") and every run ended NO-WORK: 答完即丢 的空转.  An entry is
+    deliverable once, then again only after ``rework_gap_sec(cycles)``, and
+    never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
+    """
+    if not is_available_for(entry, "", now):
+        return False
+    if entry:
+        try:
+            cycles = int(entry.get("cycles") or 0)
+        except (TypeError, ValueError):
+            cycles = 0
+        max_cycles = max(0, env_int("RPM_MAX_WORK_CYCLES", 1))
+        if cycles >= max_cycles:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------
