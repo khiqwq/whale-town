@@ -159,7 +159,9 @@ pub fn check_receipt(
         .iter()
         .filter(|s| !matches!(s.verb.as_str(), "wake" | "sleep"))
         .collect();
-    if rc.verdict == Verdict::Ok && core_steps.is_empty() {
+    // A receipt is an execution record even when it only contains the `wake`/`sleep`
+    // bookends (e.g. a pure sleep order). Only reject receipts with no steps at all.
+    if rc.verdict == Verdict::Ok && rc.steps.is_empty() {
         problems.push("没有任何执行记录".to_string());
     }
 

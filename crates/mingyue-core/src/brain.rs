@@ -49,6 +49,8 @@ pub struct Brains {
     no_llm: bool,
     paused: AtomicBool,
     active_thinkers: AtomicUsize,
+    /// Single scheduler consumer: `notify_one` keeps a permit while the loop is running,
+    /// so a wakeup raised between iterations is never lost.
     sched_notify: Notify,
     ctx: Arc<HubContext>,
     tools: Arc<ToolRegistry>,
@@ -172,9 +174,7 @@ impl Brains {
         self.paused.store(paused, Ordering::Release);
         self.save_brain_file();
         if !paused {
-            // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
-        self.sched_notify.notify_one();
+            self.sched_notify.notify_one();
         }
         self.ctx.dirty.bump_state();
     }
@@ -205,8 +205,6 @@ impl Brains {
                 st.insert("paused".into(), json!(false));
             }
         }
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         true
@@ -227,8 +225,6 @@ impl Brains {
             }
         }
         self.save_brain_file();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         let g = self.inner.read();
@@ -319,8 +315,6 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.ctx.dirty.bump_state();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
     }
 
@@ -405,8 +399,6 @@ impl Brains {
             }
         }
         self.ctx.dirty.bump_state();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
     }
 
@@ -421,8 +413,6 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
     }
 
@@ -495,8 +485,6 @@ impl Brains {
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
         self.ctx.dirty.bump_state();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
     }
 
@@ -778,8 +766,6 @@ impl Brains {
 
         self.active_thinkers.fetch_sub(1, Ordering::AcqRel);
         self.ctx.dirty.bump_state();
-        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
-        // currently running instead of parked on `notified()`, avoiding lost wakeups.
         self.sched_notify.notify_one();
     }
 

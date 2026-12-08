@@ -2026,6 +2026,31 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         CheckVerdict::Failed
     );
 
+    // 9f. A pure `wake`/`sleep` receipt has no core steps but IS a valid execution record.
+    let mut ws_only = r_ws.receipt.clone().expect("wake/sleep receipt");
+    ws_only.wo_id = "WO-E2E-wsonly".into();
+    ws_only.steps.retain(|s| matches!(s.verb.as_str(), "wake" | "sleep"));
+    ws_only.post = None;
+    ws_only.deltas = Some(ReceiptDeltas {
+        coins: Some(0),
+        tc: None,
+        hunger: None,
+    });
+    ws_only.ledger_new = Some(Vec::new());
+    let ws_only_path = cfg.paths.receipt_path("WO-E2E-wsonly", false);
+    atomic_write_str(
+        &ws_only_path,
+        &serde_json::to_string_pretty(&ws_only).unwrap(),
+    )
+    .unwrap();
+    let chk_ws_only = check_receipt("WO-E2E-wsonly", None, &cfg);
+    assert_eq!(
+        chk_ws_only.verdict,
+        CheckVerdict::Verified,
+        "{}",
+        chk_ws_only.line
+    );
+
     // 10. CLI helpers (`format_verbs_table`, `run_cli_lint`, `run_cli_run`, `run_cli_check`)
     let vtable = format_verbs_table(wt_protocol::global_registry());
     assert!(vtable.contains("expedition_start"));

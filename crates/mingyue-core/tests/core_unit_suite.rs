@@ -5,7 +5,7 @@
 
 use futures::future::join_all;
 use mingyue_core::{
-    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, ToolScope,
+    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, ToolScope, WorldCache,
 };
 use serde_json::{json, Value};
 use std::fs;
