@@ -247,6 +247,11 @@ resp_rows, resp_bytes = responses_rows()
 section_dir = W / 'sections'
 section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else 0
 task_files = list(W.glob('dsh-worker-*.task'))
+try:
+    board = json.loads((R / 'taskboard.json').read_text())
+    board_pending = len(board.get('pending') or []) if isinstance(board, dict) else 0
+except Exception:
+    board_pending = 0
 task_age = min(
     (file_age(p) for p in task_files if file_age(p) is not None), default=None)
 
@@ -312,6 +317,7 @@ out = {
     ],
     'worker_sections': section_files,
     'worker_task_age_sec': task_age,
+    'taskboard_pending': board_pending,
     'focus_age_sec': focus_age,
     'mode': mode,
     'deadline': '2026-12-13 Asia/Tokyo',
