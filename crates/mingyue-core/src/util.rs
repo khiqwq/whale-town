@@ -390,10 +390,16 @@ mod tests {
         );
 
         let vals = read_tail_jsonl(&path, 4096, 2);
-        // The newest two non-empty lines are `not-json` and `{"seq":4}`; the malformed
-        // line is skipped exactly like the previous implementation.
-        assert_eq!(vals.len(), 1);
-        assert_eq!(vals[0].get("seq").and_then(Value::as_u64), Some(4));
+        // Only the newest two non-empty lines are considered; the malformed line is
+        // skipped exactly like the previous implementation.
+        assert_eq!(vals.len(), 2);
+        assert_eq!(vals[0].get("seq").and_then(Value::as_u64), Some(3));
+        assert_eq!(vals[1].get("seq").and_then(Value::as_u64), Some(4));
+
+        // A malformed line inside the window is skipped without pulling in older records.
+        let vals = read_tail_jsonl(&path, 4096, 3);
+        assert_eq!(vals.len(), 2);
+        assert_eq!(vals[0].get("seq").and_then(Value::as_u64), Some(3));
 
         let vals = read_tail_jsonl(&path, 4096, 10);
         let seqs: Vec<u64> = vals

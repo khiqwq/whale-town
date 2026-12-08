@@ -994,13 +994,16 @@ fn handle_sse_stream(
                     _ = tokio::time::sleep(wait_dur) => {}
                 }
             } else if st.notify {
-                let dirty_notified = st.srv.app.ctx.dirty.notified();
+                // Clone the `Arc` so `dirty_notified` does not borrow `st`; otherwise the
+                // mutable `&mut st` uses inside `select!` conflict with the pinned future.
+                let dirty = st.srv.app.ctx.dirty.clone();
+                let dirty_notified = dirty.notified();
                 tokio::pin!(dirty_notified);
                 // `Notified` only joins the waiter list once polled or explicitly enabled.
                 // Arm it BEFORE re-verifying versions, otherwise a bump landing between the
                 // version check and the `select!` would be lost until the 15s keepalive.
                 let _ = dirty_notified.as_mut().enable();
-                if st.srv.app.ctx.dirty.versions() != st.last_vers {
+                if dirty.versions() != st.last_vers {
                     continue;
                 }
                 tokio::select! {

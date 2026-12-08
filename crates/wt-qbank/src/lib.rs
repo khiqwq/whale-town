@@ -272,6 +272,14 @@ mod tests {
     }
 
     #[test]
+    fn test_1c_solve_lcm_accepts_mixed_interval_wording() {
+        // Real prompts may say `每隔 6 天` for one ship and `每 8 天` for another;
+        // both schedules must still be collected in a single pass.
+        let mixed = "甲船每隔 6 天停靠一次鲸湾港，乙船每 8 天停靠一次鲸湾港。若两船在第 3 天同时停靠，下一次同时停靠是第几天？";
+        assert_eq!(solve_lcm(mixed).as_deref(), Some("27"));
+    }
+
+    #[test]
     fn test_2_solve_snail_edge_cases() {
         // Reaches top on Day 1 without slipping
         let one_day = "一只青蛙在井深 6 米的井底，白天向上爬 8 米，晚上下滑 3 米，第几天能到井口？";
