@@ -1748,11 +1748,18 @@ impl Engine {
             g.waiters.get(wo_id).cloned()
         }?;
 
-        let _ = tokio::time::timeout(
-            Duration::from_secs_f64(timeout_sec.max(0.1)),
-            notify.notified(),
-        )
-        .await;
+        // Register interest BEFORE re-checking the result. `Notified` only joins the waiter
+        // list when polled, so `enable()` is required: otherwise a completion landing between
+        // the lookup above and the `select!` would call `notify_waiters()` with no registered
+        // waiter, forcing the caller to block until the full timeout.
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        if let Some(done) = self.inner.lock().results.get(wo_id) {
+            return Some(done.clone());
+        }
+
+        let _ = tokio::time::timeout(Duration::from_secs_f64(timeout_sec.max(0.1)), notified).await;
         self.inner.lock().results.get(wo_id).cloned()
     }
 

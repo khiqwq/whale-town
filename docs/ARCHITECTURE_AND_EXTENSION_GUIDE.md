@@ -59,24 +59,19 @@ flowchart LR
 当游戏服务端上线新接口（例如 `POST /train/depart`）时，无需修改执行器主流程，只需在 `crates/wt-protocol/src/verbs.rs`（或运行时调用 `wt_protocol::register_custom_verb`）声明一个 `VerbSpec`：
 
 ```rust
+use serde_json::json;
 use wt_protocol::{register_custom_verb, LocatedRule, ParamSpec, ParamType, VerbSpec};
 
-register_custom_verb(VerbSpec {
-    name: "train_depart",
-    label_zh: "发车",
-    path: "/train/depart",
-    located: LocatedRule::Always,
-    bookend: None,
-    evidence: true,
-    exam: false,
-    params: vec![
-        ParamSpec::required("station", "station_grid_id", ParamType::Grid),
-        ParamSpec::required("to", "target_block", ParamType::Block),
-    ],
-    oneof: vec![],
-    fixed_body: vec![],
-    custom_hook: None,
-});
+register_custom_verb(
+    VerbSpec::post("train_depart", "/train/depart", "发车")
+        .located(LocatedRule::Always)
+        .evidence()
+        .params(vec![
+            ParamSpec::req("station", "station_grid_id", ParamType::Grid),
+            ParamSpec::req("to", "target_block", ParamType::Block),
+        ])
+        .fixed_field("confirm", json!(true)),
+);
 ```
 注册后，`mingyue wo verbs`、`lint` 静态校验、位置状态机推演、幂等执行及各业务线动词白名单即可自动识别 `train_depart`。
 
@@ -93,9 +88,11 @@ impl GuardRule for HeirloomGuard {
         "heirloom_protection"
     }
 
-    fn check(&self, ctx: &mut GuardContext) -> Result<(), String> {
-        for step in &ctx.order.steps {
-            if step.verb == "dismantle" && step.args.get("item").and_then(|v| v.as_str()) == Some("itm_heirloom") {
+    fn check(&self, ctx: &mut GuardContext<'_>) -> Result<(), String> {
+        for step in ctx.lint.core_steps() {
+            if step.verb == "dismantle"
+                && step.args.get("item").and_then(|v| v.as_str()) == Some("itm_heirloom")
+            {
                 return Err("风控拦截：禁止拆解传家宝装备".into());
             }
         }
@@ -104,26 +101,29 @@ impl GuardRule for HeirloomGuard {
 }
 
 // 启动时注册即可生效：
-register_custom_guard(Box::new(HeirloomGuard));
+register_custom_guard(HeirloomGuard);
 ```
 
 ### 3. 新增一道确定性考题求解器（Solver）
 当小镇考务台出现新固定题型时，调用 `wt_qbank::register_custom_solver` 注册纯函数（返回 `None` 会自动回退给其他求解器或大模型）：
 
 ```rust
-wt_qbank::register_custom_solver("tide_cycle", |prompt| {
+use wt_qbank::register_custom_solver;
+
+register_custom_solver("tide_cycle", |prompt| {
     let body = wt_qbank::strip_exam_header(prompt);
     if body.contains("潮汐周期为 12 小时") {
-        // 解析参数并返回 Some(answer_string)
+        // 解析参数后返回答案字符串
+        return Some("12".to_string());
     }
     None
 });
 ```
 
 ### 4. 新增一个大模型 / MCP 工具（AgentTool）
-在 `crates/mingyue-core/src/tools/` 实现 `AgentTool` trait 并注册到 `ToolRegistry`：
+在 `crates/mingyue-core/src/tools.rs` 实现 `AgentTool` trait，然后通过 `registry.register_tool(Arc::new(MyTool))` 注册到 `ToolRegistry`：
 - 若 `is_read_only(&self) -> true`：大脑在同一轮思考中并排调用多个只读工具时会自动使用 `join_all` 并发执行并保序返回，同时 MCP 自动标记 `readOnlyHint: true`；
 - 若 `is_read_only(&self) -> false`：自动按串行顺序安全执行并触发看板 `dirty` 增量推送。
 
 ### 5. 新增一项后台零 Token 例行任务（RoutineTask）
-在 `crates/mingyue-core/src/routines/` 实现 `RoutineTask` trait（声明 `id()`、`interval()` 与 `async fn tick(&self, ctx: &HubContext)`），注册进 `RoutineRunner` 后即可纳入统一的熔断保护、暂停开关与状态监控。
+在 `crates/mingyue-core/src/routines.rs` 实现 `RoutineTask` trait，声明 `id()`、`interval_ms()`、可选的 `enabled(&ctx)`，并以 `fn tick<'a>(&'a self, ctx: &'a Arc<HubContext>) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>` 返回异步任务；随后通过 `runner.register_routine(Arc::new(MyRoutine))` 注册进 `RoutineRunner`，即可纳入统一的熔断保护、暂停开关与状态监控。

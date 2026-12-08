@@ -16,7 +16,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::time::{Duration, Instant};
 use wt_protocol::{global_registry, CredentialStore};
-use wt_wo::atomic_write_str;
+use wt_wo::{atomic_write_private_str, atomic_write_str};
 
 pub fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -261,7 +261,7 @@ impl MingyueApp {
                 let mut sec_doc = read_json_file(&sec_path).unwrap_or_else(|| json!({}));
                 sec_doc["llm"] = json!({ "api_key": "" });
                 if let Ok(txt) = serde_json::to_string_pretty(&sec_doc) {
-                    let _ = atomic_write_str(&sec_path, &txt);
+                    let _ = atomic_write_private_str(&sec_path, &txt);
                 }
                 updated_secret = true;
             } else if let Some(k) = incoming_key {
@@ -271,7 +271,7 @@ impl MingyueApp {
                     let prev_sec_llm = sec_doc.get("llm").cloned().unwrap_or_else(|| json!({}));
                     sec_doc["llm"] = merge_config(&prev_sec_llm, &json!({ "api_key": kt }));
                     if let Ok(txt) = serde_json::to_string_pretty(&sec_doc) {
-                        let _ = atomic_write_str(&sec_path, &txt);
+                        let _ = atomic_write_private_str(&sec_path, &txt);
                     }
                     updated_secret = true;
                 }
@@ -690,7 +690,7 @@ impl MingyueApp {
 
             let path = cred_dir.join(format!("{chosen_slug}.json"));
             if let Ok(txt) = serde_json::to_string_pretty(&doc) {
-                if let Err(e) = atomic_write_str(&path, &txt) {
+                if let Err(e) = atomic_write_private_str(&path, &txt) {
                     errors.push(format!("保存 {chosen_slug}.json 失败：{e}"));
                     continue;
                 }
@@ -968,7 +968,7 @@ impl MingyueApp {
             }
             if let Some(sj) = bundle.get("secrets_json") {
                 if let Ok(txt) = serde_json::to_string_pretty(sj) {
-                    let _ = atomic_write_str(&self.secrets_file_path(), &txt);
+                    let _ = atomic_write_private_str(&self.secrets_file_path(), &txt);
                 }
             }
             if let Some(pol) = bundle.get("policy").and_then(Value::as_object) {
@@ -991,7 +991,7 @@ impl MingyueApp {
                     if let Some(slug) = c.get("slug").and_then(Value::as_str) {
                         if CredentialStore::validate_slug(slug).is_ok() {
                             if let Ok(txt) = serde_json::to_string_pretty(c) {
-                                let _ = atomic_write_str(&cred_dir.join(format!("{slug}.json")), &txt);
+                                let _ = atomic_write_private_str(&cred_dir.join(format!("{slug}.json")), &txt);
                             }
                         }
                     }

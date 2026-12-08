@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use wt_wo::atomic_write_str;
+use wt_wo::atomic_write_private_str;
 
 pub const DEFAULT_DEMO_SLUGS: &[(&str, &str, &str, bool)] = &[
     ("mfarm", "溟月农长", "6,4", true),
@@ -361,7 +361,7 @@ impl MockWorld {
                 "created_at": fmt_ymdhms_now(),
             });
             if let Ok(txt) = serde_json::to_string_pretty(&doc) {
-                let _ = atomic_write_str(&cred_dir.join(format!("{}.json", r.slug)), &txt);
+                let _ = atomic_write_private_str(&cred_dir.join(format!("{}.json", r.slug)), &txt);
             }
         }
     }

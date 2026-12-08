@@ -880,6 +880,22 @@ pub fn format_summary_line(
 
 /// Thread-safe, crash-safe atomic UTF-8 file writer using `<filename>.tmp.<pid>.<seq>`.
 pub fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_str_impl(path, content, false)
+}
+
+/// Like [`atomic_write_str`], but restricts the resulting file to owner-only (`0600`) on Unix.
+///
+/// Used for `mingyue.secrets.json` and `credentials/<slug>.json` so API keys and resident
+/// tokens are never group/world readable, matching the documented credential-storage guarantee.
+/// On non-Unix platforms this behaves exactly like [`atomic_write_str`].
+pub fn atomic_write_private_str(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_str_impl(path, content, true)
+}
+
+fn atomic_write_str_impl(path: &Path, content: &str, private: bool) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
+
     static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -894,12 +910,25 @@ pub fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
     let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
 
     {
-        let mut f = fs::File::create(&tmp_path)?;
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut f = options.open(&tmp_path)?;
         f.write_all(content.as_bytes())?;
         let _ = f.flush();
     }
 
-    match fs::rename(&tmp_path, path) {
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    }
+
+    let result = match fs::rename(&tmp_path, path) {
         Ok(()) => Ok(()),
         Err(_first_err) => {
             std::thread::sleep(Duration::from_millis(20));
@@ -911,7 +940,17 @@ pub fn atomic_write_str(path: &Path, content: &str) -> std::io::Result<()> {
                 }
             }
         }
+    };
+
+    #[cfg(unix)]
+    if private && result.is_ok() {
+        use std::os::unix::fs::PermissionsExt;
+        // Rename preserves the temp file's mode; re-apply after the fallback path and for
+        // pre-existing targets so the invariant holds even under unusual umask/ACL setups.
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
+
+    result
 }
 
 /// Append a single JSON line to a `.jsonl` file, creating parent directories if needed.
@@ -926,5 +965,45 @@ pub fn append_jsonl_line(path: &Path, record: &Value) {
         if let Ok(line) = serde_json::to_string(record) {
             let _ = writeln!(f, "{line}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn private_atomic_write_sets_owner_only_permissions_and_preserves_content() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wt_wo_private_write_{}_{stamp}",
+            std::process::id()
+        ));
+        let path = dir.join("secret.json");
+        let payload = r#"{"permanent_token":"tok_secret_value"}"#;
+
+        atomic_write_private_str(&path, payload).expect("private atomic write");
+        assert_eq!(fs::read_to_string(&path).unwrap(), payload);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "secret file must be owner-only readable");
+        }
+
+        // A second write must keep the restrictive mode (rename replaces the inode).
+        atomic_write_private_str(&path, "{}").expect("second private atomic write");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

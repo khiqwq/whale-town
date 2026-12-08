@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{watch, Notify};
 use wt_protocol::{AccountCred, CredentialStore, WhaleClient};
-use wt_wo::atomic_write_str;
+use wt_wo::{atomic_write_private_str, atomic_write_str};
 
 pub const STORAGE_PLAN: &str =
     "永久 Token 只保存在本机 credentials/<slug>.json，由溟月中枢在本地读取使用；绝不写进日志、看板或聊天记录，也不发给任何第三方。";
@@ -1068,7 +1068,8 @@ impl Accounts {
         });
         let txt = serde_json::to_string_pretty(&cred_json)
             .map_err(|e| RegisterError::Fatal(e.to_string()))?;
-        fs::write(&cred_path, txt).map_err(|e| RegisterError::Fatal(e.to_string()))?;
+        atomic_write_private_str(&cred_path, &txt)
+            .map_err(|e| RegisterError::Fatal(e.to_string()))?;
 
         self.cred_store.upsert_in_memory(AccountCred {
             slug: slug.clone(),
