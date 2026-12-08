@@ -89,11 +89,25 @@ impl Bus {
     fn rotate_path_if_needed(path: &Path, fh: &mut Option<File>) {
         if let Ok(meta) = fs::metadata(path) {
             if meta.len() > MAX_LOG_BYTES {
-                *fh = None;
+                // `drop` (not `= None`) so the handle is closed *before* the
+                // rename: on Linux a rename succeeds even while the old handle
+                // is open, so the writer would keep appending to the renamed
+                // `.jsonl.1` and `events.jsonl` would stop growing.
+                drop(fh.take());
                 let bak = path.with_extension("jsonl.1");
                 let _ = fs::rename(path, bak);
             }
         }
+    }
+
+    /// Rotate when the log passed [`MAX_LOG_BYTES`], without holding the event lock.
+    fn rotate_if_oversized(&self, path: &Path) {
+        let oversized = fs::metadata(path).map_or(false, |m| m.len() > MAX_LOG_BYTES);
+        if !oversized {
+            return;
+        }
+        let mut g = self.inner.lock();
+        Self::rotate_path_if_needed(path, &mut g.fh);
     }
 
     fn truncate_data(data: Option<Value>) -> Value {
@@ -147,10 +161,6 @@ impl Bus {
             g.events.push_back(ev.clone());
 
             if let Some(path) = g.log_file.clone() {
-                g.emits += 1;
-                if g.emits % 200 == 0 {
-                    Self::rotate_path_if_needed(&path, &mut g.fh);
-                }
                 if g.fh.is_none() {
                     if let Some(parent) = path.parent() {
                         let _ = fs::create_dir_all(parent);
@@ -171,6 +181,13 @@ impl Bus {
             }
             ev
         };
+
+        // Size check outside the event lock, but *before* fan-out: rotating
+        // after `tx.send` would let an SSE listener read `events.jsonl` and
+        // miss the event it was just notified about.
+        if let Some(path) = self.inner.lock().log_file.clone() {
+            self.rotate_if_oversized(&path);
+        }
 
         let _ = self.tx.send(ev.clone());
         for cb in self.listeners.read().iter() {
@@ -256,6 +273,34 @@ mod tests {
         assert_eq!(seqs(bus.after(0, 10, Some("a"), Some("s1"))), vec![1, 4]);
         // `limit = 0` is clamped to one newest event.
         assert_eq!(seqs(bus.after(0, 0, None, None)), vec![5]);
+    }
+
+    #[test]
+    fn oversized_log_rotates_and_new_events_keep_going_to_events_jsonl() {
+        let dir = std::env::temp_dir().join(format!("mingyue-bus-rot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let bus = Bus::new(Some(path.clone()), 64);
+        bus.emit("test", "before", None, None, None, None);
+        // Simulate a log that grew past the cap while the writer held it open.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.set_len(MAX_LOG_BYTES + 1).unwrap();
+        }
+        bus.emit("test", "after-rotate", None, None, None, None);
+
+        assert!(path.with_extension("jsonl.1").exists(), "rotated copy missing");
+        let live = fs::read_to_string(&path).expect("events.jsonl must exist again");
+        assert!(
+            live.contains("after-rotate"),
+            "post-rotation event must land in events.jsonl, got: {live}"
+        );
+        assert!(
+            !live.contains("\"before\""),
+            "pre-rotation event must stay in .jsonl.1"
+        );
+        let _ = fs::remove_dir_all(&dir);
         assert!(bus.after(5, 10, None, None).is_empty());
     }
 }
