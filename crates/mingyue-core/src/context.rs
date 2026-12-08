@@ -26,6 +26,9 @@ use std::sync::Arc;
 use wt_protocol::{grid_block, CredentialStore, WhaleClient};
 use wt_wo::Snapshot;
 
+/// Append-only market tape file name under `state_dir` (rotated to `*.jsonl.1` past 10 MiB).
+pub const TAPE_FILE_NAME: &str = "market_tape.jsonl";
+
 pub type LlmLookupFn = Arc<dyn Fn(&str) -> Option<LlmClient> + Send + Sync>;
 pub type AgentCreatedFn = Arc<dyn Fn(&str) + Send + Sync>;
 
@@ -86,7 +89,7 @@ impl HubContext {
         engine: Arc<Engine>,
         accounts: Arc<Accounts>,
     ) -> Arc<Self> {
-        let tape_file = state_dir.join("market_tape.jsonl");
+        let tape_file = state_dir.join(TAPE_FILE_NAME);
         Arc::new(Self {
             cfg: RwLock::new(cfg),
             demo,

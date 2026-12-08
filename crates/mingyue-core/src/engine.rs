@@ -2352,3 +2352,30 @@ fn prune_old_wo_files(inbox: &Path, done_dir: &Path, exams_dir: &Path) {
     prune_dir(done_dir, 1000, Some(".json"));
     prune_dir(exams_dir, 500, Some(".q.json"));
 }
+
+#[cfg(test)]
+mod verb_label_tests {
+    use super::*;
+
+    #[test]
+    fn every_lane_verb_has_a_label() {
+        // An unknown verb falls through to `other => other`, which surfaces the
+        // raw English verb in the UI.  Catch a verb added to config.rs without
+        // a Chinese label here instead of in a live run.
+        for v in crate::config::farm_verbs()
+            .into_iter()
+            .chain(crate::config::shop_verbs())
+            .chain(crate::config::dip_verbs())
+        {
+            assert!(
+                verb_label(&v) != v,
+                "verb {v} has no label in verb_label(); add it to the match"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_verb_falls_back_to_itself() {
+        assert_eq!(verb_label("no_such_verb"), "no_such_verb");
+    }
+}
