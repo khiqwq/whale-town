@@ -52,6 +52,24 @@ for f in "$RUNTIME"/workers/*.pid; do
   [[ -f "$f" ]] || continue
   kill_pidfile "$f"
 done
+# Orphaned dsh children of killed loops (their cmdline carries the task text,
+# not dsh-worker-loop.sh, so the pattern kills below miss them).  Only exact
+# `dsh --profile whale` children of dead loops are signalled: match dsh
+# processes whose parent is gone/re-parented AND whose cwd is under $ROOT.
+reap_orphan_dsh() {
+  local pid ppid cwd
+  for pid in $(pgrep -f 'dsh --profile whale' 2>/dev/null || true); do
+    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
+    [[ -n "$cwd" && "$cwd" == "$ROOT"* ]] || continue
+    # Never kill a child of a still-live loop (handled by kill_pidfile).
+    if [[ -n "$ppid" && "$ppid" != "1" ]] && kill -0 "$ppid" 2>/dev/null; then continue; fi
+    kill_tree "$pid"
+  done
+}
+
+reap_orphan_dsh || true
+
 # stray patterns (never touch the interactive dsh agent, only .runtime loops)
 pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true
 pkill -f "$ROOT/scripts/continuous/supervisor.sh" 2>/dev/null || true

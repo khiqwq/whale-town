@@ -87,6 +87,16 @@ PAUSED_FILE = os.environ.get(
     "RPM_PAUSED_FILE", os.path.join(ROOT, ".runtime", "RPM_PAUSED")
 )
 PAUSED_POLL_SEC = 5.0
+# Reviewed work queue: one JSONL row per *unique* usable answer.  It is the
+# only consumer of RPM output -- taskboard.py picks rows up and rpm-consumer.py
+# hands them to exactly one dsh worker.  An answer that never lands here is
+# "答完即丢" by definition.
+ADVISORIES_PATH = os.environ.get(
+    "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
+)
+ADVISORIES_MAX_BYTES = max(
+    1_000_000, _env_int("RPM_ADVISORIES_MAX_BYTES", 16 * 1024 * 1024)
+)
 # persist (default) = every usable answer goes to RESPONSES_PATH; off = do not
 # persist at all (refused unless RPM_ALLOW_DISCARD=1 because it is pure waste).
 DEDUPE_MODE = (os.environ.get("RPM_DEDUPE_MODE", "persist") or "persist").strip().lower()
@@ -611,6 +621,9 @@ class Stats:
         self.discarded_duplicate = 0
         self.discarded_cap = 0
         self.persist_errors = 0
+        # Answers routed to the advisories queue (the consumed work path).
+        self.advisories = 0
+        self.advisory_errors = 0
         # Outcomes of the reasoning_effort fallback path (kept separate).
         self.fallback_requests = 0
         self.fallback_usable = 0
@@ -694,6 +707,13 @@ class Stats:
             elif outcome == "finish":
                 self.discarded_finish += 1
             # "empty" -> record_empty() owns that counter.
+
+    def record_advisory(self, ok: bool) -> None:
+        with self.lock:
+            if ok:
+                self.advisories += 1
+            else:
+                self.advisory_errors += 1
 
     def record_fallback(self, outcome: str) -> None:
         """Count requests made on the no-reasoning_effort fallback path."""
@@ -779,6 +799,8 @@ class Stats:
                 "received_total": received_total,
                 "used_total": used_total,
                 "useful_share": round(useful_share, 4),
+                "advisories": self.advisories,
+                "advisory_errors": self.advisory_errors,
                 "fallback_requests": self.fallback_requests,
                 "fallback_usable": self.fallback_usable,
                 "fallback_empty": self.fallback_empty,
@@ -1172,6 +1194,9 @@ def build_stats_payload(
         "persist_errors": snap["persist_errors"],
         "finish_stop": snap["finish_reason"].get("stop", 0),
         "finish_length": snap["finish_reason"].get("length", 0),
+        "advisories": snap["advisories"],
+        "advisories_queue": ADVISORIES_PATH,
+        "advisory_errors": snap["advisory_errors"],
         "fallback_requests": snap["fallback_requests"],
         "fallback_usable": snap["fallback_usable"],
         "fallback_empty": snap["fallback_empty"],

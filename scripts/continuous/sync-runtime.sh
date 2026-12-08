@@ -23,7 +23,9 @@ FILES=(
   dsh-worker-loop.sh
   git-sync-loop.sh
   rpm-hammer.py
+  rpm-consumer.py
   write-status.py
+  whale-guard.md
   tailscale-keepalive.sh
 )
 # Optional extras: copied when present, never fatal.

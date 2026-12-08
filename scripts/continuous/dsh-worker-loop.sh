@@ -94,14 +94,61 @@ SECTIONS="$RUNTIME/workers/sections"
 mkdir -p "$SECTIONS"
 MY_SECTION="$SECTIONS/$WID.md"
 
+# Top advisory lines from a focus file (headers/HTML comments skipped).
+focus_snippet() {
+  local file="$1" limit="${2:-8}" line out=""
+  [[ -f "$file" ]] || { printf ''; return 0; }
+  while IFS= read -r line; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*|'<!--'*|'('*) continue ;; esac
+    line="${line#- }"
+    out+="- ${line:0:180}"$'\n'
+    limit=$(( limit - 1 ))
+    (( limit > 0 )) || break
+  done <"$file"
+  printf '%s' "$out"
+}
+
+# Rotating focus: each run re-reads the latest CodeFlow-published advice, so
+# answers persisted by the hammer are actually consumed by a later run.
 build_task() {
   local task="$TASK"
+  if [[ "$MODE" == "analyze" ]]; then
+    task+=$'\n\n【只读分析】本轮只读不写：不要编辑文件、不要 git 操作，结论写进最终回复（≤40 行：文件:行 + 具体改法 + 验证方式）。'
+  else
+    task+=$'\n\n【编辑】只改 '"$WORKDIR"' 内的文件；改完跑最小验证（cargo check -p <crate> / python3 -m py_compile / bash -n）。'
+  fi
   if [[ -f "$GUARD_FILE" ]]; then
     task+=$'\n\n'"$(cat "$GUARD_FILE")"
   fi
   if [[ -s "$MY_SECTION" ]]; then
     task+=$'\n\n'"$(cat "$MY_SECTION")"
   fi
+  local focus_file="$RUNTIME/rpm/optimization.md" snip
+  [[ -f "$focus_file" ]] || focus_file="$RUNTIME/dsh-focus.md"
+  snip=$(focus_snippet "$focus_file" 8)
+  if [[ -n "$snip" ]]; then
+    task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
+  fi
+  if [[ -f "$RUNTIME/rpm-insights.json" ]]; then
+    local ins
+    ins=$(timeout 5 python3 - "$RUNTIME/rpm-insights.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+for row in (data.get("top") or [])[:3]:
+    text = " ".join(str(row.get("text") or "").split())[:160]
+    if text:
+        print(f"- [{row.get('tag', 'rpm')}] {text}")
+PY
+)
+    if [[ -n "$ins" ]]; then
+      task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
+    fi
+  fi
+  task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
   printf '%s' "$task"
 }
 
