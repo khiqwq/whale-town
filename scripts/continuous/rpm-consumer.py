@@ -19,9 +19,24 @@ Modes
     rpm-consumer.py --wid a3 --out PATH
         Same, written atomically to PATH (used by dsh-worker-loop.sh).
 
+    rpm-consumer.py --wid a3 --section-file PATH
+        Like ``--out``, but first picks up a *runner-supplied* section
+        (``.runtime/workers/consult/<wid>.md``): a CodeFlow consult the worker
+        itself persisted while the hammer was paused.  Without this the
+        insight-starved worker would idle forever because the hammer (the only
+        other writer of rpm-insights.json) is not running.
+
     rpm-consumer.py --commit --wid a3 --keys k1,k2
         Mark those insights consumed by ``a3`` (call after a successful dsh
         run).  Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
+
+    rpm-consumer.py --add-entries --wid a3 [--tag code] --texts-file PATH
+        Turn answers a worker just got from CodeFlow into claimable insights:
+        each line of PATH becomes ``{"tag", "text", "hits", "ts"}`` appended
+        to the front of ``rpm-insights.json`` (the hammer prepends its own
+        rows on every rewrite, so the order is preserved).  Rows already in
+        ``RPM_CONSUMED_PATH`` are skipped, and the file is only rewritten when
+        at least one row is new, so one answer is consumed exactly once.
 
     rpm-consumer.py --status
         Print a short JSON summary (for debugging / write-status).
@@ -38,13 +53,18 @@ Selection
   ``RPM_INSIGHT_REUSE_SEC`` (3600) seconds ago, and when its text looks like
   a secret;
 * insights whose source file mtime is older than ``RPM_INSIGHT_MAX_AGE_SEC``
-  (86400) are ignored entirely.
+  (86400) are ignored entirely;
+* synthetic ``lane`` answers ("1. 砍非核心开支 2. 加速回款催收" and the other
+  business-line slogans) are skipped: they carry no repository evidence, so a
+  worker given one can only answer "不成立" -- a run spent on nothing.  A worker
+  with nothing else to do asks CodeFlow a grounded question instead (see
+  dsh-worker-loop.sh).  ``RPM_SKIP_SYNTHETIC=0`` restores the old behaviour.
 
 Environment
 -----------
 RPM_INSIGHTS_PATH, RPM_CONSUMED_PATH, RPM_INSIGHT_REUSE_SEC,
-RPM_INSIGHT_MAX_AGE_SEC, RPM_INSIGHT_MAX, DSH_ANALYZE_WORKERS,
-DSH_EDIT_WORKERS.
+RPM_INSIGHT_MAX_AGE_SEC, RPM_INSIGHT_MAX, RPM_SKIP_SYNTHETIC,
+DSH_ANALYZE_WORKERS, DSH_EDIT_WORKERS.
 
 Stdlib only; no network access; never prints credential material.
 """
@@ -179,6 +199,38 @@ def file_age_sec(path: str) -> float | None:
 # insights
 # ---------------------------------------------------------------------------
 
+# Synthetic business-line answers: the prompt asks for a slogan ("给2条优先
+# 动作，每条≤12字"), so the answer can never cite a file or a function and a
+# worker can only reply "不成立".  They stay in the insight store (they are
+# still valid game advice) but must not consume a worker run.
+# An enumerator may be followed by whitespace ("1. x") or directly by the
+# slogan ("1.砍非核心开支"), so only the punctuation after the digit is required.
+_LANE_ENUM = re.compile(r"(?:^|\s)\d{1,2}\s*[.、)）]\s*[^\d\s]")
+_TAG_LIKE = re.compile(r"^\s*\[[A-Za-z0-9_.-]{1,24}\]\s*")
+_CODE_REF = re.compile(r"[`/\\]|\.(?:rs|py|sh|toml|json|md|mjs|ts|js)\b|::|\w+\(\)")
+
+
+def is_synthetic_slogan(tag: str, text: str) -> bool:
+    """True for the ``lane`` slogan answers (see ``_LANE_ENUM``)."""
+    if env_flag("RPM_SKIP_SYNTHETIC", True) is False:
+        return False
+    if str(tag or "").strip().lower() != "lane":
+        return False
+    body = _TAG_LIKE.sub("", normalize_text(text))
+    # "1. x 2. y" / "1、x 2、y": several enumerated slogans, each a few chars.
+    parts = _LANE_ENUM.findall(body)
+    if len(parts) < 2:
+        return False
+    # A real code insight names a symbol or path; a slogan never does.
+    return len(body) <= 120 and not _CODE_REF.search(body)
+
+
+def env_flag(name: str, default: bool) -> bool:
+    raw = str(os.environ.get(name, "")).strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
 
 def load_insights(now: float) -> list[dict[str, Any]]:
     try:
@@ -217,6 +269,8 @@ def load_insights(now: float) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             ts = 0
         tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(entry.get("tag") or "rpm"))[:TAG_CAP]
+        if is_synthetic_slogan(tag, text):
+            continue
         items.append(
             {
                 "tag": tag or "rpm",
@@ -365,21 +419,44 @@ SECTION_HEADER = (
 )
 
 
-def cmd_prompt(wid: str, out_path: str | None = None) -> int:
-    now = time.time()
-    picked = select(wid, now)
-    keys = [p["key"] for p in picked]
-    lines = [f"KEYS:{','.join(keys)}"]
-    if picked:
-        lines.append(SECTION_HEADER)
-        for i, item in enumerate(picked, 1):
-            lines.append(
-                f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
-                f"{cap_text(item['text'])}"
-            )
-    elif NO_INSIGHT_LINE:
-        lines.append(NO_INSIGHT_LINE)
-    text = "\n".join(lines) + "\n"
+def read_section_file(path: str) -> str:
+    """Return a runner-supplied section, normalized; '' when absent/unusable.
+
+    The runner already wrote ``KEYS:``/``##`` blocks, so the text is passed
+    through verbatim (only secret-looking lines are dropped).
+    """
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+    except OSError:
+        return ""
+    if not raw.strip():
+        return ""
+    kept = [ln for ln in raw.splitlines() if not looks_secret(ln)]
+    text = "\n".join(kept).rstrip("\n") + "\n"
+    if "\n## " not in "\n" + text:
+        return ""
+    return text
+
+
+def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None) -> int:
+    if source:
+        text = read_section_file(source)
+    else:
+        now = time.time()
+        picked = select(wid, now)
+        keys = [p["key"] for p in picked]
+        lines = [f"KEYS:{','.join(keys)}"]
+        if picked:
+            lines.append(SECTION_HEADER)
+            for i, item in enumerate(picked, 1):
+                lines.append(
+                    f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
+                    f"{cap_text(item['text'])}"
+                )
+        elif NO_INSIGHT_LINE:
+            lines.append(NO_INSIGHT_LINE)
+        text = "\n".join(lines) + "\n"
     if out_path:
         # Atomic write: the worker loop reads the file right after this exits.
         tmp = f"{out_path}.tmp.{os.getpid()}"
@@ -424,6 +501,84 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
     return 0
 
 
+def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
+    """Publish CodeFlow answers a worker persisted as claimable insights."""
+    try:
+        with open(texts_path, encoding="utf-8", errors="replace") as fh:
+            raw_lines = fh.read().splitlines()
+    except OSError as exc:
+        log(f"cannot read texts file: {exc}")
+        return 1
+    texts: list[str] = []
+    for line in raw_lines:
+        text = normalize_text(line)
+        if len(text) < 4 or text in texts or looks_secret(text):
+            continue
+        texts.append(text)
+    if not texts:
+        log("no usable texts to add")
+        return 0
+    now = int(time.time())
+    added = 0
+    with ConsumedLock():
+        try:
+            with open(INSIGHTS_PATH, encoding="utf-8", errors="replace") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        top = data.get("top")
+        top = top if isinstance(top, list) else []
+        entries = load_consumed()
+        existing = {
+            insight_key(str(e.get("text") or ""))
+            for e in top
+            if isinstance(e, dict)
+        }
+        fresh: list[dict[str, Any]] = []
+        for text in texts:
+            key = insight_key(text)
+            if key in entries or key in existing:
+                continue
+            fresh.append(
+                {
+                    "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
+                    or "code",
+                    "text": text,
+                    "hits": 1,
+                    "ts": now,
+                    "source": f"consult:{wid}",
+                }
+            )
+            existing.add(key)
+        if not fresh:
+            log(f"add-entries wid={wid}: nothing new")
+            return 0
+        data["top"] = fresh + top
+        if "ts" in data:
+            data["ts"] = max(int(data.get("ts") or 0), now)
+        directory = os.path.dirname(INSIGHTS_PATH) or "."
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".insights.", suffix=".tmp", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False)
+                fh.write("\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, INSIGHTS_PATH)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        added = len(fresh)
+    log(f"add-entries wid={wid} added={added}")
+    return 0
+
+
 def cmd_status() -> int:
     now = time.time()
     items = load_insights(now)
@@ -454,12 +609,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
     ap.add_argument("--status", action="store_true", help="print JSON status")
     ap.add_argument("--out", help="write the section to this file (atomic) instead of stdout")
+    ap.add_argument(
+        "--section-file",
+        help="claim a runner-supplied section (e.g. .runtime/workers/consult/<wid>.md) "
+        "instead of the shared insight store; written to --out/stdout like --out",
+    )
+    ap.add_argument(
+        "--add-entries",
+        action="store_true",
+        help="append answers from --texts-file to the insight store as claimable rows",
+    )
+    ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
+    ap.add_argument("--texts-file", help="one answer per line for --add-entries")
     args = ap.parse_args(argv)
 
     if args.status:
         return cmd_status()
 
     wid = (args.wid or "").strip()
+    if args.add_entries:
+        if not args.texts_file:
+            ap.error("--add-entries requires --texts-file")
+        return cmd_add_entries(wid or "runner", args.texts_file, args.tag)
     if args.commit or args.mark:
         if not wid:
             ap.error("--commit requires --wid")
@@ -477,6 +648,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if not wid:
         ap.error("--wid is required")
+    if args.section_file:
+        return cmd_prompt(wid, args.out, source=args.section_file)
     return cmd_prompt(wid, args.out)
 
 

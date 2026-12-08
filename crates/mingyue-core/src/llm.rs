@@ -67,16 +67,20 @@ pub const MAX_TOKENS_CEILING: u64 = 8192;
 pub const NO_THINK_NUDGE: &str = "不要思考，直接输出最终答案。";
 
 /// Normalize a configured effort value. Empty/`default` means "let the provider decide";
-/// `off`/`disabled` are accepted as aliases for [`EFFORT_NONE`].
+/// `off`/`disabled` are accepted as aliases for [`EFFORT_NONE`], and any unrecognised
+/// value (typo, `true`, `""`-ish) also collapses to [`EFFORT_NONE`]: the wire default
+/// would otherwise be treated as thinking and burn the whole `max_tokens` budget.
 pub fn normalize_effort(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim().to_ascii_lowercase();
     if s.is_empty() || s == "default" {
         return None;
     }
-    if s == "off" || s == "disabled" {
-        return Some(EFFORT_NONE.to_string());
-    }
-    Some(s)
+    Some(match s.as_str() {
+        EFFORT_NONE | "off" | "disabled" | "false" | "no" | "0" => EFFORT_NONE.to_string(),
+        "minimal" | "low" | "medium" | "high" => s,
+        // Unknown spelling: never let it reach the gateway as a thinking request.
+        _ => EFFORT_NONE.to_string(),
+    })
 }
 
 /// 环境变量覆盖：非空即生效（env 优先于配置，且不写日志，避免泄露密钥）。
@@ -684,6 +688,19 @@ mod tests {
         assert_eq!(normalize_effort(Some(" DEFAULT ")), None);
         assert_eq!(normalize_effort(Some("off")).as_deref(), Some("none"));
         assert_eq!(normalize_effort(Some("Disabled")).as_deref(), Some("none"));
+        assert_eq!(normalize_effort(Some("false")).as_deref(), Some("none"));
+    }
+
+    #[test]
+    fn normalize_effort_never_emits_unknown_values() {
+        // A typo must not turn into a thinking request on the wire.
+        for raw in ["ture", "nonee", "thinking", "x"] {
+            assert_eq!(
+                normalize_effort(Some(raw)).as_deref(),
+                Some(EFFORT_NONE),
+                "unknown effort {raw:?} must collapse to none"
+            );
+        }
     }
 
     #[test]

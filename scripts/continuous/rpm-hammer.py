@@ -129,6 +129,11 @@ REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
 # Bounded-run verification knobs.  0 means unlimited.
 MAX_REQUESTS = max(0, _env_int("RPM_MAX_REQUESTS", 0))
 DURATION_SEC = max(0.0, _env_float("RPM_DURATION_SEC", 0.0))
+# How many times one prompt may be asked when the answer is unusable (empty
+# content / discarded finish / transport error) before the worker moves on.
+# 1 = the old behaviour (drop it); each extra try is a normal scheduled
+# request, so it is bounded by TARGET_RPM like any other.
+REASK_PER_PROMPT = max(1, _env_int("RPM_REASK_PER_PROMPT", 2))
 
 REQUEST_TIMEOUT = max(1.0, _env_float("RPM_REQUEST_TIMEOUT_SEC", 90.0))
 MAX_ATTEMPTS = 4
@@ -641,6 +646,8 @@ class Stats:
         self.http_5xx = 0
         # Pause episodes observed (one per pause->wait transition, not a spin).
         self.pause_episodes = 0
+        # Re-asks issued for a prompt whose previous answer was unusable.
+        self.reasks = 0
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
         self.attempt_window: deque[float] = deque(maxlen=MAX_WINDOW)
         self.usable_window: deque[float] = deque(maxlen=MAX_WINDOW)
@@ -757,6 +764,10 @@ class Stats:
         with self.lock:
             self.retries += 1
 
+    def record_reask(self) -> None:
+        with self.lock:
+            self.reasks += 1
+
     def snapshot(self) -> dict:
         now = time.monotonic()
         with self.lock:
@@ -821,6 +832,7 @@ class Stats:
                 "finish_length_share": round(length_share, 4),
                 "reconnects": self.reconnects,
                 "retries": self.retries,
+                "reasks": self.reasks,
                 "http_429": self.http_429,
                 "http_5xx": self.http_5xx,
                 "pause_episodes": self.pause_episodes,
@@ -1328,6 +1340,7 @@ def build_stats_payload(
         "waste_share": round(discarded / denom, 4),
         "reconnects": snap["reconnects"],
         "retries": snap["retries"],
+        "reasks": snap["reasks"],
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
         "pause_episodes": snap["pause_episodes"],
@@ -1608,8 +1621,13 @@ def retry_after_seconds(headers: dict[str, str]) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
+def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
     """Send one logical request with bounded transport/HTTP/reasoning retries.
+
+    Returns "persisted" / "duplicate" / "cap" when an answer reached the
+    durable store, "unusable" when the prompt produced nothing worth keeping
+    (empty content, discarded finish, transport/HTTP error), and "stopped"
+    when shutdown interrupted it.  worker() re-asks only "unusable" prompts.
 
     A usable answer is never thrown away: it is normalized into INSIGHTS and
     appended to the durable deduplicated RESPONSES store under a stable
@@ -1643,7 +1661,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if stop.is_set():
-            return
+            return "stopped"
         if not include_reasoning:
             STATS.record_fallback("attempt")
         STATS.record_attempt()
@@ -1660,7 +1678,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
             STATS.record_error(
                 "exception", f"{type(exc).__name__}: {exc}"
             )
-            return
+            return "unusable"
 
         if will_close:
             # Server asked us to close; count it and reconnect on next attempt.
@@ -1677,19 +1695,19 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                 delay += random.uniform(0.0, 0.25)
                 stop.wait(delay)
                 if stop.is_set():
-                    return
+                    return "unusable"
                 continue
             STATS.record_error(
                 f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
             )
-            return
+            return "unusable"
 
         if 200 <= status < 300:
             try:
                 parsed = parse_chat_response(data)
             except ResponseParseError as exc:
                 STATS.record_error("parse_err", f"HTTP {status}: {exc}")
-                return
+                return "unusable"
             latency = time.monotonic() - started
             content = parsed["content"] or parsed["text"]
             if parsed["usable"]:
@@ -1707,7 +1725,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                 if DEDUPE_MODE == "off":
                     # Only reachable with RPM_ALLOW_DISCARD=1.
                     STATS.record_response_outcome("finish")
-                    return
+                    return "unusable"
                 outcome = RESPONSES.record(
                     prompt_id,
                     prompt,
@@ -1717,6 +1735,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                     int(latency * 1000),
                 )
                 STATS.record_response_outcome(outcome)
+                result = outcome
                 # Feed the reviewed work queue too: taskboard.py reads
                 # advisories.jsonl, so a persisted answer reaches a dsh worker
                 # even after responses.jsonl rotates past it.
@@ -1730,7 +1749,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                         parsed["usage"],
                     )
                     STATS.record_advisory(ok)
-                return
+                return result
 
             # Empty content.  When reasoning_effort was omitted the model
             # "thinks" into max_tokens and returns finish_reason=length with
@@ -1752,7 +1771,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
             if not include_reasoning:
                 STATS.record_fallback("empty")
             STATS.record_response_outcome("empty")
-            return
+            return "unusable"
 
         if status in (400, 422) and b"reasoning" in data.lower():
             if not reasoning_retried and not stop.is_set():
@@ -1769,9 +1788,10 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
         STATS.record_error(
             f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
         )
-        return
+        return "unusable"
 
     STATS.record_error("retry_exhausted", "retry budget exhausted")
+    return "unusable"
 
 
 # ---------------------------------------------------------------------------
@@ -1825,7 +1845,25 @@ def worker(endpoint: Endpoint) -> None:
             break
         try:
             item = next_prompt()
-            perform(endpoint, item["prompt"], item["tag"])
+            tries = 1
+            while True:
+                outcome = perform(endpoint, item["prompt"], item["tag"])
+                # An unusable answer (empty content, discarded finish, HTTP
+                # error) used to be dropped for good: the prompt stayed
+                # unsolved for the rest of the run.  Ask the same prompt again
+                # up to RPM_REASK_PER_PROMPT times instead.  A re-ask is a new
+                # request, so it must own a slot too: without try_start_request
+                # / schedule_slot the aggregate RPM could overshoot the target.
+                if (
+                    outcome != "unusable"
+                    or tries >= REASK_PER_PROMPT
+                    or stop.is_set()
+                    or not schedule_slot()
+                    or not STATS.try_start_request()
+                ):
+                    break
+                STATS.record_reask()
+                tries += 1
         except Exception as exc:  # noqa: BLE001 - a worker must not die
             STATS.record_error(
                 "worker_exception", f"{type(exc).__name__}: {exc}"
@@ -2302,6 +2340,59 @@ def selftest() -> int:
             "reasoning_effort"
         ) is None
         print("PASS reasoning_effort=none guard")
+
+        # Unusable-answer re-ask: an empty 200 is "unusable" (the worker may
+        # re-ask), a persisted answer is not, and perform() never retries the
+        # re-ask itself (the loop stays bounded by RPM_REASK_PER_PROMPT).
+        def _empty_body() -> bytes:
+            return json.dumps(
+                {
+                    "choices": [
+                        {"message": {"content": ""}, "finish_reason": "length"}
+                    ],
+                    "usage": {},
+                }
+            ).encode()
+
+        def _ok_body() -> bytes:
+            return json.dumps(
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "紧急补货下单"},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {},
+                }
+            ).encode()
+
+        real_exchange = globals()["exchange"]
+        real_responses = globals()["RESPONSES"]
+        calls = []
+
+        def fake_exchange(endpoint, body, headers):
+            calls.append(body)
+            return 200, {}, (_ok_body() if len(calls) > 1 else _empty_body()), False
+
+        try:
+            globals()["exchange"] = fake_exchange
+            with tempfile.TemporaryDirectory() as tmp:
+                globals()["RESPONSES"] = ResponseStore(
+                    os.path.join(tmp, "responses.jsonl")
+                )
+                assert REASK_PER_PROMPT >= 1
+                assert perform(Endpoint("http", "x", None, "/"), "q", "lane") == (
+                    "unusable"
+                )
+                assert perform(Endpoint("http", "x", None, "/"), "q", "lane") == (
+                    "persisted"
+                )
+                assert len(calls) == 2, calls
+        finally:
+            globals()["exchange"] = real_exchange
+            globals()["RESPONSES"] = real_responses
+        print("PASS unusable-answer re-ask policy")
 
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM

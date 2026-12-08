@@ -1983,6 +1983,19 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         .await;
     assert_eq!(r_exam.verdict, Verdict::Ok, "{}", r_exam.line);
     assert!(cfg.paths.exam_path("EX-E2E-gather").exists());
+    // The snapshot is self-describing: it records a `state` and a `sha256` that
+    // must verify, otherwise startup recovery would quarantine it.
+    {
+        let raw = std::fs::read_to_string(cfg.paths.exam_path("EX-E2E-gather")).unwrap();
+        let obj = serde_json::from_str::<serde_json::Value>(&raw)
+            .unwrap()
+            .as_object()
+            .cloned()
+            .unwrap();
+        assert_eq!(obj["state"], json!(wt_wo::STATE_OPEN));
+        assert!(obj.contains_key(wt_wo::exam_state::HASH_KEY));
+        assert!(wt_wo::hash_ok(&obj), "exam snapshot digest must verify");
+    }
 
     // 9. `check_receipt` verification & historical BUG FIXES (`bid` + full-`tc` `move`!)
     // 9a. `fill` with coin movement -> has ledger -> `VERIFIED`

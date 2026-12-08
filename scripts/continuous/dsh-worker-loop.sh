@@ -12,6 +12,15 @@
 # * Holds .runtime/workers/<name>.lock so only one loop (and thus one dsh)
 #   runs per worker; a second copy exits immediately.
 # * Every child `dsh` runs under `timeout DSH_RUN_TIMEOUT_SEC`.
+# * edit mode idles without claiming an insight: git-sync-loop.sh never merges
+#   worktree changes, so a claimed insight there could not land.
+# * When nothing is claimable (hammer paused -> no new insights), consult_step
+#   asks CodeFlow one grounded question about a real source file
+#   (reasoning_effort=none), persists it via rpm-consumer.py --add-entries and
+#   works it in the same run.  Knobs: DSH_CONSULT_ENABLED,
+#   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
+#   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
+#   DSH_CONSULT_PARK_MAX (2).
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
@@ -22,6 +31,15 @@ else
   source "$RUNTIME/env-lib.sh"
 fi
 whale_load_env "$ROOT"
+# A malformed inherited GIT_CONFIG_COUNT (missing GIT_CONFIG_KEY_n) makes every
+# git command exit 128, which silently breaks the edit-worktree setup below and
+# the "made no changes" self-check -- the worker then looks idle after real work.
+# shellcheck disable=SC1091
+if [[ -f "$ROOT/scripts/continuous/git-env.sh" ]]; then
+  source "$ROOT/scripts/continuous/git-env.sh"
+elif [[ -f "$RUNTIME/git-env.sh" ]]; then
+  source "$RUNTIME/git-env.sh"
+fi
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 
 WID="${1:?worker id}"
@@ -86,6 +104,120 @@ if [[ -z "${CODEFLOW_API_KEY:-}" && -r "$RUN_ENV_FILE" ]]; then
 fi
 export RPM_REASONING_EFFORT="${RPM_REASONING_EFFORT:-none}"
 export DSH_MODEL_REASONING_EFFORT="${DSH_MODEL_REASONING_EFFORT:-none}"
+
+# --- CodeFlow consult ------------------------------------------------------
+# When no insight is claimable (typically: the hammer is paused, which stops
+# its `lane` slogan pool from refilling rpm-insights.json), the worker asks
+# CodeFlow ONE grounded question about a real file, persists the answer with
+# rpm-consumer.py --add-entries, and works it in the same run.  Without this a
+# paused/starved fleet idles forever ("空转").  Bounded: one consult per run,
+# at most one every CONSULT_MIN_INTERVAL_SEC, and a park after repeated
+# NO-WORK answers.  Direct CodeFlow calls MUST send reasoning_effort=none.
+CONSULT_ENABLED="${DSH_CONSULT_ENABLED:-1}"
+CONSULT_MIN_INTERVAL_SEC="${DSH_CONSULT_MIN_INTERVAL_SEC:-120}"
+CONSULT_MAX_TOKENS="${DSH_CONSULT_MAX_TOKENS:-384}"
+CONSULT_TIMEOUT_SEC="${DSH_CONSULT_TIMEOUT_SEC:-30}"
+CONSULT_BACKOFF_SEC="${DSH_CONSULT_BACKOFF_SEC:-900}"
+CONSULT_PARK_MAX="${DSH_CONSULT_PARK_MAX:-2}"
+CONSULT_DIR="$RUNTIME/workers/consult"
+CONSULT_FILE="$CONSULT_DIR/$WID.md"
+CONSULT_TS="$CONSULT_DIR/$WID.ts"
+CONSULT_ERR="$CONSULT_DIR/$WID.err"
+CONSULT_PARKED=0
+CONSULT_PARK_UNTIL=0
+for _v in CONSULT_MIN_INTERVAL_SEC CONSULT_MAX_TOKENS CONSULT_TIMEOUT_SEC CONSULT_BACKOFF_SEC CONSULT_PARK_MAX; do
+  [[ "${!_v}" =~ ^[0-9]+$ ]] || printf -v "$_v" '%s' 0
+done
+(( CONSULT_MAX_TOKENS >= 64 )) || CONSULT_MAX_TOKENS=384
+mkdir -p "$CONSULT_DIR"
+
+# Round-robin over real source files so consecutive consults differ; the
+# worker's own offset spreads workers over different files.
+_consult_sources() {
+  local f
+  for f in "$ROOT"/crates/*/src/*.rs "$ROOT"/scripts/continuous/*.sh "$ROOT"/scripts/continuous/*.py; do
+    [[ -f "$f" ]] || continue
+    printf '%s\n' "${f#"$ROOT"/}"
+  done
+}
+
+# consult_step WID: persist one CodeFlow answer as a claimable insight.
+consult_step() {
+  local wid="$1" now last=0 n i=0 idx fsnap qf rf rel
+  [[ "$CONSULT_ENABLED" == "1" ]] || return 0
+  [[ -n "${CODEFLOW_API_KEY:-}" && -n "${CODEFLOW_BASE_URL:-}" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  now=$(date +%s)
+  [[ -r "$CONSULT_TS" ]] && last=$(cat "$CONSULT_TS" 2>/dev/null || echo 0)
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  if (( now - last < CONSULT_MIN_INTERVAL_SEC )); then
+    echo "$(date -Is) worker $wid consult skipped (last $(( now - last ))s ago < ${CONSULT_MIN_INTERVAL_SEC}s)" >>"$LOG"
+    return 0
+  fi
+  if (( now < CONSULT_PARK_UNTIL )); then
+    echo "$(date -Is) worker $wid consult parked for $(( CONSULT_PARK_UNTIL - now ))s" >>"$LOG"
+    return 0
+  fi
+  rm -f "$CONSULT_FILE"
+  fsnap=$(mktemp)
+  _consult_sources >"$fsnap" 2>/dev/null || true
+  n=$(wc -l <"$fsnap" 2>/dev/null || echo 0)
+  if (( n == 0 )); then
+    rm -f "$fsnap"
+    return 0
+  fi
+  case "$wid" in
+    a*) i="${wid#a}"; i="${i:-0}" ;;
+    e*) i=$(( ${wid#e} + ${DSH_ANALYZE_WORKERS:-6} )) ;;
+    *) i=0 ;;
+  esac
+  idx=$(( (now / 600 + i) % n + 1 ))
+  rel=$(sed -n "${idx}p" "$fsnap")
+  rm -f "$fsnap"
+  [[ -n "$rel" ]] || return 0
+
+  qf=$(mktemp)
+  rf=$(mktemp)
+  printf '%s\n' "你是 Rust/bash 代码审查顾问。只读任务，不改文件。仓库根目录：$ROOT" \
+    "请阅读文件 $rel，只回答一个问题：这个文件里最值得做的一处【小而有证据】的改进是什么？" \
+    "要求：1) 必须引用该文件中的真实函数名/结构体名/行号或常量；2) 给出具体改法；3) 给出可执行的验证命令（cargo test -p <crate> / bash -n / python3 -m py_compile）；4) 若找不到证据，只回答 NO-WORK。" \
+    "最多 6 行，不要寒暄。" >"$qf"
+  if ! jq -n --arg m "${CODEFLOW_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}" --rawfile q "$qf" \
+      --argjson mt "$CONSULT_MAX_TOKENS" \
+      '{model:$m, messages:[{role:"user", content:$q}], max_tokens:$mt, reasoning_effort:"none"}' >"$rf" 2>/dev/null; then
+    rm -f "$qf" "$rf"
+    return 0
+  fi
+  echo "$(date -Is) worker $wid consult -> $rel" >>"$LOG"
+  local code
+  code=$(curl -sS --max-time "$CONSULT_TIMEOUT_SEC" -o "$rf.out" -w '%{http_code}' \
+    -H "Authorization: Bearer ${CODEFLOW_API_KEY}" -H 'Content-Type: application/json' \
+    "${CODEFLOW_BASE_URL%/}/chat/completions" --data-binary @"$rf" 2>>"$CONSULT_ERR") || code=000
+  rm -f "$qf" "$rf"
+  if [[ "$code" != "200" ]]; then
+    # Never log the request (it carries the key); only the status.
+    echo "$(date -Is) worker $wid consult http=$code; idle" >>"$LOG"
+    rm -f "$rf.out"
+    return 0
+  fi
+  local answer
+  answer=$(jq -r '.choices[0].message.content // ""' "$rf.out" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g')
+  rm -f "$rf.out"
+  if [[ -z "$answer" || "$answer" == *NO-WORK* ]]; then
+    echo "$(date -Is) worker $wid consult empty/NO-WORK for $rel; idle" >>"$LOG"
+    return 0
+  fi
+  printf '%s\n' "$answer" >"$CONSULT_DIR/$wid.answer"
+  python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries --wid "$wid" \
+    --tag code --texts-file "$CONSULT_DIR/$wid.answer" >>"$LOG" 2>&1 || true
+  rm -f "$CONSULT_DIR/$wid.answer"
+  printf 'KEYS:\n## 本次工单（CodeFlow 咨询）\n' >"$CONSULT_FILE"
+  printf -- '- 咨询对象：%s（本文件真实源码，先 read 再核实）\n' "$rel" >>"$CONSULT_FILE"
+  printf -- '- 回答（低可信，必须核实；不成立就写「不成立」并跳过）：%s\n' "${answer:0:800}" >>"$CONSULT_FILE"
+  echo "$(date -Is) worker $wid consult persisted ($(wc -c <"$CONSULT_FILE") bytes)" >>"$LOG"
+  return 0
+}
 GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
 
 # Run-local work list (written by rpm-consumer.py --once): reviewed CodeFlow
@@ -188,13 +320,30 @@ while (( runs < MAX_RUNS )); do
   fi
   runs=$(( runs + 1 ))
 
+  # 0) Edit workers run in a worktree whose changes git-sync never merges, so a
+  #    claimed insight can never become a landed change there.  Releasing it
+  #    (and skipping the commit below) keeps the answer claimable by an
+  #    analyze worker instead of burning it for a run that changes nothing.
+  if [[ "$MODE" == "edit" ]]; then
+    echo "$(date -Is) worker $WID mode=edit: worktree changes are not merged; idle ${SLEEP_SEC}s (insight not claimed)" >>"$LOG"
+    sleep "$SLEEP_SEC"
+    continue
+  fi
+
   # 1) Claim a reviewed work item for THIS run (disjoint per worker, at most
   #    once per insight).  No item -> no request: an ungrounded "go optimize
-  #    something" run would only answer and be discarded (空转).
+  #    something" run would only answer and be discarded (空转).  With the
+  #    hammer paused nothing else fills the insight store, so the worker first
+  #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
     if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
+    fi
+    if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
+      consult_step "$WID"
+      python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" \
+        --section-file "$CONSULT_FILE" --out "$MY_SECTION" >>"$LOG" 2>&1 || true
     fi
   else
     printf '## 本次工单\n- 无消费者（rpm-consumer.py 缺失）；只做只读分析。\n' >"$MY_SECTION"
@@ -206,6 +355,8 @@ while (( runs < MAX_RUNS )); do
     continue
   fi
   KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
+  FROM_CONSULT=0
+  grep -q '^## 本次工单（CodeFlow 咨询）' "$MY_SECTION" && FROM_CONSULT=1
 
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
   rc=0
@@ -269,8 +420,25 @@ while (( runs < MAX_RUNS )); do
   fi
 
   # 2) Mark consumed only when the run actually finished (timeout 124 = no).
+  #    A consult section is one-shot either way: reusing it would spend a run
+  #    on an answer this worker already acted on.
   if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
+  fi
+  if (( FROM_CONSULT )); then
+    if [[ "$rc" -eq 0 ]] && printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+      CONSULT_PARKED=$(( CONSULT_PARKED + 1 ))
+      echo "$(date -Is) worker $WID consult answered NO-WORK; park ${CONSULT_BACKOFF_SEC}s after $CONSULT_PARKED empty consult(s)" >>"$LOG"
+    else
+      CONSULT_PARKED=0
+    fi
+    rm -f "$CONSULT_FILE"
+    date +%s >"$CONSULT_TS" 2>/dev/null || true
+    if (( CONSULT_PARKED >= CONSULT_PARK_MAX )); then
+      CONSULT_PARK_UNTIL=$(( $(date +%s) + CONSULT_BACKOFF_SEC ))
+      CONSULT_PARKED=0
+      echo "$(date -Is) worker $WID CodeFlow consult unproductive ($CONSULT_PARK_MAX x NO-WORK); pause until $CONSULT_PARK_UNTIL" >>"$LOG"
+    fi
   fi
   rm -f "$MY_SECTION"
 done

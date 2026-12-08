@@ -88,14 +88,27 @@ pub fn is_unfinished(obj: &Map<String, Value>) -> bool {
     obj.get(STATE_KEY).and_then(Value::as_str) != Some(STATE_ANSWERED)
 }
 
-/// Path of the previous-stable copy for `path`.
+/// `WO-1.q.json` -> `WO-1.q.prev.json`.
+///
+/// `with_extension` would replace only `json` and keep the `.q`, so the stem is
+/// rewritten explicitly to avoid a doubled suffix (`WO-1.q.q.prev.json`).
 pub fn prev_path(path: &Path) -> PathBuf {
-    path.with_extension("q.prev.json")
+    sibling_with_suffix(path, ".q.prev.json")
 }
 
-/// Path used to quarantine an unrecoverable snapshot.
+/// Path used to quarantine an unrecoverable snapshot (`WO-1.q.corrupt`).
 pub fn corrupt_path(path: &Path) -> PathBuf {
-    path.with_extension("q.corrupt")
+    sibling_with_suffix(path, ".q.corrupt")
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|n| n.strip_suffix(".q.json").unwrap_or(n))
+        .unwrap_or_default()
+        .to_string();
+    path.with_file_name(format!("{stem}{suffix}"))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -217,7 +230,9 @@ mod tests {
         .unwrap()
         .clone();
         if let Some(e) = exp {
-            m["response"]["expires_at"] = json!(e);
+            if let Some(resp) = m.get_mut("response").and_then(Value::as_object_mut) {
+                resp.insert("expires_at".into(), json!(e));
+            }
         }
         m
     }
@@ -242,7 +257,7 @@ mod tests {
         assert!(hash_ok(&body), "freshly stamped body must verify");
 
         // Tamper with the prompt -> digest no longer matches.
-        body["prompt"] = json!("2+2=?");
+        body.insert("prompt".into(), json!("2+2=?"));
         assert!(!hash_ok(&body), "tampered body must fail verification");
     }
 
@@ -256,7 +271,7 @@ mod tests {
         assert!(is_live(&no_exp, 100), "no expiry means still answerable");
         assert!(is_unfinished(&live));
         let mut answered = live.clone();
-        answered[STATE_KEY] = json!(STATE_ANSWERED);
+        answered.insert(STATE_KEY.into(), json!(STATE_ANSWERED));
         assert!(!is_unfinished(&answered));
     }
 
@@ -302,7 +317,7 @@ mod tests {
         let dir = tmpdir("answered");
         let path = dir.join("WO-D.q.json");
         let mut body = sample(Some(200));
-        body[STATE_KEY] = json!(STATE_ANSWERED);
+        body.insert(STATE_KEY.into(), json!(STATE_ANSWERED));
         stamp_hash(&mut body);
         write_obj(&path, &body);
 
@@ -320,15 +335,15 @@ mod tests {
         let prev = prev_path(&path);
 
         let mut stable = sample(Some(200));
-        stable["prompt"] = json!("stable question");
+        stable.insert("prompt".into(), json!("stable question"));
         stamp_hash(&mut stable);
         write_obj(&prev, &stable);
 
         // Live file: tampered after hashing.
         let mut broken = sample(Some(200));
-        broken["prompt"] = json!("tampered");
+        broken.insert("prompt".into(), json!("tampered"));
         stamp_hash(&mut broken);
-        broken["prompt"] = json!("edited after stamp");
+        broken.insert("prompt".into(), json!("edited after stamp"));
         write_obj(&path, &broken);
 
         let stats = recover_at_startup(&dir, 100);
@@ -346,7 +361,7 @@ mod tests {
         let dir = tmpdir("quarantine");
         let path = dir.join("WO-Q.q.json");
         let mut broken = sample(Some(200));
-        broken[HASH_KEY] = json!("deadbeef");
+        broken.insert(HASH_KEY.into(), json!("deadbeef"));
         write_obj(&path, &broken);
 
         let stats = recover_at_startup(&dir, 100);
@@ -354,6 +369,18 @@ mod tests {
         assert!(!path.exists(), "corrupt file must be moved aside");
         assert!(corrupt_path(&path).exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sibling_paths_do_not_double_the_q_suffix() {
+        let p = Path::new("/tmp/x/WO-1.q.json");
+        assert_eq!(prev_path(p), Path::new("/tmp/x/WO-1.q.prev.json"));
+        assert_eq!(corrupt_path(p), Path::new("/tmp/x/WO-1.q.corrupt"));
+        // A non-standard name keeps its full name and just gains the suffix.
+        assert_eq!(
+            corrupt_path(Path::new("/tmp/x/odd.json")),
+            Path::new("/tmp/x/odd.json.q.corrupt")
+        );
     }
 
     #[test]
