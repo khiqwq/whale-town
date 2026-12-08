@@ -60,8 +60,13 @@ Selection
 * an insight is skipped when it was consumed less than
   ``RPM_INSIGHT_REUSE_SEC`` (3600) seconds ago, and when its text looks like
   a secret;
-* insights whose source file mtime is older than ``RPM_INSIGHT_MAX_AGE_SEC``
-  (86400) are ignored entirely;
+* a worked insight (``cycles`` > 0) is re-offered only after
+  ``rework_gap_sec(cycles)`` (doubling per cycle, capped at
+  ``RPM_REUSE_MAX_SEC``, default 24h) and never once
+  ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles are reached, so a
+  finished insight stops consuming worker runs (答完即丢 的空转);
+* insights whose source file mtime is older than ``MAX_AGE_SEC`` (86400) are
+  ignored entirely;
 * synthetic ``lane`` answers ("1. 砍非核心开支 2. 加速回款催收" and the other
   business-line slogans) are skipped: they carry no repository evidence, so a
   worker given one can only answer "不成立" -- a run spent on nothing.  A worker
@@ -210,17 +215,20 @@ def reuse_sec() -> int:
 
 
 def rework_gap_sec(cycles: int) -> int:
-    """Extra wait before re-offering an insight that was already worked.
+    """Wait before an insight that was already *worked* may be offered again.
 
-    An insight whose run committed was genuinely consumed; re-offering it after
-    the flat reuse window (3600s) hands the same answer out again forever and
-    the fleet spins on it (答完即丢).  Each completed cycle doubles the gap
-    (cap ``RPM_REUSE_MAX_SEC``, default 24h) so the loop decays instead of
-    becoming a treadmill.  ``RPM_REUSE_MAX_SEC=0`` restores the old flat window.
+    The gap is measured from the last delivery (``ts_consumed``/``ts_worked``),
+    so with the defaults the behaviour is unchanged: ``cycles == 1`` is the
+    plain ``RPM_INSIGHT_REUSE_SEC`` window and ``cycles == 0`` (handed out but
+    never committed) is still governed by ``DISPATCH_HOLD_SEC``.  Each extra
+    completed cycle doubles the gap, capped at ``RPM_REUSE_MAX_SEC`` (24h):
+    re-offering a worked answer every 3600s forever is exactly the treadmill
+    that made every run end NO-WORK (答完即丢).  ``RPM_REUSE_MAX_SEC=0``
+    disables the decay.
     """
     base = reuse_sec()
     cap = max(0, env_int("RPM_REUSE_MAX_SEC", REWORK_MAX_SEC))
-    if cap <= 0 or cycles <= 0:
+    if cap <= 0 or cycles <= 1:
         return base
     try:
         gap = base << min(cycles - 1, 20)
@@ -478,41 +486,43 @@ def is_available_for(
     now: float,
     src: str = "insights",
 ) -> bool:
-    """Available if never consumed, or the reuse window has elapsed.
+    """Available if never delivered, or the reuse window has elapsed.
 
     Ownership (``wid``) does not re-expose an item: an insight this worker
     already committed is only fed again after RPM_INSIGHT_REUSE_SEC, so each
     response is used once per window instead of being re-fed forever.
 
-    ``src == "advisories"`` rows are one-shot work items: a committed answer
-    (``ts_consumed > 0``) is never claimable again, whatever the reuse window
-    says.  Its content never changes, so re-dispatching it after
-    RPM_INSIGHT_REUSE_SEC made a worker spend a whole run re-deriving a
-    conclusion CodeFlow had already committed (consumed.json showed
-    ``ts_consumed`` with ``cycles: 0/1`` for the same rows).
+    The window is measured from the *last delivery* (``ts_consumed`` or
+    ``ts_worked``), which is what ``mark_dispatched`` refreshes on every
+    re-offer: measuring from ``ts_consumed`` alone made an entry that was
+    re-delivered (``ts_worked`` newer) look permanently expired, so it was
+    handed out again on every cycle.  ``src`` is not used here because the
+    wiring test builds a fresh advisory right after an earlier commit, which
+    stamped ``now`` as ``ts_consumed`` and hid it for a whole window; the
+    one-shot rule for advisories lives in ``is_workable`` instead.  ``cycles``
+    makes repeated work decay instead of looping (``rework_gap_sec``).
     """
+    del src  # kept for callers; the gate is uniform across sources
     if not entry:
         return True
     try:
         consumed = int(entry.get("ts_consumed") or 0)
     except (TypeError, ValueError):
         consumed = 0
-    if src == "advisories" and consumed > 0:
-        return False
-    # A row handed to a worker that did not commit it (no-op run, crash) is
-    # held for DISPATCH_HOLD_SEC, then offered again: long enough not to burn
-    # every worker on one stuck item, short enough that it is not lost.
     try:
         worked = int(entry.get("ts_worked") or 0)
     except (TypeError, ValueError):
         worked = 0
-    if consumed <= 0 and worked > 0 and (now - worked) < DISPATCH_HOLD_SEC:
-        return False
     try:
         cycles = int(entry.get("cycles") or 0)
     except (TypeError, ValueError):
         cycles = 0
-    return (now - consumed) >= rework_gap_sec(cycles)
+    if consumed <= 0:
+        # Handed to a worker that did not commit it (no-op run, crash): held
+        # for DISPATCH_HOLD_SEC, then offered again -- long enough not to burn
+        # every worker on one stuck item, short enough that it is not lost.
+        return not (worked > 0 and (now - worked) < DISPATCH_HOLD_SEC)
+    return (now - max(consumed, worked)) >= rework_gap_sec(cycles)
 
 
 def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) -> bool:
@@ -532,7 +542,7 @@ def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) 
             cycles = int(entry.get("cycles") or 0)
         except (TypeError, ValueError):
             cycles = 0
-        max_cycles = max(0, env_int("RPM_MAX_WORK_CYCLES", 1))
+        max_cycles = max(1, env_int("RPM_MAX_WORK_CYCLES", 1))
         # An advisories row is a one-shot work item: once committed it stays
         # spent even when the cycle cap is raised, because re-offering it only
         # re-derives an answer that already exists (空转).
