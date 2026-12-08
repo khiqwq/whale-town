@@ -75,7 +75,31 @@ def main() -> int:
         assert not again.splitlines()[0][len("KEYS:"):].strip(), (
             f"committed answer was re-fed immediately:\n{again}"
         )
-    print("PASS hammer -> advisories -> consumer claim/commit")
+
+        # 5. Regression (空转): with RPM_INSIGHT_REUSE_SEC=0 the old reuse
+        #    window let a *committed* advisory become claimable again, so a
+        #    worker spent a full run re-deriving a committed answer
+        #    (consumed.json: ts_consumed set, cycles 0/1).  A committed
+        #    advisories.jsonl row is one-shot and must stay unclaimable.
+        env_zero = dict(env, RPM_INSIGHT_REUSE_SEC="0")
+        refed = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env_zero, capture_output=True, text=True, check=True,
+        ).stdout
+        assert not refed.splitlines()[0][len("KEYS:"):].strip(), (
+            f"committed advisory was re-fed after REUSE_SEC=0 (空转):\n{refed}"
+        )
+        # ... while a fresh, uncommitted advisory is still claimable.
+        text2 = "`crates/mingyue-core/src/ledger.rs:88` settle() 重试次数无上限"
+        assert adv.add("p2", "code", "review settle", text2, "stop", {}) is True
+        fresh = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env_zero, capture_output=True, text=True, check=True,
+        ).stdout
+        keys2 = fresh.splitlines()[0][len("KEYS:"):].strip()
+        assert keys2 and "settle" in fresh, f"uncommitted advisory not claimable:\n{fresh}"
+        assert keys not in keys2, fresh
+    print("PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 re-dispatch)")
     return 0
 
 

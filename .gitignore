@@ -14,6 +14,7 @@ credentials/*
 *.key
 .env
 .env.*
+*.env
 
 # Local Personal Configuration & Backups (use mingyue.example.json as template)
 mingyue.json

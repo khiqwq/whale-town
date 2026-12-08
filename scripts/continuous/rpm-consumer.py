@@ -48,6 +48,9 @@ Selection
   ``RPM_CONSUMER_ADVISORIES=0`` disables the queue (old behaviour);
 * a row handed out but never committed is held for ``RPM_DISPATCH_HOLD_SEC``
   (600) instead of being offered to every worker at once;
+* a committed ``advisories.jsonl`` row is a one-shot work item: it is never
+  claimable again, even after ``RPM_INSIGHT_REUSE_SEC`` (its content cannot
+  change, so re-dispatching it only makes a worker re-derive a done answer);
 * insights are sorted by ``(-hits, -ts, tag)``;
 * ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
 * worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
@@ -435,12 +438,24 @@ def is_available(entry: dict[str, Any] | None, now: float) -> bool:
     return (now - consumed) >= reuse_sec()
 
 
-def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool:  # noqa: ARG001
+def is_available_for(
+    entry: dict[str, Any] | None,
+    wid: str,  # noqa: ARG001
+    now: float,
+    src: str = "insights",
+) -> bool:
     """Available if never consumed, or the reuse window has elapsed.
 
     Ownership (``wid``) does not re-expose an item: an insight this worker
     already committed is only fed again after RPM_INSIGHT_REUSE_SEC, so each
     response is used once per window instead of being re-fed forever.
+
+    ``src == "advisories"`` rows are one-shot work items: a committed answer
+    (``ts_consumed > 0``) is never claimable again, whatever the reuse window
+    says.  Its content never changes, so re-dispatching it after
+    RPM_INSIGHT_REUSE_SEC made a worker spend a whole run re-deriving a
+    conclusion CodeFlow had already committed (consumed.json showed
+    ``ts_consumed`` with ``cycles: 0/1`` for the same rows).
     """
     if not entry:
         return True
@@ -448,6 +463,8 @@ def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool
         consumed = int(entry.get("ts_consumed") or 0)
     except (TypeError, ValueError):
         consumed = 0
+    if src == "advisories" and consumed > 0:
+        return False
     # A row handed to a worker that did not commit it (no-op run, crash) is
     # held for DISPATCH_HOLD_SEC, then offered again: long enough not to burn
     # every worker on one stuck item, short enough that it is not lost.
@@ -484,7 +501,7 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
             break
         item = items[start]
         entry = consumed.get(item["key"])
-        if not is_available_for(entry, wid, now):
+        if not is_available_for(entry, wid, now, item.get("src", "insights")):
             continue
         if any(p["key"] == item["key"] for p in picked):
             continue
@@ -709,17 +726,26 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
 def cmd_status() -> int:
     now = time.time()
     items = load_insights(now)
+    advisories = load_advisories(now)
     consumed = load_consumed()
     available = [it for it in items if is_available(consumed.get(it["key"]), now)]
+    adv_available = [
+        it
+        for it in advisories
+        if is_available_for(consumed.get(it["key"]), "", now, "advisories")
+    ]
     payload = {
         "insights_path": INSIGHTS_PATH,
         "consumed_path": CONSUMED_PATH,
         "insights": len(items),
         "available": len(available),
+        "advisories": len(advisories),
+        "advisories_available": len(adv_available),
         "consumed": len(consumed),
         "insights_age_sec": file_age_sec(INSIGHTS_PATH),
         "n_workers": n_workers(),
         "reuse_sec": reuse_sec(),
+        "advisories_one_shot": True,
     }
     print(json.dumps(payload, ensure_ascii=False))
     return 0

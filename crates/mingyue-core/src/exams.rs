@@ -153,3 +153,72 @@ pub async fn solve_exam_prompt(prompt: &str, kind: &str, llm: Option<&LlmClient>
         by: None,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wt_protocol::verbs::global_registry;
+
+    const KINDS: [&str; 4] = ["gather", "merchant", "skill", "revive"];
+
+    /// Regression: `context::run_exam` submits `{id_key: question_of(resp).id}`; the
+    /// protocol must resolve that key on `submit_verb` and emit a non-empty api field.
+    #[test]
+    fn exam_flow_id_key_round_trips_to_protocol() {
+        let reg = global_registry();
+        // Response shapes the game (and `mock_game::h_exam_start`) return.
+        let resp = json!({
+            "ok": true,
+            "challenge_id": "chl_abc123",
+            "exam_id": "exm_abc123",
+            "question": "1+1=?",
+        });
+        let q = question_of(Some(&resp));
+        assert_eq!(q.id.as_deref(), Some("chl_abc123"));
+        assert!(!q.prompt.is_empty());
+        let cid = q.id.clone().expect("id");
+
+        for kind in KINDS {
+            let flow = exam_flow(kind).unwrap_or_else(|| panic!("exam_flow({kind}) is None"));
+            assert!(reg.get(flow.start_verb).is_some(), "{kind}: unknown start verb");
+            let spec = reg
+                .get(flow.submit_verb)
+                .unwrap_or_else(|| panic!("{kind}: unknown submit verb {}", flow.submit_verb));
+
+            // Exactly what `context::run_exam` builds before calling `submit_exam_wo`.
+            let mut sub_args = serde_json::Map::new();
+            sub_args.insert(flow.id_key.to_string(), Value::String(cid.clone()));
+            sub_args.insert("answer".to_string(), Value::String("2".to_string()));
+
+            // Every key must resolve to a param (no "未知参数"), incl. the extracted id.
+            for key in sub_args.keys() {
+                assert!(
+                    spec.find_param(key).is_some(),
+                    "{kind}: {} rejects submit key {key:?}",
+                    flow.submit_verb
+                );
+            }
+            let ps = spec
+                .find_param(flow.id_key)
+                .unwrap_or_else(|| panic!("{kind}: no param for id_key {:?}", flow.id_key));
+            assert!(ps.required, "{kind}: id param must be required");
+            // The extracted id must be accepted under the response's own key name too,
+            // so start-response ids can be re-submitted verbatim.
+            let resp_key = "challenge_id";
+            assert_eq!(
+                spec.find_param(resp_key).map(|p| p.name.as_str()),
+                Some(ps.name.as_str()),
+                "{kind}: {resp_key} resolves to a different param than {:?}",
+                flow.id_key
+            );
+            let api_key = ps
+                .api_field
+                .as_deref()
+                .unwrap_or_else(|| panic!("{kind}: id param has no api_field"));
+            assert!(
+                api_key.ends_with("_id"),
+                "{kind}: api field {api_key:?} should be *_id"
+            );
+        }
+    }
+}
