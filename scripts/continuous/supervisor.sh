@@ -31,6 +31,14 @@ if ! flock -n 8; then
   echo "$(date -Is) another supervisor holds $RUNTIME/supervisor.lock; exiting" >>"$RUNTIME/logs/supervisor.log"
   exit 0
 fi
+# We own the lock: a pidfile left by a dead/replaced supervisor is stale and
+# would make start-all/status point at the wrong process.
+if [[ -f "$RUNTIME/supervisor.pid" ]]; then
+  old_pid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+  if [[ "$old_pid" != "$$" ]] && ! { [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; }; then
+    rm -f "$RUNTIME/supervisor.pid" 2>/dev/null || true
+  fi
+fi
 echo $$ >"$RUNTIME/supervisor.pid"
 
 N_ANALYZE="${DSH_ANALYZE_WORKERS:-6}"
