@@ -24,6 +24,10 @@
 #   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
 #   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
 #   DSH_CONSULT_PARK_MAX (2).
+# * Runs use the one-shot `headless` profile (DSH_PROFILE overrides).  An
+#   analyze run's final message is kept in .runtime/workers/dsh-worker-<WID>.last
+#   and replayed into the next run (DSH_REPLAY_CHARS, 1500), so findings are not
+#   thrown away when the session ends (答完即丢).
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
@@ -90,7 +94,16 @@ else
   WORKDIR="$ROOT"
 fi
 
-TASK="【Whale】子代理可无限创建、尽快完成；CodeFlow RPM 可达 100000，随便打有用请求。优化 whale-town@$WORKDIR：消除答完即丢的空转、reasoning 浪费(reasoning_effort=none)、打通工作流。修好前保持 RPM_PAUSED=1。勿碰 secrets/credentials/.runtime/env/mingyue.secrets.json。自由使用 subagent/team/workflow。改完短总结。"
+TASK="【Whale】子代理可无限创建、尽快完成；CodeFlow RPM 可达 100000，随便打有用请求。优化 whale-town：消除答完即丢的空转、reasoning 浪费(reasoning_effort=none)、打通工作流。修好前保持 RPM_PAUSED=1。勿碰 secrets/credentials/.runtime/env/mingyue.secrets.json。自由使用 subagent/team/workflow。改完短总结。"
+
+# Transcript of the previous run's last message, replayed into the NEXT run.
+# Each run is a fresh, contextless `dsh` session, so the 结论 an analyze worker
+# writes at the end of run N (the only place its findings exist) was dropped:
+# the next run started from scratch -- 答完即丢.  The file is run-scoped and
+# truncated before every run; edit workers do not replay (they change files).
+LAST_OUT="$RUNTIME/workers/dsh-worker-${WID}.last"
+REPLAY_CHARS="${DSH_REPLAY_CHARS:-1500}"
+[[ "$REPLAY_CHARS" =~ ^[0-9]+$ ]] || REPLAY_CHARS=1500
 
 # --- reasoning waste guard -------------------------------------------------
 # Never inherit a "think first" profile: CodeFlow DeepSeek-V4.1-Flash burns the
@@ -284,6 +297,11 @@ build_task() {
   if [[ -f "$GUARD_FILE" ]]; then
     task+=$'\n\n'"$(cat "$GUARD_FILE")"
   fi
+  # Replay what the previous run concluded: without it a fresh session re-does
+  # the same analysis, and the 结论 never reaches the next run (答完即丢).
+  if [[ "$MODE" == "analyze" && -s "$LAST_OUT" ]]; then
+    task+=$'\n\n【上一轮结论（本 worker 自己写的，避免重复劳动；先核实再继续）】\n'"$(tail -c "$REPLAY_CHARS" "$LAST_OUT")"
+  fi
   if [[ -s "$MY_SECTION" ]]; then
     task+=$'\n\n'"$(cat "$MY_SECTION")"
   fi
@@ -381,10 +399,11 @@ while (( runs < MAX_RUNS )); do
 
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
   rc=0
-  # Capture only THIS run's output: grepping the tail of the whole log let a
-  # previous run's error trigger a bogus resume and, worse, commit keys for a
-  # run that never answered.
-  RUN_START_LINE=$(( $(wc -l <"$LOG" 2>/dev/null || echo 0) + 1 ))
+  # Capture only THIS run's output into its own file: grepping the tail of the
+  # whole log let a previous run's error trigger a bogus resume and, worse,
+  # commit keys for a run that never answered.
+  [[ -n "$RUN_OUT_FILE" ]] || RUN_OUT_FILE=$(mktemp 2>/dev/null || true)
+  DSH_RESUME_SID=""
   {
     echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
@@ -393,15 +412,22 @@ while (( runs < MAX_RUNS )); do
     # one (then respawn it into a second, redundant request).
     ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
     HB_TICKER=$!
-    timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile whale --approval-policy never --permission-mode danger-full-access \
-      --add-dir "$ROOT" --add-dir "$WORKDIR" \
-      "$(build_task)" || rc=$?
+    # `headless` is the one-shot profile: the whale profile is the web app, whose
+    # `--session-id` does not exist, so the transient-error resume below failed
+    # with "unknown option" and every error was 答完即丢.  A bare `--session-id`
+    # is therefore only passed when resuming a known session.
+    : >"$LAST_OUT" 2>/dev/null || true
+    DSH_ARGS=("${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --approval-policy never --permission-mode danger-full-access \
+      --add-dir "$ROOT" --add-dir "$WORKDIR")
+    if [[ -n "${DSH_RESUME_SID:-}" ]]; then DSH_ARGS+=(--session-id "$DSH_RESUME_SID"); fi
+    timeout -k 30 "$RUN_TIMEOUT" dsh "${DSH_ARGS[@]}" "$(build_task)" >"$RUN_OUT_FILE" 2>&1 || rc=$?
+    cat "$RUN_OUT_FILE" >>"$LOG" 2>/dev/null || true
     kill "$HB_TICKER" 2>/dev/null || true
     wait "$HB_TICKER" 2>/dev/null || true
     echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
   # Bounded slice of this run's output (a long run must not fill memory).
-  RUN_OUT=$(tail -n +"$RUN_START_LINE" "$LOG" 2>/dev/null | tail -n 2000 || true)
+  RUN_OUT=$(tail -n 2000 "$RUN_OUT_FILE" 2>/dev/null || true)
   # 2) Retry the SAME session once on a transient model error: a completed
   #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
   #    gets one continuation instead of a fresh, contextless prompt.
@@ -412,8 +438,8 @@ while (( runs < MAX_RUNS )); do
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
         resume_rc=0
-        timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile whale --session-id "$SID" --approval-policy never \
-          --permission-mode danger-full-access \
+        timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --session-id "$SID" \
+          --approval-policy never --permission-mode danger-full-access \
           --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
           || resume_rc=$?
         echo "dsh_resume_exit:$resume_rc" >>"$LOG"
@@ -425,6 +451,12 @@ while (( runs < MAX_RUNS )); do
   fi
   echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
+  # Keep the final message (the 结论 the next run replays) before discarding the
+  # per-run file.  The log itself is append-only and shared across runs.
+  if [[ "$MODE" == "analyze" && -s "$RUN_OUT_FILE" ]]; then
+    tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+  fi
+  rm -f "$RUN_OUT_FILE" 2>/dev/null || true
 
   # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
   #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
