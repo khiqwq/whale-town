@@ -500,8 +500,10 @@ worker_should_start() {
     return 0
   fi
   local claimable waiters
-  claimable=$(printf '%s' "$out" | sed -n 's/.*"claimable": *\([0-9]*\).*/\1/p')
-  waiters=$(printf '%s' "$out" | sed -n 's/.*"waiters": *\([0-9]*\).*/\1/p')
+  claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
+  # waiters is a JSON array; count its elements (1 for "[]" == 0).
+  waiters=$(printf '%s' "$out" | grep -o '"waiters": *\[[^]]*\]' | grep -o '"' | wc -l)
+  waiters=$(( waiters / 2 ))
   claimable=${claimable:-0}
   waiters=${waiters:-0}
   if (( claimable > 0 && waiters > 0 )); then

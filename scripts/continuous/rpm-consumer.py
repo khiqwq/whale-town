@@ -434,13 +434,14 @@ def select(
     if done is None:
         done = board_done(load_board())
     picked: list[dict[str, Any]] = []
-    # Walk this worker's disjoint slice in order; fall back to the next slot
-    # only when the slice is exhausted, so workers stay on different items.
-    for stride in range(0, max(1, len(items))):
-        start = offset + stride * total
-        if start >= len(items):
-            break
-        item = items[start]
+    limit = max(1, env_int("RPM_INSIGHT_MAX", MAX_ITEMS))
+    # Round-robin over the whole list starting at this worker's slot, so
+    # workers stay on different items while every insight is still reachable
+    # (a strict stride skipped the tail: with 2 workers and 1 item, e0 never
+    # got work, which starved the edit workers).
+    n = len(items)
+    for step in range(n):
+        item = items[(offset + step) % n]
         if _blocked(item, consumed, done):
             continue
         entry = consumed.get(item["key"])
@@ -449,7 +450,7 @@ def select(
         if any(p["key"] == item["key"] for p in picked):
             continue
         picked.append(item)
-        if len(picked) >= max(1, env_int("RPM_INSIGHT_MAX", MAX_ITEMS)):
+        if len(picked) >= limit:
             break
     return picked
 
