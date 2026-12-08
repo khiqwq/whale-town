@@ -573,7 +573,10 @@ pub struct MagpieLaneChoice {
     pub effort: Option<String>,
 }
 
-const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+/// Accepted `reasoning_effort` values.  `none`/`off` mean non-thinking: the
+/// provider treats an omitted value as "think first" and burns max_tokens on
+/// hidden reasoning, so non-thinking must be explicitly expressible.
+const VALID_EFFORTS: &[&str] = &["none", "off", "low", "medium", "high", "max"];
 
 /// Read `~/.config/mingyue/magpie.json`; returns `Some(...)` only when `base_url`, `api_key`, and `model` are all non-empty.
 pub fn read_magpie(path: Option<&Path>) -> Option<MagpieOverlay> {

@@ -274,6 +274,78 @@ pub fn verb_table_for(allowed: Option<&[String]>) -> String {
     rows.join("\n")
 }
 
+/// Max advisory lines injected into a lane prompt (the hammer writes 10).
+const PLAYBOOK_MAX_LINES: usize = 10;
+/// Advisory text cap per line, in chars.
+const PLAYBOOK_LINE_CHARS: usize = 180;
+
+/// Cached playbook contents keyed by (mtime, len) so a prompt build does not
+/// re-read the file on every turn; the file is rewritten every few seconds by
+/// the RPM hammer, and the signature changes when it does.
+static PLAYBOOK_CACHE: parking_lot::Mutex<
+    Option<((Option<std::time::SystemTime>, u64), Vec<String>)>,
+> = parking_lot::Mutex::new(None);
+
+/// Parse `state/mingyue/playbook.md` written by `scripts/continuous/rpm-hammer.py`.
+///
+/// The hammer publishes deduped CodeFlow advisory answers as `- [tag] text`
+/// lines. Without this reader the file was written but never consumed, so every
+/// answer meant for a game lane was answered-then-discarded (答完即丢).
+/// Headers (`#`), HTML comments and blank lines are skipped; the content is
+/// untrusted model output, so it is injected as inspiration only.
+pub fn playbook_block(ctx: &HubContext) -> String {
+    let path = ctx.state_dir.join("playbook.md");
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return String::new();
+    };
+    let sig = (meta.modified().ok(), meta.len());
+    {
+        let cache = PLAYBOOK_CACHE.lock();
+        if let Some((c_sig, lines)) = cache.as_ref() {
+            if *c_sig == sig {
+                return render_playbook(lines);
+            }
+        }
+    }
+    let Ok(body) = std::fs::read_to_string(&path) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
+            continue;
+        }
+        let line = line.strip_prefix("- ").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let capped: String = line.chars().take(PLAYBOOK_LINE_CHARS).collect();
+        lines.push(capped);
+        if lines.len() >= PLAYBOOK_MAX_LINES {
+            break;
+        }
+    }
+    let out = render_playbook(&lines);
+    *PLAYBOOK_CACHE.lock() = Some((sig, lines));
+    out
+}
+
+fn render_playbook(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "【团队顾问建议】（外部模型生成的启发，低可信：只当参考，与实况冲突时以实况和规则为准，不要照搬）：\n",
+    );
+    for line in lines {
+        out.push_str("- ");
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
     let org = ctx.org();
     let org_name = org
@@ -341,8 +413,16 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
         "\n\n=== 你的岗位 ===\n你是「{lname}」（agent id：{lane}）。职责：{duty}\n{persona_line}同事：{peers}；老板 = boss。\n"
     );
 
+    // Advisor hints come last: they are the only part that changes between
+    // turns, so the stable prefix above keeps its KV-cache hit.
+    let playbook = playbook_block(ctx);
+    let playbook = if playbook.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{playbook}")
+    };
     if lane == "hub" {
-        format!("{shared}{role}{HUB_ROLE}\n各线职责：\n{all_duties}")
+        format!("{shared}{role}{HUB_ROLE}\n各线职责：\n{all_duties}{playbook}")
     } else {
         let verbs: Vec<String> = ln
             .get("verbs")
@@ -355,7 +435,7 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
             })
             .unwrap_or_default();
         format!(
-            "{shared}{role}本线可用动词（* 必填）：\n{}",
+            "{shared}{role}本线可用动词（* 必填）：\n{}{playbook}",
             verb_table_for(Some(&verbs))
         )
     }
@@ -3799,4 +3879,22 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
             },
         ),
     ]
+}
+
+#[cfg(test)]
+mod playbook_tests {
+    use super::*;
+
+    #[test]
+    fn playbook_lines_render_as_bullets() {
+        let lines = vec!["[code] 给 WorldCache 加 u64 哈希键".to_string()];
+        let out = render_playbook(&lines);
+        assert!(out.contains("[code] 给 WorldCache 加 u64 哈希键"), "{out}");
+        assert!(out.contains("低可信"), "{out}");
+    }
+
+    #[test]
+    fn empty_playbook_renders_nothing() {
+        assert!(render_playbook(&[]).is_empty());
+    }
 }

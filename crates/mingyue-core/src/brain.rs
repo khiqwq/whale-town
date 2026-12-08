@@ -1308,7 +1308,9 @@ async fn compress_journal_with_llm(
         json!({"role": "system", "content": "你是简练的团队档案员，只输出合并后的摘要正文。"}),
         json!({"role": "user", "content": prompt}),
     ];
-    let (resp, _) = llm.chat(&msgs, &[], None, Some("low"), None).await.ok()?;
+    // Summarization is mechanical: thinking mode only burns the token budget
+    // on hidden reasoning and risks an empty `finish_reason=length` reply.
+    let (resp, _) = llm.chat(&msgs, &[], None, Some("none"), None).await.ok()?;
     resp.get("content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
