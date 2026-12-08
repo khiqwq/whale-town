@@ -11,8 +11,9 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use reqwest::Method;
 
 pub use client::{
-    classify_error, parse_api_error, redact_token, CircuitBreaker, CircuitState, ClientConfig,
-    ErrorClass, ParsedApiError, RawHttpOutcome, WhaleClient, WtApiError, BENIGN_WAKE_CODES,
+    classify_error, parse_api_error, redact_token, BackpressureLimiter, BackpressureSlot,
+    CircuitBreaker, CircuitState, ClientConfig, ErrorClass, LatencyTracker, OpClass,
+    ParsedApiError, RawHttpOutcome, TimeoutTiers, WhaleClient, WtApiError, BENIGN_WAKE_CODES,
     DEFAULT_BASE_URL, MAX_TRANSIENT_WAIT_SEC,
 };
 pub use creds::{AccountCred, CredError, CredentialStore};

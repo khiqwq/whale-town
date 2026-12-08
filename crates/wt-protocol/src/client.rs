@@ -8,6 +8,7 @@ use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fmt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -486,6 +487,204 @@ impl CircuitBreaker {
 }
 
 // ============================================================================
+// Tiered Timeouts
+// ============================================================================
+
+/// Coarse operation class used to pick a per-request timeout tier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OpClass {
+    /// Short polls/reads (`/status`, `/grids/...`): cheapest tier.
+    Read,
+    /// State-changing actions (gather, plant, craft, trade, exam submit): normal tier.
+    Write,
+    /// Long-running operations (skill exam start, onboarding, batch submits): generous tier.
+    Long,
+}
+
+impl OpClass {
+    /// Infer the tier from the HTTP method and request path.
+    pub fn classify(method: &Method, path: &str) -> Self {
+        let p = path.to_ascii_lowercase();
+        if p.contains("_start")
+            || p.contains("exam")
+            || p.contains("onboard")
+            || p.contains("register")
+            || p.contains("migrate")
+        {
+            OpClass::Long
+        } else if *method == Method::GET || *method == Method::HEAD {
+            OpClass::Read
+        } else {
+            OpClass::Write
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OpClass::Read => "read",
+            OpClass::Write => "write",
+            OpClass::Long => "long",
+        }
+    }
+}
+
+/// Per-operation-class request timeouts (connect is shared; read/write tiers separate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeoutTiers {
+    pub connect: Duration,
+    pub read: Duration,
+    pub write: Duration,
+    pub long: Duration,
+}
+
+impl TimeoutTiers {
+    pub fn for_class(&self, class: OpClass) -> Duration {
+        match class {
+            OpClass::Read => self.read,
+            OpClass::Write => self.write,
+            OpClass::Long => self.long,
+        }
+    }
+}
+
+// ============================================================================
+// Latency-Percentile Backpressure
+// ============================================================================
+
+/// Bounded sliding window of recent request latencies (ms) used to derive a dynamic
+/// in-flight cap from a latency percentile instead of a fixed capacity.
+#[derive(Debug)]
+pub struct LatencyTracker {
+    samples: Mutex<std::collections::VecDeque<u64>>,
+    capacity: usize,
+}
+
+impl LatencyTracker {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            samples: Mutex::new(std::collections::VecDeque::with_capacity(capacity.max(1))),
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub fn record(&self, latency: Duration) {
+        let mut g = self.samples.lock();
+        if g.len() >= self.capacity {
+            g.pop_front();
+        }
+        g.push_back(latency.as_millis() as u64);
+    }
+
+    pub fn len(&self) -> usize {
+        self.samples.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Nearest-rank percentile (`p` in `0.0..=1.0`); `None` until at least one sample exists.
+    pub fn percentile(&self, p: f64) -> Option<Duration> {
+        let g = self.samples.lock();
+        if g.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<u64> = g.iter().copied().collect();
+        sorted.sort_unstable();
+        let p = p.clamp(0.0, 1.0);
+        let rank = ((p * sorted.len() as f64).ceil() as usize).clamp(1, sorted.len());
+        Some(Duration::from_millis(sorted[rank - 1]))
+    }
+}
+
+/// Admission control for in-flight requests: allows up to
+/// `clamp(p95_latency_ms * target_rps, min, max)` concurrent requests, where the window
+/// empties (falling back to `max`) after `idle_after` without traffic.
+#[derive(Debug)]
+pub struct BackpressureLimiter {
+    tracker: LatencyTracker,
+    min: usize,
+    max: usize,
+    target_rps: f64,
+    idle_after: Duration,
+    last_touch_ms: Mutex<Option<Instant>>,
+    in_flight: AtomicUsize,
+}
+
+impl BackpressureLimiter {
+    pub fn new(min: usize, max: usize, target_rps: f64, idle_after: Duration) -> Self {
+        let max = max.max(1);
+        Self {
+            tracker: LatencyTracker::new(256),
+            min: min.clamp(1, max),
+            max,
+            target_rps: target_rps.max(0.0),
+            idle_after,
+            last_touch_ms: Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.in_flight.load(Ordering::Acquire)
+    }
+
+    /// Dynamic cap derived from the p95 latency of recent requests.
+    pub fn current_limit(&self) -> usize {
+        let stale = self
+            .last_touch_ms
+            .lock()
+            .map_or(true, |t| t.elapsed() > self.idle_after);
+        if stale || self.tracker.is_empty() {
+            return self.max;
+        }
+        let Some(p95) = self.tracker.percentile(0.95) else {
+            return self.max;
+        };
+        let derived = (p95.as_secs_f64() * self.target_rps).ceil() as usize;
+        derived.clamp(self.min, self.max)
+    }
+
+    /// Wait (yielding) until an in-flight slot is available; returns the RAII slot.
+    pub async fn acquire(&self) -> BackpressureSlot<'_> {
+        loop {
+            let limit = self.current_limit();
+            let cur = self.in_flight.load(Ordering::Acquire);
+            if cur < limit
+                && self
+                    .in_flight
+                    .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                *self.last_touch_ms.lock() = Some(Instant::now());
+                return BackpressureSlot { limiter: self };
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+}
+
+/// RAII guard releasing a [`BackpressureLimiter`] slot on drop.
+#[derive(Debug)]
+pub struct BackpressureSlot<'a> {
+    limiter: &'a BackpressureLimiter,
+}
+
+impl BackpressureSlot<'_> {
+    /// Record the completed request latency (feeds the percentile window).
+    pub fn record(&self, latency: Duration) {
+        self.limiter.tracker.record(latency);
+        *self.limiter.last_touch_ms.lock() = Some(Instant::now());
+    }
+}
+
+impl Drop for BackpressureSlot<'_> {
+    fn drop(&mut self) {
+        self.limiter.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+// ============================================================================
 // WhaleClient & Structured Responses
 // ============================================================================
 
@@ -493,13 +692,20 @@ impl CircuitBreaker {
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
     pub base_url: String,
+    /// Fallback total timeout when no tier applies (kept for backward compatibility).
     pub timeout: Duration,
     pub connect_timeout: Duration,
+    /// Per-operation-class read/write/long timeouts.
+    pub tiers: TimeoutTiers,
     pub pool_max_idle_per_host: usize,
     pub max_attempts: usize,
     pub backoff_scale: f64,
     pub circuit_failure_threshold: u32,
     pub circuit_open_duration: Duration,
+    /// Dynamic backpressure window bounds (min, max in-flight) and target RPS.
+    pub backpressure_min: usize,
+    pub backpressure_max: usize,
+    pub backpressure_target_rps: f64,
     pub user_agent: String,
 }
 
@@ -517,15 +723,49 @@ impl Default for ClientConfig {
             .ok()
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(1.0);
+        let env_secs = |key: &str, default: f64| -> Duration {
+            Duration::from_secs_f64(
+                std::env::var(key)
+                    .ok()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(default)
+                    .max(0.5),
+            )
+        };
+        let tiers = TimeoutTiers {
+            connect: env_secs("WT_CONNECT_TIMEOUT", 10.0),
+            read: env_secs("WT_TIMEOUT_READ", timeout_secs.min(15.0)),
+            write: env_secs("WT_TIMEOUT_WRITE", timeout_secs),
+            long: env_secs("WT_TIMEOUT_LONG", timeout_secs * 2.0),
+        };
+        let bp_max = std::env::var("WT_BACKPRESSURE_MAX")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(64)
+            .max(1);
+        let bp_min = std::env::var("WT_BACKPRESSURE_MIN")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4)
+            .clamp(1, bp_max);
+        let bp_rps = std::env::var("WT_BACKPRESSURE_TARGET_RPS")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(200.0)
+            .max(0.0);
         Self {
             base_url,
             timeout: Duration::from_secs_f64(timeout_secs.max(0.5)),
-            connect_timeout: Duration::from_secs(10),
+            connect_timeout: tiers.connect,
+            tiers,
             pool_max_idle_per_host: 32,
             max_attempts: 4,
             backoff_scale: backoff_scale.max(0.0),
             circuit_failure_threshold: 5,
             circuit_open_duration: Duration::from_secs(18),
+            backpressure_min: bp_min,
+            backpressure_max: bp_max,
+            backpressure_target_rps: bp_rps,
             user_agent: format!("wt-protocol/{} (+whale-town)", env!("CARGO_PKG_VERSION")),
         }
     }
@@ -589,6 +829,7 @@ pub struct WhaleClient {
     config: Arc<ClientConfig>,
     live_base_url: Arc<RwLock<String>>,
     breaker: Arc<CircuitBreaker>,
+    limiter: Arc<BackpressureLimiter>,
 }
 
 impl fmt::Debug for WhaleClient {
@@ -626,12 +867,20 @@ impl WhaleClient {
             config.circuit_open_duration,
         ));
 
+        let limiter = Arc::new(BackpressureLimiter::new(
+            config.backpressure_min,
+            config.backpressure_max,
+            config.backpressure_target_rps,
+            Duration::from_secs(30),
+        ));
+
         let live_base_url = Arc::new(RwLock::new(config.base_url.clone()));
         Ok(Self {
             http,
             config: Arc::new(config),
             live_base_url,
             breaker,
+            limiter,
         })
     }
 
@@ -657,6 +906,11 @@ impl WhaleClient {
 
     pub fn reset_circuit(&self) {
         self.breaker.reset();
+    }
+
+    /// Shared latency-percentile backpressure limiter (dynamic in-flight cap).
+    pub fn backpressure(&self) -> &BackpressureLimiter {
+        &self.limiter
     }
 
     /// Compute jittered exponential backoff duration for `attempt` (`0`-indexed).
@@ -726,10 +980,15 @@ impl WhaleClient {
             format!("/{path}")
         };
         let url = format!("{}{}", self.live_base_url.read(), norm_path);
+        let op_class = OpClass::classify(&method, &norm_path);
+        let request_timeout = self.config.tiers.for_class(op_class);
 
         for attempt in 0..max_attempts {
             let tries = attempt + 1;
-            let mut req = self.http.request(method.clone(), &url);
+            let mut req = self
+                .http
+                .request(method.clone(), &url)
+                .timeout(request_timeout);
 
             if let Some(q) = query {
                 if !q.is_empty() {
@@ -756,7 +1015,17 @@ impl WhaleClient {
                 req = req.header(CONTENT_TYPE, "application/json").body("{}");
             }
 
-            match req.send().await {
+            let started = Instant::now();
+            let sent = {
+                let _slot = self.limiter.acquire().await;
+                let out = req.send().await;
+                if let Ok(ref r) = out {
+                    _slot.record(started.elapsed());
+                    let _ = r;
+                }
+                out
+            };
+            match sent {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let retry_hdr = resp
@@ -1211,5 +1480,82 @@ mod tests {
         cb.record_healthy();
         assert_eq!(cb.state(), CircuitState::Closed);
         assert!(cb.check_allow().is_ok());
+    }
+
+    #[test]
+    fn test_op_class_picks_tier_from_method_and_path() {
+        assert_eq!(OpClass::classify(&Method::GET, "/status"), OpClass::Read);
+        assert_eq!(OpClass::classify(&Method::POST, "/gather"), OpClass::Write);
+        assert_eq!(
+            OpClass::classify(&Method::POST, "/skills/exam_start"),
+            OpClass::Long
+        );
+        assert_eq!(
+            OpClass::classify(&Method::POST, "/merchant/exam_verify"),
+            OpClass::Long
+        );
+        let tiers = TimeoutTiers {
+            connect: Duration::from_secs(5),
+            read: Duration::from_secs(10),
+            write: Duration::from_secs(20),
+            long: Duration::from_secs(40),
+        };
+        assert_eq!(tiers.for_class(OpClass::Read), Duration::from_secs(10));
+        assert_eq!(tiers.for_class(OpClass::Write), Duration::from_secs(20));
+        assert_eq!(tiers.for_class(OpClass::Long), Duration::from_secs(40));
+    }
+
+    #[test]
+    fn test_latency_tracker_percentile_nearest_rank() {
+        let t = LatencyTracker::new(4);
+        assert!(t.percentile(0.95).is_none());
+        for ms in [10u64, 20, 30, 40, 50] {
+            t.record(Duration::from_millis(ms));
+        }
+        // Window capacity 4 keeps the newest samples: 20,30,40,50.
+        assert_eq!(t.len(), 4);
+        assert_eq!(t.percentile(0.5), Some(Duration::from_millis(30)));
+        assert_eq!(t.percentile(0.95), Some(Duration::from_millis(50)));
+        assert_eq!(t.percentile(1.0), Some(Duration::from_millis(50)));
+    }
+
+    #[tokio::test]
+    async fn test_backpressure_limit_derives_from_p95_latency() {
+        let lim = BackpressureLimiter::new(2, 16, 100.0, Duration::from_secs(30));
+        // No samples yet -> falls back to the static max.
+        assert_eq!(lim.current_limit(), 16);
+        {
+            let slot = lim.acquire().await;
+            slot.record(Duration::from_millis(20));
+        }
+        // 0.020s * 100 rps = 2 in-flight, clamped to [2, 16].
+        assert_eq!(lim.current_limit(), 2);
+        assert_eq!(lim.in_flight(), 0);
+        {
+            let slot = lim.acquire().await;
+            slot.record(Duration::from_millis(200));
+        }
+        // 0.200s * 100 rps = 20 -> clamped down to max 16.
+        assert_eq!(lim.current_limit(), 16);
+        // Idle expiry collapses back to max.
+        let idle = BackpressureLimiter::new(1, 8, 100.0, Duration::from_millis(0));
+        {
+            let slot = idle.acquire().await;
+            slot.record(Duration::from_millis(500));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+        assert_eq!(idle.current_limit(), 8);
+    }
+
+    #[tokio::test]
+    async fn test_backpressure_slot_released_on_drop() {
+        let lim = BackpressureLimiter::new(1, 1, 1000.0, Duration::from_secs(30));
+        let first = lim.acquire().await;
+        assert_eq!(lim.in_flight(), 1);
+        drop(first);
+        assert_eq!(lim.in_flight(), 0);
+        let second = lim.acquire().await;
+        assert_eq!(lim.in_flight(), 1);
+        drop(second);
     }
 }
