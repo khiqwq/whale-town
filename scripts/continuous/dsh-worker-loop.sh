@@ -333,9 +333,11 @@ while (( runs < MAX_RUNS )); do
     echo "$(date -Is) worker $WID run=$runs verdict=$verdict" >>"$LOG"
   fi
 
-  # 2) Mark consumed only when the run actually finished (timeout 124 = no);
+  # 2) Mark consumed only when the run actually finished (timeout 124 = no)
+  #    AND a model answered: a MISSING_CREDENTIAL exit is 0 but worked on
+  #    nothing, so committing would silently burn those insights.
   #    applied/rejected also close the matching taskboard rows.
-  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]] && (( no_model == 0 )); then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" \
       ${verdict:+--verdict "$verdict"} >>"$LOG" 2>&1 || true
   fi
