@@ -25,108 +25,96 @@ pub const EXPEDITION_VERBS: &[&str] = &[
     "arena_cancel",
 ];
 
+/// Farm-lane verbs, in farm order. `shop_verbs()` is the same list minus the
+/// farm-only entries, so a verb added here is added to both lanes at once.
+const FARM_VERBS: &[&str] = &[
+    "plant",
+    "harvest",
+    "chop",
+    "uproot",
+    "discover",
+    "propagate",
+    "cook",
+    "eat",
+    "withdraw",
+    "deposit",
+    "transfer",
+    "transfer_grid",
+    "gather",
+    "repair",
+    "fill",
+    "list",
+    "cancel_listing",
+    "bid",
+    "fulfill",
+    "craft",
+    "dismantle",
+    "discard",
+    "equip",
+    "unequip",
+    "item_repair",
+    "wreck_withdraw",
+    "npc_talk",
+    "reclaim",
+    "reclaim_cancel",
+    "warehouse_upgrade",
+    "build",
+    "landmark_config",
+    "art_create",
+    "art_rate",
+    "fashion_design",
+    "move",
+    "pay_tax",
+    "settings",
+    "grant",
+    "exchange",
+    "gather_start",
+    "gather_submit",
+    "gather_batch_start",
+    "gather_batch_submit",
+    "merchant_exam_start",
+    "merchant_exam_verify",
+    "skill_start",
+    "skill_submit",
+];
+
+/// Farm-only verbs: growing crops and tax/settings. The shop lane never got
+/// these, and shop never got any verb farm lacks.
+const FARM_ONLY_VERBS: &[&str] = &[
+    "plant",
+    "harvest",
+    "chop",
+    "uproot",
+    "discover",
+    "propagate",
+    "pay_tax",
+    "settings",
+];
+
+/// Tail shared by every lane template.
+const LANE_VERB_SUFFIX: &[&str] = &["wake", "sleep", "dm"];
+
+fn lane_verbs(extra: &[&str]) -> Vec<String> {
+    extra
+        .iter()
+        .chain(EXPEDITION_VERBS)
+        .chain(LANE_VERB_SUFFIX)
+        .map(|s| s.to_string())
+        .collect()
+}
+
 pub fn farm_verbs() -> Vec<String> {
-    let mut v: Vec<&str> = vec![
-        "plant",
-        "harvest",
-        "chop",
-        "uproot",
-        "discover",
-        "propagate",
-        "cook",
-        "eat",
-        "withdraw",
-        "deposit",
-        "transfer",
-        "transfer_grid",
-        "gather",
-        "repair",
-        "fill",
-        "list",
-        "cancel_listing",
-        "bid",
-        "fulfill",
-        "craft",
-        "dismantle",
-        "discard",
-        "equip",
-        "unequip",
-        "item_repair",
-        "wreck_withdraw",
-        "npc_talk",
-        "reclaim",
-        "reclaim_cancel",
-        "warehouse_upgrade",
-        "build",
-        "landmark_config",
-        "art_create",
-        "art_rate",
-        "fashion_design",
-        "move",
-        "pay_tax",
-        "settings",
-        "grant",
-        "exchange",
-        "gather_start",
-        "gather_submit",
-        "gather_batch_start",
-        "gather_batch_submit",
-        "merchant_exam_start",
-        "merchant_exam_verify",
-        "skill_start",
-        "skill_submit",
-    ];
-    v.extend_from_slice(EXPEDITION_VERBS);
-    v.extend_from_slice(&["wake", "sleep", "dm"]);
-    v.into_iter().map(str::to_string).collect()
+    lane_verbs(FARM_VERBS)
 }
 
 pub fn shop_verbs() -> Vec<String> {
-    let mut v: Vec<&str> = vec![
-        "fill",
-        "list",
-        "cancel_listing",
-        "bid",
-        "fulfill",
-        "move",
-        "eat",
-        "cook",
-        "withdraw",
-        "deposit",
-        "repair",
-        "craft",
-        "dismantle",
-        "discard",
-        "transfer",
-        "transfer_grid",
-        "gather",
-        "equip",
-        "unequip",
-        "item_repair",
-        "wreck_withdraw",
-        "npc_talk",
-        "reclaim",
-        "reclaim_cancel",
-        "warehouse_upgrade",
-        "build",
-        "landmark_config",
-        "art_create",
-        "art_rate",
-        "fashion_design",
-        "grant",
-        "exchange",
-        "gather_start",
-        "gather_submit",
-        "gather_batch_start",
-        "gather_batch_submit",
-        "merchant_exam_start",
-        "merchant_exam_verify",
-        "skill_start",
-        "skill_submit",
-    ];
-    v.extend_from_slice(EXPEDITION_VERBS);
-    v.extend_from_slice(&["wake", "sleep", "dm"]);
-    v.into_iter().map(str::to_string).collect()
+    // Farm order minus the farm-only verbs, so the two lists cannot drift.
+    let shop: Vec<&str> = FARM_VERBS
+        .iter()
+        .copied()
+        .filter(|v| !FARM_ONLY_VERBS.contains(v))
+        .collect();
+    lane_verbs(&shop)
 }
 
 pub fn dip_verbs() -> Vec<String> {
@@ -913,4 +901,28 @@ pub fn org_map(cfg: &Value) -> Map<String, Value> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod verb_tests {
+    use super::*;
+
+    #[test]
+    fn shop_verbs_are_farm_verbs_minus_farm_only() {
+        let farm = farm_verbs();
+        let shop = shop_verbs();
+        let expected: Vec<String> = farm
+            .iter()
+            .filter(|v| !FARM_ONLY_VERBS.contains(&v.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(shop, expected);
+        for v in FARM_ONLY_VERBS {
+            assert!(!shop.iter().any(|s| s == v), "shop must not have {v}");
+        }
+        for v in &shop {
+            assert!(farm.contains(v), "shop verb {v} is missing from farm");
+        }
+        assert!(shop.contains(&"dm".to_string()));
+    }
 }
