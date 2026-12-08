@@ -70,28 +70,41 @@ _raw_target = _env_float("RPM_TARGET", 5000.0)
 TARGET_RPM = max(
     1.0, min(_raw_target if _raw_target > 0 else 5000.0, MAX_TARGET_RPM)
 )
-STATS_PATH = os.environ.get(
-    "RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json"
-)
-INSIGHTS_PATH = os.environ.get(
-    "RPM_INSIGHTS_PATH", "/workspace/whale-town/.runtime/rpm-insights.json"
-)
 ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
-RESPONSES_PATH = os.environ.get(
+
+
+def _path_env(name: str, default: str) -> str:
+    """Env path override; an empty value means "use the default".
+
+    ``os.environ.get`` would return "" for an exported-but-empty variable and
+    silently disable the writer, so every path goes through this helper.
+    """
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+# Stats and insights must follow ROOT like every other path below.  They used
+# to be hardcoded to /workspace/whale-town, so a run under another root (a
+# worktree, a relocated install, a test tmpdir) wrote them into the *wrong*
+# tree: the consumer read an empty insights file, claimed nothing, and every
+# worker idled while the hammer kept producing answers (答完即丢).
+STATS_PATH = _path_env(
+    "RPM_STATS_PATH", os.path.join(ROOT, ".runtime", "rpm-stats.json")
+)
+INSIGHTS_PATH = _path_env(
+    "RPM_INSIGHTS_PATH", os.path.join(ROOT, ".runtime", "rpm-insights.json")
+)
+RESPONSES_PATH = _path_env(
     "RPM_RESPONSES_PATH", os.path.join(ROOT, "state", "rpm", "responses.jsonl")
 )
-FOCUS_PATH = os.environ.get(
-    "RPM_FOCUS_PATH", os.path.join(ROOT, ".runtime", "dsh-focus.md")
-)
-PAUSED_FILE = os.environ.get(
-    "RPM_PAUSED_FILE", os.path.join(ROOT, ".runtime", "RPM_PAUSED")
-)
+FOCUS_PATH = _path_env("RPM_FOCUS_PATH", os.path.join(ROOT, ".runtime", "dsh-focus.md"))
+PAUSED_FILE = _path_env("RPM_PAUSED_FILE", os.path.join(ROOT, ".runtime", "RPM_PAUSED"))
 PAUSED_POLL_SEC = 5.0
 # Reviewed work queue: one JSONL row per *unique* usable answer.  It is the
 # only consumer of RPM output -- taskboard.py picks rows up and rpm-consumer.py
 # hands them to exactly one dsh worker.  An answer that never lands here is
 # "答完即丢" by definition.
-ADVISORIES_PATH = os.environ.get(
+ADVISORIES_PATH = _path_env(
     "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
 )
 ADVISORIES_MAX_BYTES = max(
@@ -2643,6 +2656,35 @@ def selftest() -> int:
         assert SLOT_FLOOR_SEC > 0
         assert FALLBACK_MAX_TOKENS > MAX_TOKENS
         print("PASS scheduler clamps")
+
+        # Path coherence: every default output path must follow WHALE_ROOT.
+        # A hardcoded STATS_PATH/INSIGHTS_PATH under the real tree made the
+        # consumer read an empty insights file under another root, so workers
+        # claimed nothing while the hammer kept producing answers.
+        import subprocess
+        probe = (
+            "import importlib.util,sys\n"
+            "spec=importlib.util.spec_from_file_location('h',sys.argv[1])\n"
+            "m=importlib.util.module_from_spec(spec);sys.modules['h']=m\n"
+            "spec.loader.exec_module(m)\n"
+            "print('|'.join([m.STATS_PATH,m.INSIGHTS_PATH,m.RESPONSES_PATH,"
+            "m.ADVISORIES_PATH,m.FOCUS_PATH,m.PLAYBOOK_PATH]))\n"
+        )
+        root = os.path.join(tempfile.gettempdir(), "rpm-root-probe")
+        out = subprocess.run(
+            [sys.executable, "-c", probe, os.path.abspath(__file__)],
+            env={**os.environ, "WHALE_ROOT": root, "RPM_STATS_PATH": "",
+                 "RPM_INSIGHTS_PATH": "", "RPM_RESPONSES_PATH": "",
+                 "RPM_ADVISORIES_PATH": "", "RPM_FOCUS_PATH": "",
+                 "RPM_PLAYBOOK_PATH": ""},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert out.returncode == 0, out.stderr[-500:]
+        paths = out.stdout.strip().split("|")
+        assert len(paths) == 6, paths
+        for path in paths:
+            assert path.startswith(root + os.sep), (path, root)
+        print("PASS output paths follow WHALE_ROOT")
         print("SELFTEST OK")
         return 0
     except Exception as exc:  # noqa: BLE001
