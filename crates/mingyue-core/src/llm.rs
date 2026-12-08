@@ -136,6 +136,46 @@ fn escalation_messages(messages: &[Value], prefill: Option<&str>) -> Vec<Value> 
     out
 }
 
+/// 瞬时错误的最大重试次数（共 `1 + N` 次请求）。
+pub const MAX_TRANSIENT_RETRIES: usize = 2;
+
+/// 一次失败请求的重试分类：只有 [`Retryable::Transient`] 值得退避重发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Retryable {
+    /// 429 / 5xx：网关过载或瞬时故障。
+    Transient,
+    /// 400 / 422 且错误信息指向 `reasoning_effort`：去掉该字段重发。
+    EffortRejected,
+    /// 其余业务 4xx（鉴权、参数、额度等）：重发只会烧掉额度，必须立即返回。
+    Fatal,
+}
+
+/// 显式分类 HTTP 状态码；不依赖 `?` 向上冒泡，避免把致命错误也拖进重试循环。
+pub fn classify_retry(status: u16) -> Retryable {
+    match status {
+        429 | 500 | 502 | 503 | 504 | 529 => Retryable::Transient,
+        400 | 422 => Retryable::EffortRejected,
+        _ => Retryable::Fatal,
+    }
+}
+
+/// 解析 `Retry-After`（秒或 HTTP-date 暂不支持的数值形式），非法值视为缺失。
+fn retry_after_secs(headers: &HeaderMap) -> Option<f64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|s| s.is_finite() && *s >= 0.0)
+}
+
+/// 指数退避：`1s, 2s, 4s…`（封顶 8s）；服务端给出 `Retry-After` 时优先，同样封顶 30s。
+pub fn retry_backoff(attempt: usize, retry_after: Option<f64>) -> Duration {
+    if let Some(ra) = retry_after {
+        return Duration::from_secs_f64(ra.min(30.0));
+    }
+    Duration::from_secs(1u64 << attempt.min(3))
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
@@ -286,11 +326,11 @@ impl LlmClient {
             body["tool_choice"] = json!(tool_choice.unwrap_or("auto"));
         }
 
-        let eff = effort_override.or(self.effort.as_deref());
-        if let Some(e) = eff {
-            if !self.effort_unsupported.load(Ordering::Acquire) {
-                body["reasoning_effort"] = json!(e);
-            }
+        // 缺省 effort 会被网关当作 thinking 并吃光 `max_tokens`（finish_reason=length、正文为空），
+        // 所以没显式配置时也必须发 `none`；只有网关明确拒收 `reasoning_effort` 时才省略该字段。
+        let eff = effort_override.or(self.effort.as_deref()).unwrap_or(EFFORT_NONE);
+        if !self.effort_unsupported.load(Ordering::Acquire) {
+            body["reasoning_effort"] = json!(eff);
         }
 
         let url = format!("{}/chat/completions", self.base_url);
@@ -314,6 +354,7 @@ impl LlmClient {
             match req.json(&body).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let resp_headers = resp.headers().clone();
                     let raw = resp.text().await.unwrap_or_default();
                     if (200..300).contains(&status) {
                         let out: Value = serde_json::from_str(&raw)
@@ -434,28 +475,36 @@ impl LlmClient {
 
                     let clipped: String = raw.chars().take(400).collect();
                     let last = format!("HTTP {status} {clipped}");
-                    if matches!(status, 400 | 422)
-                        && body.get("reasoning_effort").is_some()
-                        && raw.to_ascii_lowercase().contains("reasoning")
-                    {
-                        if let Some(bo) = body.as_object_mut() {
-                            bo.remove("reasoning_effort");
+                    match classify_retry(status) {
+                        // 网关拒收 `reasoning_effort`：去掉该字段（不退化成 thinking 之外的任何东西）后重发一次。
+                        Retryable::EffortRejected
+                            if body.get("reasoning_effort").is_some()
+                                && raw.to_ascii_lowercase().contains("reasoning") =>
+                        {
+                            if let Some(bo) = body.as_object_mut() {
+                                bo.remove("reasoning_effort");
+                            }
+                            self.effort_unsupported.store(true, Ordering::Release);
+                            continue;
                         }
-                        self.effort_unsupported.store(true, Ordering::Release);
-                        continue;
+                        // 可重试的瞬时错误：指数退避（1s, 2s），`Retry-After` 优先。
+                        Retryable::Transient if attempt < MAX_TRANSIENT_RETRIES => {
+                            let hint = retry_after_secs(&resp_headers);
+                            let delay = retry_backoff(attempt, hint);
+                            attempt += 1;
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        // 其余（含退避耗尽）立即返回，绝不对业务 4xx 空转。
+                        _ => return Err(LlmError(last)),
                     }
-                    if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_secs((3 * attempt) as u64)).await;
-                        continue;
-                    }
-                    return Err(LlmError(last));
                 }
                 Err(e) => {
                     let last = e.to_string();
-                    if attempt < 2 {
+                    if attempt < MAX_TRANSIENT_RETRIES {
+                        let delay = retry_backoff(attempt, None);
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_secs((3 * attempt) as u64)).await;
+                        tokio::time::sleep(delay).await;
                         continue;
                     }
                     return Err(LlmError(last));
@@ -795,6 +844,149 @@ mod tests {
         let err = c.chat(&msgs(), &[], None, None, None).await.unwrap_err();
         assert!(err.0.contains("截断"), "错误需说明截断: {}", err.0);
         assert_eq!(mock.hits(), 1, "截断的工具调用不重试、不返回");
+    }
+
+    /// 按顺序返回 `(status, body, retry_after)` 的裸 HTTP mock，用于验证状态码分类与退避。
+    async fn raw_mock(script: Vec<(u16, &'static str, Option<&'static str>)>) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_bg = hits_bg.clone();
+                let script = script.clone();
+                tokio::spawn(async move {
+                    let mut sock = sock;
+                    let (rd, mut wr) = sock.split();
+                    let mut rd = BufReader::new(rd);
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if rd.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let t = line.trim_end().to_string();
+                        if t.is_empty() {
+                            break;
+                        }
+                        if let Some(v) = t.to_ascii_lowercase().strip_prefix("content-length:") {
+                            content_len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut buf = vec![0u8; content_len];
+                    if content_len > 0 && rd.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                    let (status, body, retry_after) = script
+                        .get(n)
+                        .or_else(|| script.last())
+                        .cloned()
+                        .unwrap_or((500, "{}", None));
+                    let ra = retry_after
+                        .map(|v| format!("retry-after: {v}\r\n"))
+                        .unwrap_or_default();
+                    let out = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{ra}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = wr.write_all(out.as_bytes()).await;
+                    let _ = wr.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    fn client_at(base_url: &str) -> LlmClient {
+        LlmClient::from_config(&json!({
+            "base_url": base_url,
+            "api_key": "sk-test",
+            "model": "deepseek-chat",
+            "max_tokens": 100,
+            "timeout_sec": 20,
+        }))
+    }
+
+    #[test]
+    fn retry_classification_and_backoff_are_explicit() {
+        for s in [429u16, 500, 502, 503, 504, 529] {
+            assert_eq!(classify_retry(s), Retryable::Transient, "{s}");
+        }
+        for s in [400u16, 422] {
+            assert_eq!(classify_retry(s), Retryable::EffortRejected, "{s}");
+        }
+        // 鉴权 / 参数 / 额度类业务错误绝不能被重试。
+        for s in [401u16, 403, 404, 405, 409, 413, 451] {
+            assert_eq!(classify_retry(s), Retryable::Fatal, "{s}");
+        }
+        assert_eq!(retry_backoff(0, None), Duration::from_secs(1));
+        assert_eq!(retry_backoff(1, None), Duration::from_secs(2));
+        assert_eq!(retry_backoff(2, None), Duration::from_secs(4));
+        assert_eq!(retry_backoff(9, None), Duration::from_secs(8), "封顶 8s");
+        assert_eq!(retry_backoff(0, Some(7.0)), Duration::from_secs(7), "Retry-After 优先");
+        assert_eq!(retry_backoff(0, Some(120.0)), Duration::from_secs(30), "Retry-After 封顶 30s");
+    }
+
+    #[tokio::test]
+    async fn missing_effort_still_sends_none() {
+        // 配置里没有 reasoning_effort 时也必须显式发 `none`，否则网关按 thinking 烧光预算。
+        let mock = MockLlm::start(vec![completion(Some("ok"), None, "stop", None)]).await;
+        let cfg = json!({
+            "base_url": mock.base_url,
+            "api_key": "sk-test",
+            "model": "deepseek-chat",
+            "max_tokens": 100,
+        });
+        let c = LlmClient::from_config(&cfg);
+        c.chat(&msgs(), &[], None, None, None).await.unwrap();
+        let cap = mock.captured().await;
+        assert_eq!(cap[0].body["reasoning_effort"], json!(EFFORT_NONE));
+    }
+
+    #[tokio::test]
+    async fn transient_error_retries_then_succeeds() {
+        let (base, hits) = raw_mock(vec![
+            (503, r#"{"error":{"message":"overloaded"}}"#, None),
+            (429, r#"{"error":{"message":"slow down"}}"#, Some("0")),
+            (200, r#"{"choices":[{"index":0,"message":{"role":"assistant","content":"好了"},"finish_reason":"stop"}]}"#, None),
+        ])
+        .await;
+        let c = client_at(&base);
+        let (msg, _) = c.chat(&msgs(), &[], None, None, None).await.unwrap();
+        assert_eq!(msg.get("content").and_then(Value::as_str), Some("好了"));
+        assert_eq!(hits.load(Ordering::SeqCst), 3, "503/429 必须退避重试");
+    }
+
+    #[tokio::test]
+    async fn transient_error_gives_up_after_budget() {
+        let (base, hits) = raw_mock(vec![(500, r#"{"error":{"message":"boom"}}"#, None)]).await;
+        let c = client_at(&base);
+        let err = c.chat(&msgs(), &[], None, None, None).await.unwrap_err();
+        assert!(err.0.contains("500"), "错误需带状态码: {}", err.0);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1 + MAX_TRANSIENT_RETRIES,
+            "瞬时错误只重试 MAX_TRANSIENT_RETRIES 次"
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_business_error_returns_immediately() {
+        let (base, hits) = raw_mock(vec![(401, r#"{"error":{"message":"bad key"}}"#, None)]).await;
+        let c = client_at(&base);
+        let err = c.chat(&msgs(), &[], None, None, None).await.unwrap_err();
+        assert!(err.0.contains("401"), "{}", err.0);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "401 不得重试（只会白烧额度）");
+
+        let (base2, hits2) = raw_mock(vec![(403, r#"{"error":{"message":"forbidden"}}"#, None)]).await;
+        let c2 = client_at(&base2);
+        assert!(c2.chat(&msgs(), &[], None, None, None).await.is_err());
+        assert_eq!(hits2.load(Ordering::SeqCst), 1, "403 不得重试");
     }
 
     #[tokio::test]

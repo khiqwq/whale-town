@@ -1257,3 +1257,69 @@ async fn test_oobe_config_hot_reload_secret_masking_vault_and_backup() {
 
     app.shutdown();
 }
+
+#[tokio::test]
+async fn empty_request_body_post_returns_400() {
+    let tmp = TempTestDir::new("empty_body");
+    let srv = boot_demo_server(&tmp.path, None, None).await;
+    let base = srv.url().trim_end_matches('/').to_string();
+    let mcp_url = srv.mcp_url().to_string();
+    let token = srv.app().mcp.token().to_string();
+    let http = raw_http_client();
+
+    // 1. `POST /mcp` with an EMPTY body + valid Bearer token -> `400` JSON-RPC `-32700 Parse error`
+    //    (`check_mcp_access` runs first, so auth must be satisfied for the body parse to be reached)
+    let r_mcp_empty = http
+        .post(&mcp_url)
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Content-Type", "application/json")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_empty.status().as_u16(), 400);
+    let mcp_err: Value = r_mcp_empty.json().await.unwrap();
+    assert_eq!(mcp_err["jsonrpc"], json!("2.0"));
+    assert_eq!(mcp_err["id"], Value::Null);
+    assert_eq!(mcp_err["error"]["code"], json!(-32700));
+    assert_eq!(mcp_err["error"]["message"], json!("Parse error"));
+
+    // 1b. Unauthenticated empty `POST /mcp` -> `403` (loopback viewer is admin, but no token)
+    let r_mcp_empty_noauth = http
+        .post(&mcp_url)
+        .header("Content-Type", "application/json")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mcp_empty_noauth.status().as_u16(), 401);
+
+    // 2. `POST /team/control` with an EMPTY body -> coerced to `{}` -> `200 {"ok": false, ...}`
+    let r_ctrl_empty = http
+        .post(format!("{base}/team/control"))
+        .header("X-Mingyue", "1")
+        .header("Content-Type", "application/json")
+        .body("")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ctrl_empty.status().as_u16(), 200);
+    let ctrl_empty: Value = r_ctrl_empty.json().await.unwrap();
+    assert_eq!(ctrl_empty["ok"], json!(false));
+    assert_eq!(ctrl_empty["error"], json!("未知操作 "));
+
+    // 3. `POST /team/control` with NON-EMPTY but INVALID JSON -> `400 {"error": "bad json"}`
+    let r_ctrl_bad = http
+        .post(format!("{base}/team/control"))
+        .header("X-Mingyue", "1")
+        .header("Content-Type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ctrl_bad.status().as_u16(), 400);
+    let ctrl_bad: Value = r_ctrl_bad.json().await.unwrap();
+    assert_eq!(ctrl_bad["error"], json!("bad json"));
+
+    srv.shutdown().await;
+}
