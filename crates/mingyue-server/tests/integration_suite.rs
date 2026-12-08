@@ -746,15 +746,9 @@ async fn test_mcp_full_lifecycle_instant_wait_and_hot_restart_lease_recovery() {
 
     // A crafted `wo_id` must never escape `state/wo/done` and read arbitrary JSON files
     // (e.g. `../../outside_receipt_probe` -> `state/outside_receipt_probe.json`).
-    let probe_path = tmp
-        .path
-        .join("state")
-        .join("outside_receipt_probe.json");
+    let probe_path = tmp.path.join("state").join("outside_receipt_probe.json");
     fs::write(&probe_path, r#"{"secret_probe": true}"#).unwrap();
-    assert!(srv1
-        .app()
-        .receipt("../../outside_receipt_probe")
-        .is_none());
+    assert!(srv1.app().receipt("../../outside_receipt_probe").is_none());
     let probe_json: Value = http
         .get(format!(
             "{base1}/team/receipt/..%2F..%2Foutside_receipt_probe"
