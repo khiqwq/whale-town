@@ -100,19 +100,11 @@ impl LlmClient {
             .and_then(|o| o.get("max_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(8000);
-        // Non-thinking by default. CodeFlow (and most OpenAI-compatible
-        // reasoning routes) treat an *omitted* `reasoning_effort` as "think
-        // first": the model burns the whole max_tokens budget on hidden
-        // reasoning and returns empty content with finish_reason=length — a
-        // wasted call. Only an explicit value other than "default"/"" overrides
-        // that, so an unset config can never silently fall into thinking mode.
-        let effort = Some(
-            obj.and_then(|o| o.get("reasoning_effort"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
-                .unwrap_or("none")
-                .to_string(),
-        );
+        let effort = obj
+            .and_then(|o| o.get("reasoning_effort"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let timeout_sec = obj
             .and_then(|o| o.get("timeout_sec"))
             .and_then(Value::as_f64)
