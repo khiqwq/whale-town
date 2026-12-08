@@ -268,6 +268,27 @@ def main(argv: list[str]) -> int:
     pending.sort(key=lambda row: -int(row.get("ts") or 0))
     overflow = max(0, len(pending) - MAX_ITEMS)
     pending = pending[:MAX_ITEMS]
+    # Work the queue off: a row whose answer a worker committed
+    # (rpm-consumer.py --commit -> consumed.json ``ts_consumed``) is done, not
+    # pending, so it stops being re-injected into every dsh prompt.  Only
+    # ``ts_consumed`` counts -- ``ts_worked`` means "handed out", not "finished".
+    # Rows already in ``done`` are left untouched.
+    consumed = load_consumed_keys()
+    completed = 0
+    if consumed:
+        still_pending = []
+        for row in pending:
+            item_id = row.get("id")
+            if item_id in consumed:
+                # max() keeps a ts from a future-dated row instead of moving
+                # completion backwards in time.
+                done[item_id] = max(int(row.get("ts") or 0), now)
+                completed += 1
+            else:
+                still_pending.append(row)
+        pending = still_pending
+    # ``known`` (pending ids | done) was captured above, so a completed id is
+    # now in ``done`` and the scan below can never re-queue it.
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
     # A zero queue is only healthy when the source files exist: with no
@@ -289,6 +310,7 @@ def main(argv: list[str]) -> int:
                     "skipped_synthetic": skipped_synthetic,
                     "expired": expired,
                     "overflow": overflow,
+                    "completed": completed,
                     "pending": len(pending),
                     "sources": sources,
                     "sources_present": sources_present,
@@ -300,7 +322,7 @@ def main(argv: list[str]) -> int:
         print(
             f"taskboard: +{added} pending={len(pending)} sources={len(sources)} "
             f"skipped_synthetic={skipped_synthetic} expired={expired} "
-            f"overflow={overflow}"
+            f"overflow={overflow} completed={completed}"
         )
     return 0
 

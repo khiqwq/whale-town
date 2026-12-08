@@ -444,11 +444,26 @@ while (( runs < MAX_RUNS )); do
   #    A consult section is one-shot either way: reusing it would spend a run
   #    on an answer this worker already acted on.  A run that answered NO-WORK
   #    committed nothing, so it must not be recorded as worked either.
-  if [[ "$rc" -ne 124 && -n "$KEYS" ]] && ! printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+  NO_WORK=0
+  if printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then NO_WORK=1; fi
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]] && (( NO_WORK == 0 )); then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
   fi
+  # 3) An unproductive run (insight rejected as NO-WORK, or the run failed) leaves
+  #    the claim held for RPM_DISPATCH_HOLD_SEC (600s).  Without a matching idle
+  #    the loop immediately re-selects an *empty* section, sleeps SLEEP_SEC (60)
+  #    and burns a dsh start on nothing: the 60s-spin seen in the worker logs.
+  if (( NO_WORK == 1 )); then
+    HOLD_SEC="${RPM_DISPATCH_HOLD_SEC:-600}"
+    [[ "$HOLD_SEC" =~ ^[0-9]+$ ]] || HOLD_SEC=600
+    (( HOLD_SEC > SLEEP_SEC )) || HOLD_SEC=$SLEEP_SEC
+    echo "$(date -Is) worker $WID run=$runs answered NO-WORK; idle ${HOLD_SEC}s (claim held, no re-select)" >>"$LOG"
+    sleep "$HOLD_SEC"
+  elif [[ "$rc" -eq 124 ]]; then
+    echo "$(date -Is) worker $WID run=$runs timed out; claim released for re-dispatch" >>"$LOG"
+  fi
   if (( FROM_CONSULT )); then
-    if [[ "$rc" -eq 0 ]] && printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+    if [[ "$rc" -eq 0 ]] && (( NO_WORK == 1 )); then
       CONSULT_PARKED=$(( CONSULT_PARKED + 1 ))
       echo "$(date -Is) worker $WID consult answered NO-WORK; park ${CONSULT_BACKOFF_SEC}s after $CONSULT_PARKED empty consult(s)" >>"$LOG"
     else

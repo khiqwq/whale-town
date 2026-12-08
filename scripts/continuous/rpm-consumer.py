@@ -582,12 +582,17 @@ def mark_dispatched(wid: str, keys: list[str], now: int) -> None:
             elif int(entry.get("ts_consumed") or 0) <= 0:
                 entry["ts_worked"] = now
                 changed = True
+        # One write for the whole dispatch, under the lock: every key is
+        # applied before the file is touched.
         if changed:
             write_consumed(entries)
 
 
 def cmd_commit(wid: str, keys: list[str]) -> int:
     keys = [k.strip() for k in keys if k and k.strip()]
+    if not keys:
+        log(f"commit wid={wid}: no keys, nothing written")
+        return 0
     now = int(time.time())
     with ConsumedLock():
         entries = load_consumed()
@@ -613,6 +618,11 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
                 entry["cycles"] = int(entry.get("cycles") or 0) + 1
                 entry.setdefault("ts_first_seen", now)
                 n_upd += 1
+        if not (n_new or n_upd):
+            # Every key was malformed after sanitizing: leave the file alone
+            # instead of rewriting it with an unchanged entry set.
+            log(f"commit wid={wid}: nothing valid to commit, nothing written")
+            return 0
         write_consumed(entries)
     log(f"commit wid={wid} new={n_new} updated={n_upd} total={len(entries)}")
     return 0
