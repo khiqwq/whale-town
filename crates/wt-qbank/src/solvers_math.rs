@@ -972,11 +972,13 @@ fn solve_two_sets(body: &str) -> Option<String> {
     // Pattern 1: `18 人经营鲸木料，21 人经营船帆布`
     // Pattern 2: `会开车的有25人，会电脑的有30人` / `远航南洋的本地船长共有18人，...北上天津卫的本地船长共有12人`
     let set_re1 = Regex::new(
-        r"(\d+)\s*(?:人|名|家|户)(?:经营|会|参加|选修|去过|喜爱)([\u{4e00}-\u{9fff}A-Za-z]{1,8})",
+        r"(\d+)\s*(?:人|名|家|户)(?:经营|使用|会|参加|选修|去过|喜爱)([\u{4e00}-\u{9fff}A-Za-z]{1,8})",
     )
     .unwrap();
+    // The name capture is non-greedy so `使用甲软件的有52人` yields `甲软件`,
+    // not `甲软件的`; the optional `的...` group then consumes the linker.
     let set_re2 = Regex::new(
-        r"(?:经营|会|参加|选修|远航|北上|去过|喜爱)([\u{4e00}-\u{9fff}A-Za-z]{1,8})(?:的[^0-9，。\n]{0,8}?)?(?:共有|有)\s*(\d+)\s*(?:人|名|家|户)",
+        r"(?:经营|使用|会|参加|选修|远航|北上|去过|喜爱)([\u{4e00}-\u{9fff}A-Za-z]{1,8}?)(?:的[^0-9，。\n]{0,8}?)?(?:共有|有)\s*(\d+)\s*(?:人|名|家|户)",
     )
     .unwrap();
 
@@ -1027,9 +1029,12 @@ fn solve_two_sets(body: &str) -> Option<String> {
     }
 
     // Total population (optional when asking union from |A|, |B|, |A∩B|)
-    let tot_re =
-        Regex::new(r"(?:商会有|共有|单位有|班有|全班|总共有?)\s*(\d+)\s*(?:名|位|个|人|家|户)")
-            .unwrap();
+    // Survey-style prompts phrase the population as `共访问了80名用户` or
+    // `调查了 80 人` rather than `共有 80 人`.
+    let tot_re = Regex::new(
+        r"(?:商会有|共有|单位有|班有|全班|总共有?|访问了?|调查了?|统计了?|采访了?|询问了?)\s*(\d+)\s*(?:名|位|个|人|家|户)",
+    )
+    .unwrap();
     let total = tot_re
         .captures(body)
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok());

@@ -398,6 +398,21 @@ mod tests {
     }
 
     #[test]
+    fn test_6c_incl_excl_survey_usage_wording() {
+        // Live `state/exams` wording: the set verb is `使用`, and the population
+        // is introduced with `共访问了80名用户` instead of `共有 80 人`.
+        // union = 80 - 6 = 74; both = 52 + 46 - 74 = 24; only A = 52 - 24 = 28.
+        let prompt = "某市场调研共访问了80名用户。统计显示，使用甲软件的有52人，使用乙软件的有46人，这两款软件都不使用的有6人。请问只使用甲软件而不使用乙软件的用户有多少人？只需回答阿拉伯数字。";
+        assert_eq!(solve_incl_excl(prompt).as_deref(), Some("28"));
+        assert_eq!(solve(prompt).as_deref(), Some("28"));
+
+        // Count-before-verb variant must keep working too.
+        let variant = "共调查了 50 名用户，其中 30 人使用甲软件，25 人使用乙软件，5 人两种都不使用。请问只使用甲软件而不使用乙软件的有多少人？";
+        // union = 45; both = 30 + 25 - 45 = 10; only A = 30 - 10 = 20.
+        assert_eq!(solve_incl_excl(variant).as_deref(), Some("20"));
+    }
+
+    #[test]
     fn test_6b_incl_excl_clerical_note_multibyte_prefix_does_not_panic() {
         // The 24-byte lookback before `误将一位` used to slice through a CJK
         // code point when ASCII and Chinese text were mixed in the prefix.
