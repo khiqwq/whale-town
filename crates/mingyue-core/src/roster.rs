@@ -248,9 +248,17 @@ impl Resident {
     pub fn active_intent(&self, now: f64) -> Option<Value> {
         let intent = self.intent.as_ref()?;
         let txt = intent.get("text").and_then(Value::as_str).unwrap_or("");
-        let ttl = if ["摘果", "屯果", "储备粮", "果园值守", "攒路费", "补路费", "跑商"]
-            .iter()
-            .any(|k| txt.contains(k))
+        let ttl = if [
+            "摘果",
+            "屯果",
+            "储备粮",
+            "果园值守",
+            "攒路费",
+            "补路费",
+            "跑商",
+        ]
+        .iter()
+        .any(|k| txt.contains(k))
         {
             86400.0
         } else {
@@ -369,13 +377,22 @@ impl Resident {
         if let Some(v) = sn.get("max_weight").and_then(Value::as_i64) {
             self.max_weight = Some(v);
         }
-        if let Some(inv) = sn.get("inv").and_then(|x| serde_json::from_value(x.clone()).ok()) {
+        if let Some(inv) = sn
+            .get("inv")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+        {
             self.inv = inv;
         }
-        if let Some(goods) = sn.get("goods").and_then(|x| serde_json::from_value(x.clone()).ok()) {
+        if let Some(goods) = sn
+            .get("goods")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+        {
             self.goods = goods;
         }
-        if let Some(skills) = sn.get("skills").and_then(|x| serde_json::from_value(x.clone()).ok()) {
+        if let Some(skills) = sn
+            .get("skills")
+            .and_then(|x| serde_json::from_value(x.clone()).ok())
+        {
             self.skills = skills;
         }
         if let Some(arr) = sn.get("grids").and_then(Value::as_array) {
@@ -450,12 +467,7 @@ pub struct Roster {
 }
 
 impl Roster {
-    pub fn new(
-        cfg: Value,
-        slugs: &[String],
-        state_dir: &Path,
-        dirty: Arc<DirtyTracker>,
-    ) -> Self {
+    pub fn new(cfg: Value, slugs: &[String], state_dir: &Path, dirty: Arc<DirtyTracker>) -> Self {
         let assignments_file = state_dir.join("assignments.json");
         let agents_file = state_dir.join("agents.json");
         let snap_file = state_dir.join("roster_snapshots.json");
@@ -549,7 +561,11 @@ impl Roster {
             }
             let mut r_obj = Resident::new(s.clone(), assigned);
             if let Some(it) = saved_intents.get(s) {
-                if it.get("text").and_then(Value::as_str).map_or(false, |t| !t.is_empty()) {
+                if it
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map_or(false, |t| !t.is_empty())
+                {
                     r_obj.intent = Some(it.clone());
                 }
             }
@@ -689,7 +705,11 @@ impl Roster {
         let mut intents = Map::new();
         for (s, r) in &g.res {
             if let Some(ref it) = r.intent {
-                if it.get("text").and_then(Value::as_str).map_or(false, |t| !t.is_empty()) {
+                if it
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map_or(false, |t| !t.is_empty())
+                {
                     intents.insert(s.clone(), it.clone());
                 }
             }
@@ -785,10 +805,7 @@ impl Roster {
         } else {
             cleaned.chars().take(10).collect()
         };
-        let lid = format!(
-            "{base_prefix}{:05}",
-            (now_sec() as u64) % 100_000
-        );
+        let lid = format!("{base_prefix}{:05}", (now_sec() as u64) % 100_000);
         let disp_name: String = name.chars().take(12).collect();
         let persona_clip: String = persona.chars().take(800).collect();
         let duty_clip: String = duty.chars().take(400).collect();
@@ -831,7 +848,11 @@ impl Roster {
         lid
     }
 
-    pub fn update_agent(&self, lid: &str, fields: &Map<String, Value>) -> Result<Map<String, Value>, String> {
+    pub fn update_agent(
+        &self,
+        lid: &str,
+        fields: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, String> {
         let mut g = self.inner.write();
         if !g.lanes.contains_key(lid) {
             return Err(format!("未知线 {lid}"));
@@ -940,7 +961,13 @@ impl Roster {
         Ok(())
     }
 
-    pub fn set_intent(&self, slug: &str, text: &str, by: &str, stay_awake_min: i64) -> Result<(), String> {
+    pub fn set_intent(
+        &self,
+        slug: &str,
+        text: &str,
+        by: &str,
+        stay_awake_min: i64,
+    ) -> Result<(), String> {
         let mut g = self.inner.write();
         let Some(r) = g.res.get_mut(slug) else {
             return Err(format!("没有居民 {slug}"));
@@ -1060,7 +1087,10 @@ impl Roster {
         r.tc = me.tc;
 
         let raw_obj = raw_me.as_object();
-        if raw_obj.and_then(|o| o.get("gather_permit")).map_or(false, Value::is_object) {
+        if raw_obj
+            .and_then(|o| o.get("gather_permit"))
+            .map_or(false, Value::is_object)
+        {
             r.permit_sec = me.permit_sec;
             r.permit_until = if r.permit_sec > 0 {
                 now_ts + r.permit_sec as f64
@@ -1071,7 +1101,10 @@ impl Roster {
             r.permit_sec = ((r.permit_until - now_ts) as i64).max(0);
         }
 
-        if raw_obj.and_then(|o| o.get("merchant_status")).map_or(false, Value::is_object) {
+        if raw_obj
+            .and_then(|o| o.get("merchant_status"))
+            .map_or(false, Value::is_object)
+        {
             r.exam_sec = me.exam_sec;
             r.exam_until = if r.exam_sec > 0 {
                 now_ts + r.exam_sec as f64
@@ -1234,11 +1267,7 @@ impl Roster {
                 r.trade_unlocked = Some(tu);
             }
             if ro.contains_key("gather_count") {
-                r.gather_count = Some(
-                    ro.get("gather_count")
-                        .and_then(Value::as_i64)
-                        .unwrap_or(0),
-                );
+                r.gather_count = Some(ro.get("gather_count").and_then(Value::as_i64).unwrap_or(0));
             }
             if let Some(aq) = ro.get("active_quests").and_then(Value::as_array) {
                 r.active_quests = aq.iter().filter(|x| x.is_object()).cloned().collect();

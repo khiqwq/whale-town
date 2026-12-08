@@ -200,7 +200,11 @@ impl MingyueApp {
             dirty.clone(),
         ));
         let memory = Arc::new(Memory::new(&state_dir, dirty.clone()));
-        let inbox = Arc::new(Inbox::new(client.clone(), cred_store.clone(), roster.clone()));
+        let inbox = Arc::new(Inbox::new(
+            client.clone(),
+            cred_store.clone(),
+            roster.clone(),
+        ));
         let possess = Possession::new(
             &state_dir,
             bus.clone(),
@@ -212,14 +216,12 @@ impl MingyueApp {
 
         // In standard layout (`repo_root/state/mingyue`), keep `wt_wo` receipts under `repo_root/state/wo/done`
         // matching Python `wo.py`; in demo or custom isolated test `state_dir`, place under `state_dir`.
-        let wo_root_state = if !opts.demo
-            && opts.state_dir.is_none()
-            && state_dir.ends_with("state/mingyue")
-        {
-            repo_root.join("state")
-        } else {
-            state_dir.clone()
-        };
+        let wo_root_state =
+            if !opts.demo && opts.state_dir.is_none() && state_dir.ends_with("state/mingyue") {
+                repo_root.join("state")
+            } else {
+                state_dir.clone()
+            };
         let spawn_block = cfg
             .get("org")
             .and_then(|o| o.get("spawn_block"))
@@ -279,10 +281,7 @@ impl MingyueApp {
             policy.clone(),
             dirty.clone(),
             Arc::new(move |lane: &str| {
-                brains_for_acc
-                    .read()
-                    .as_ref()
-                    .and_then(|b| b.llm_for(lane))
+                brains_for_acc.read().as_ref().and_then(|b| b.llm_for(lane))
             }),
             Arc::new(move || engine_for_acc.mode()),
             org_name,
@@ -418,7 +417,9 @@ impl MingyueApp {
                         if let Some(r) = c.roster.get_resident(&acct_owned) {
                             if let (Some(blk), Some(op)) = (r.block, r.last_op) {
                                 let sum = op.get("summary").and_then(Value::as_str).unwrap_or("");
-                                if sum.contains("挂单") || sum.contains("撤单") || sum.contains("成交")
+                                if sum.contains("挂单")
+                                    || sum.contains("撤单")
+                                    || sum.contains("成交")
                                 {
                                     c.scan_market(&blk).await;
                                 }
@@ -670,7 +671,10 @@ impl MingyueApp {
             if gw.get("relation").and_then(Value::as_str) == Some("starter") {
                 continue;
             }
-            let Some(blk) = gw.get("block").and_then(Value::as_str).filter(|s| !s.is_empty())
+            let Some(blk) = gw
+                .get("block")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
             else {
                 continue;
             };
@@ -911,8 +915,7 @@ impl MingyueApp {
                 if !self.ctx.roster.has_lane(lane) {
                     return json!({"ok": false, "error": format!("找不到或不允许：{lane}")});
                 }
-                self.brains
-                    .poke(lane, "老板在看板上点了「立即思考」", 0.5);
+                self.brains.poke(lane, "老板在看板上点了「立即思考」", 0.5);
                 json!({"ok": true})
             }
             "set_mode" => {
@@ -1004,10 +1007,7 @@ impl MingyueApp {
                 self.ctx.team.send("boss", to, text, "directive", reply_to)
             }
             "policy_set" => {
-                let src = obj
-                    .get("fields")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
+                let src = obj.get("fields").and_then(Value::as_object).unwrap_or(obj);
                 let new_pol = self.ctx.policy.update(src);
                 if src.contains_key("mcp_possess")
                     && new_pol.get("mcp_possess").and_then(Value::as_bool) == Some(false)
@@ -1043,10 +1043,7 @@ impl MingyueApp {
                     .unwrap_or("#c58be8");
                 let persona = obj.get("persona").and_then(Value::as_str).unwrap_or("");
                 let duty = obj.get("duty").and_then(Value::as_str).unwrap_or("");
-                let template = obj
-                    .get("template")
-                    .and_then(Value::as_str)
-                    .unwrap_or("all");
+                let template = obj.get("template").and_then(Value::as_str).unwrap_or("all");
                 let model = obj
                     .get("model")
                     .and_then(Value::as_str)
@@ -1108,9 +1105,9 @@ impl MingyueApp {
                                 .map(|n| json!(n.clamp(1, 40)))
                                 .unwrap_or(Value::Null);
                         } else if k == "reasoning_effort" {
-                            let ok = v.as_str().map_or(false, |s| {
-                                matches!(s, "low" | "medium" | "high" | "max")
-                            });
+                            let ok = v
+                                .as_str()
+                                .map_or(false, |s| matches!(s, "low" | "medium" | "high" | "max"));
                             if !ok {
                                 val = Value::Null;
                             }
@@ -1210,10 +1207,7 @@ impl MingyueApp {
             }
             "account_decide" => {
                 let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
-                let approve = obj
-                    .get("approve")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let approve = obj.get("approve").and_then(Value::as_bool).unwrap_or(false);
                 self.ctx.accounts.decide(id, approve)
             }
             "account_retry" => {
@@ -1258,9 +1252,7 @@ impl MingyueApp {
                 let expr = obj.get("expr").and_then(Value::as_str).unwrap_or("");
                 let msg = obj.get("message").and_then(Value::as_str).unwrap_or("");
                 let once = obj.get("once").and_then(Value::as_bool).unwrap_or(true);
-                self.ctx
-                    .team
-                    .add_goal(name, expr, lane, msg, once, "boss")
+                self.ctx.team.add_goal(name, expr, lane, msg, once, "boss")
             }
             "goal_update" => {
                 let id = obj.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1283,10 +1275,7 @@ impl MingyueApp {
                     .release(target, None, "", "老板在看板上收回")
             }
             "possess_release_all" => {
-                let n = self
-                    .ctx
-                    .possess
-                    .release_all("老板在看板上一键全部收回");
+                let n = self.ctx.possess.release_all("老板在看板上一键全部收回");
                 json!({"ok": true, "released": n})
             }
             "brain_set" => {
@@ -1337,10 +1326,7 @@ impl MingyueApp {
                 self.config_get(inc)
             }
             "config_update" => {
-                let patch = obj
-                    .get("patch")
-                    .and_then(Value::as_object)
-                    .unwrap_or(obj);
+                let patch = obj.get("patch").and_then(Value::as_object).unwrap_or(obj);
                 self.config_update(patch)
             }
             "oobe_complete" => {

@@ -141,8 +141,7 @@ pub fn acquire_account_lock(
                 });
             }
             Err(err)
-                if err.kind() == ErrorKind::AlreadyExists
-                    || is_windows_sharing_violation(&err) =>
+                if err.kind() == ErrorKind::AlreadyExists || is_windows_sharing_violation(&err) =>
             {
                 let holder = match read_lock_info_with_retry(&lock_path) {
                     Some(info) => info,
@@ -181,10 +180,9 @@ pub fn acquire_account_lock(
                     holder.ttl_sec as f64
                 };
                 let age = now - holder.since;
-                let same_host = holder.host.is_empty()
-                    || holder.host.eq_ignore_ascii_case(&my_host);
-                let proc_dead =
-                    same_host && holder.pid > 0 && !is_lock_holder_alive(&holder);
+                let same_host =
+                    holder.host.is_empty() || holder.host.eq_ignore_ascii_case(&my_host);
+                let proc_dead = same_host && holder.pid > 0 && !is_lock_holder_alive(&holder);
 
                 if (holder.since > 0.0 && age > holder_ttl) || proc_dead {
                     remove_file_with_retry(&lock_path);
@@ -409,11 +407,7 @@ fn sys_holder_alive(pid: u32, lock_since: f64, is_wt_wo_worker: bool) -> bool {
 
     #[link(name = "kernel32")]
     extern "system" {
-        fn OpenProcess(
-            dwDesiredAccess: u32,
-            bInheritHandle: i32,
-            dwProcessId: u32,
-        ) -> *mut c_void;
+        fn OpenProcess(dwDesiredAccess: u32, bInheritHandle: i32, dwProcessId: u32) -> *mut c_void;
         fn GetExitCodeProcess(hProcess: *mut c_void, lpExitCode: *mut u32) -> i32;
         fn GetProcessTimes(
             hProcess: *mut c_void,

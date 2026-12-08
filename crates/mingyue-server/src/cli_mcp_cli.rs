@@ -80,7 +80,11 @@ pub async fn run_mcp_cli(
     let cfg_doc = read_json_file(&mcp_file);
 
     let url = url_override
-        .or_else(|| std::env::var("MINGYUE_MCP_URL").ok().filter(|s| !s.is_empty()))
+        .or_else(|| {
+            std::env::var("MINGYUE_MCP_URL")
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             cfg_doc
                 .as_ref()
@@ -115,12 +119,15 @@ pub async fn run_mcp_cli(
         .unwrap_or_else(|_| Client::new());
 
     let sess_file = session_cache_file();
-    let mut saved_sid = read_json_file(&sess_file)
-        .and_then(|v| {
-            (v.get("url").and_then(Value::as_str) == Some(url.as_str()))
-                .then(|| v.get("session_id").and_then(Value::as_str).map(str::to_string))
-                .flatten()
-        });
+    let mut saved_sid = read_json_file(&sess_file).and_then(|v| {
+        (v.get("url").and_then(Value::as_str) == Some(url.as_str()))
+            .then(|| {
+                v.get("session_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            })
+            .flatten()
+    });
 
     let require_lane = |act_name: &str| -> Result<String, i32> {
         lane_opt
@@ -274,10 +281,7 @@ pub async fn run_mcp_cli(
         };
 
         if let Some(err) = rpc.get("error") {
-            eprintln!(
-                "{}",
-                serde_json::to_string_pretty(err).unwrap_or_default()
-            );
+            eprintln!("{}", serde_json::to_string_pretty(err).unwrap_or_default());
             return 1;
         }
 

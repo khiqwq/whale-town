@@ -171,7 +171,9 @@ pub fn item_cn(code: &str) -> &str {
 pub fn describe_steps(steps: &[Value]) -> String {
     let mut parts = Vec::new();
     for item in steps {
-        let Some(obj) = item.as_object() else { continue };
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
         if obj.len() != 1 {
             continue;
         }
@@ -202,7 +204,10 @@ pub fn describe_steps(steps: &[Value]) -> String {
             })
             .unwrap_or_default();
 
-        if matches!(verb.as_str(), "withdraw" | "deposit" | "exchange" | "transfer") {
+        if matches!(
+            verb.as_str(),
+            "withdraw" | "deposit" | "exchange" | "transfer"
+        ) {
             if let Some(ao) = args {
                 let mut res_parts = Vec::new();
                 for rk in ["ore", "wood", "salt", "fruit", "coins"] {
@@ -228,8 +233,10 @@ pub fn describe_steps(steps: &[Value]) -> String {
             }
         }
 
-        let qty_str = if matches!(verb.as_str(), "withdraw" | "deposit" | "exchange" | "transfer")
-            && str_arg("goods").is_none()
+        let qty_str = if matches!(
+            verb.as_str(),
+            "withdraw" | "deposit" | "exchange" | "transfer"
+        ) && str_arg("goods").is_none()
         {
             String::new()
         } else {
@@ -583,14 +590,18 @@ impl Engine {
         let team = self.team_member_set();
 
         for item in steps {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
             if let Some(lst) = obj.get("list").and_then(Value::as_object) {
                 if lst.get("side").and_then(Value::as_str) == Some("SELL_GRID") {
                     let gid = lst.get("target").and_then(Value::as_str).unwrap_or("");
                     if reserved.contains(gid) {
                         out.push(format!("{gid} 是老板定的保留地，不卖"));
                     } else if !land_sales {
-                        out.push("挂卖地块要老板在看板「给中枢的授权」里打开「允许卖地」".to_string());
+                        out.push(
+                            "挂卖地块要老板在看板「给中枢的授权」里打开「允许卖地」".to_string(),
+                        );
                     }
                     continue;
                 }
@@ -625,16 +636,33 @@ impl Engine {
             return Vec::new();
         }
         const CROP_GOODS: &[&str] = &[
-            "POTATO", "CORN", "SUGARCANE", "TOMATO", "CARROT", "WHEAT", "PUMPKIN", "SUNFLOWER",
-            "TEA_LEAF", "HERB", "ROSE", "TULIP", "ORCHID", "DAISY", "LAVENDER", "WHALE_BLOSSOM",
-            "BAMBOO", "RUBBER",
+            "POTATO",
+            "CORN",
+            "SUGARCANE",
+            "TOMATO",
+            "CARROT",
+            "WHEAT",
+            "PUMPKIN",
+            "SUNFLOWER",
+            "TEA_LEAF",
+            "HERB",
+            "ROSE",
+            "TULIP",
+            "ORCHID",
+            "DAISY",
+            "LAVENDER",
+            "WHALE_BLOSSOM",
+            "BAMBOO",
+            "RUBBER",
         ];
         let mut out = Vec::new();
         let team = self.team_member_set();
         let market = self.world.market.read();
 
         for item in steps {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
             if obj.len() != 1 {
                 continue;
             }
@@ -701,8 +729,7 @@ impl Engine {
                         .unwrap_or("")
                         .to_ascii_uppercase();
 
-                    let is_charity_fruit =
-                        side == "SELL_RESOURCE" && res == "FRUIT" && price <= 2;
+                    let is_charity_fruit = side == "SELL_RESOURCE" && res == "FRUIT" && price <= 2;
                     let is_charity_item = side == "SELL_ITEM" && price <= 10;
                     let is_surplus_crop_sell =
                         side == "SELL_GOODS" && CROP_GOODS.contains(&goods.as_str());
@@ -760,10 +787,7 @@ impl Engine {
                 return;
             }
             if let Some(expected) = wh_map.get(gid) {
-                if matches!(
-                    expected.as_str(),
-                    "*" | "MIXED" | "MERCHANT_HUB" | "RATION"
-                ) {
+                if matches!(expected.as_str(), "*" | "MIXED" | "MERCHANT_HUB" | "RATION") {
                     return;
                 }
                 if prod != expected {
@@ -786,7 +810,9 @@ impl Engine {
         };
 
         for item in steps {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
             if obj.len() != 1 {
                 continue;
             }
@@ -804,7 +830,10 @@ impl Engine {
                         }
                     }
                     if let Some(g) = spec.get("goods").and_then(Value::as_str) {
-                        if spec.get("qty").map_or(true, |v| v.as_i64().unwrap_or(0) > 0) {
+                        if spec
+                            .get("qty")
+                            .map_or(true, |v| v.as_i64().unwrap_or(0) > 0)
+                        {
                             prods.insert(g.to_ascii_uppercase(), ());
                         }
                     }
@@ -930,7 +959,9 @@ impl Engine {
                 let market = self.world.market.read();
 
                 for item in steps {
-                    let Some(obj) = item.as_object() else { continue };
+                    let Some(obj) = item.as_object() else {
+                        continue;
+                    };
                     if obj.len() != 1 {
                         continue;
                     }
@@ -1014,7 +1045,9 @@ impl Engine {
         let team = self.team_member_set();
         let mut saw_coins = false;
         for item in steps {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
             if obj.len() != 1 {
                 continue;
             }
@@ -1059,7 +1092,10 @@ impl Engine {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let why_val = spec_obj.and_then(|o| o.get("why")).cloned().unwrap_or(Value::Null);
+        let why_val = spec_obj
+            .and_then(|o| o.get("why"))
+            .cloned()
+            .unwrap_or(Value::Null);
         let why_str = why_val.as_str().unwrap_or("").to_string();
         let steps: Vec<Value> = spec_obj
             .and_then(|o| o.get("do"))
@@ -1151,7 +1187,9 @@ impl Engine {
 
         let all_residents = self.roster.all_residents();
         for item in &steps {
-            let Some(obj) = item.as_object() else { continue };
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
             if let Some(eat) = obj.get("eat").and_then(Value::as_object) {
                 if let Some(food) = eat.get("food").and_then(Value::as_str) {
                     if RAW_STAPLES.contains(&food.to_ascii_uppercase().as_str()) {
@@ -1310,12 +1348,16 @@ impl Engine {
                 .iter()
                 .find(|e| e.get("slot").and_then(Value::as_str) == Some("vehicle"));
             let mut v_max_toll = veh.and_then(|v| v.get("max_toll")).and_then(Value::as_i64);
-            let mut v_dur = veh.and_then(|v| v.get("durability")).and_then(Value::as_i64);
+            let mut v_dur = veh
+                .and_then(|v| v.get("durability"))
+                .and_then(Value::as_i64);
             let mut cur_blk = lint_rep.start_block.or_else(|| r.block.clone());
             let mut repaired_drop: HashMap<(String, String), i64> = HashMap::new();
 
             for (step_i, s_item) in steps.iter().enumerate() {
-                let Some(sobj) = s_item.as_object() else { continue };
+                let Some(sobj) = s_item.as_object() else {
+                    continue;
+                };
                 if sobj.len() != 1 {
                     continue;
                 }
@@ -1351,11 +1393,12 @@ impl Engine {
                     if let (Some(ref cb), Some(to_blk)) =
                         (&cur_blk, sa.get("to").and_then(Value::as_str))
                     {
-                        let drop_pts = match sa.get("tier").and_then(Value::as_str).unwrap_or("small") {
-                            "large" => 20,
-                            "medium" => 10,
-                            _ => 1,
-                        };
+                        let drop_pts =
+                            match sa.get("tier").and_then(Value::as_str).unwrap_or("small") {
+                                "large" => 20,
+                                "medium" => 10,
+                                _ => 1,
+                            };
                         *repaired_drop
                             .entry((cb.clone(), to_blk.to_string()))
                             .or_insert(0) += drop_pts;
@@ -1458,8 +1501,7 @@ impl Engine {
                     dup.wo_id
                 ));
             }
-            g.merchant_claims
-                .retain(|_, (_, ts)| now_ts - *ts <= 180.0);
+            g.merchant_claims.retain(|_, (_, ts)| now_ts - *ts <= 180.0);
             for oid in &bid_orders {
                 if let Some((who, _)) = g.merchant_claims.get(oid) {
                     if who != &acct {
@@ -1504,7 +1546,11 @@ impl Engine {
         let summary = describe_steps(&steps);
         let text_label = format!(
             "{}：{summary}",
-            if acct.is_empty() { "未知账号" } else { &acct }
+            if acct.is_empty() {
+                "未知账号"
+            } else {
+                &acct
+            }
         );
 
         if !errors.is_empty() {
@@ -1860,8 +1906,8 @@ impl Engine {
             let summary_cb = meta.summary.clone();
             let wid_cb = meta.wo_id.clone();
 
-            let event_sink: wt_wo::WoEventCallback = Arc::new(move |kind: &str, payload: &Value| {
-                match kind {
+            let event_sink: wt_wo::WoEventCallback =
+                Arc::new(move |kind: &str, payload: &Value| match kind {
                     "wo.start" => {
                         bus_cb.emit(
                             kind,
@@ -1882,7 +1928,8 @@ impl Engine {
                         {
                             let mut rg = roster_cb.write();
                             if let Some(r) = rg.res.get_mut(&acct_cb) {
-                                if let Some(op) = r.current_op.as_mut().and_then(Value::as_object_mut)
+                                if let Some(op) =
+                                    r.current_op.as_mut().and_then(Value::as_object_mut)
                                 {
                                     op.insert("step".into(), json!(format!("{n}. {lbl}")));
                                 }
@@ -1929,8 +1976,7 @@ impl Engine {
                         );
                     }
                     _ => {}
-                }
-            });
+                });
 
             let res = self
                 .executor
@@ -2007,7 +2053,8 @@ impl Engine {
 
         if let Some(rc) = receipt_opt {
             if let Some(ref snap_after) = rc.snapshot_after {
-                self.roster.update_from_receipt_after(&meta.acct, snap_after);
+                self.roster
+                    .update_from_receipt_after(&meta.acct, snap_after);
             }
             let cur_blk = self
                 .roster
@@ -2121,7 +2168,8 @@ impl Engine {
                                 .unwrap_or("");
                             if !sid.is_empty() || !st.is_empty() {
                                 let label = format!("{sid}({st})");
-                                site_notes.push(label.trim_matches(|c| c == '(' || c == ')').to_string());
+                                site_notes
+                                    .push(label.trim_matches(|c| c == '(' || c == ')').to_string());
                             }
                         }
                     }
@@ -2148,7 +2196,10 @@ impl Engine {
 
             self.bus.emit(
                 "wo.done",
-                format!("{verdict_str} · {}：{}{lid_tail}{det_part}", meta.acct, meta.summary),
+                format!(
+                    "{verdict_str} · {}：{}{lid_tail}{det_part}",
+                    meta.acct, meta.summary
+                ),
                 Some(&meta.lane),
                 Some("engine"),
                 Some(&meta.acct),
@@ -2238,7 +2289,11 @@ impl Engine {
 
     pub fn snapshot(&self) -> Value {
         let g = self.inner.lock();
-        let pend: Vec<Value> = g.pending.values().map(PendingWoMeta::to_public_json).collect();
+        let pend: Vec<Value> = g
+            .pending
+            .values()
+            .map(PendingWoMeta::to_public_json)
+            .collect();
         let today = fmt_ymd_now();
         let mut spent_today = Map::new();
         for (k, v) in &g.spent {

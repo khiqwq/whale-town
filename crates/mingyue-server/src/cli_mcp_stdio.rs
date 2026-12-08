@@ -112,7 +112,12 @@ impl BridgeState {
         Ok((status, new_sid, text))
     }
 
-    async fn rehandshake(&self, url: &str, token: &str, expired_sid: Option<&str>) -> Result<String, String> {
+    async fn rehandshake(
+        &self,
+        url: &str,
+        token: &str,
+        expired_sid: Option<&str>,
+    ) -> Result<String, String> {
         let _guard = self.rehandshaking.lock().await;
         // If another concurrent task already refreshed `session_id`, reuse it!
         if let Some(cur) = self.session_id.read().clone() {

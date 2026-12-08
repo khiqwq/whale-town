@@ -202,7 +202,9 @@ impl LintReport {
                         refs.merchants.insert(oid.to_string());
                     }
                 }
-                "subuser_train" | "subuser_ascend" | "subuser_choose_perks"
+                "subuser_train"
+                | "subuser_ascend"
+                | "subuser_choose_perks"
                 | "subuser_dismantle" => {
                     if let Some(sid) = s.args.get("subuser").and_then(Value::as_str) {
                         refs.subusers.insert(sid.to_string());
@@ -279,7 +281,9 @@ impl LintReport {
                         need.insert(SnapshotSection::TransfersIn);
                     }
                 }
-                "subuser_train" | "subuser_ascend" | "subuser_choose_perks"
+                "subuser_train"
+                | "subuser_ascend"
+                | "subuser_choose_perks"
                 | "subuser_dismantle" => {
                     need.insert(SnapshotSection::Subusers);
                 }
@@ -342,7 +346,9 @@ pub fn lint_with_registry(
         return rep;
     };
 
-    let now = opts.now_epoch_sec.unwrap_or_else(crate::types::now_epoch_f64);
+    let now = opts
+        .now_epoch_sec
+        .unwrap_or_else(crate::types::now_epoch_f64);
 
     // 1. Strict top-level field whitelist
     let allowed_top: HashSet<&str> = KNOWN_TOP_FIELDS.iter().copied().collect();
@@ -381,10 +387,7 @@ pub fn lint_with_registry(
         Some(acct) if !acct.trim().is_empty() => {
             let trimmed = acct.trim();
             rep.acct = Some(trimmed.to_string());
-            let resolved_rid = cred_store
-                .get(trimmed)
-                .ok()
-                .and_then(|c| c.resident_id);
+            let resolved_rid = cred_store.get(trimmed).ok().and_then(|c| c.resident_id);
             if let Some(rid) = resolved_rid {
                 rep.rid = Some(rid);
             } else {
@@ -399,22 +402,24 @@ pub fn lint_with_registry(
     }
 
     // 4. `deadline`
-    match obj.get("deadline").ok_or_else(|| "missing".to_string()).and_then(parse_deadline) {
+    match obj
+        .get("deadline")
+        .ok_or_else(|| "missing".to_string())
+        .and_then(parse_deadline)
+    {
         Ok(dl) => {
             rep.deadline = Some(dl);
             if dl <= now {
                 rep.errors
                     .push("deadline 已过：过期工单作废，不得补做".to_string());
             } else if dl - now > 24.0 * 3600.0 {
-                rep.warnings.push(
-                    "deadline 超过 24 小时：工单宜短，过夜的状态多半已变".to_string(),
-                );
+                rep.warnings
+                    .push("deadline 超过 24 小时：工单宜短，过夜的状态多半已变".to_string());
             }
         }
         Err(_) => {
-            rep.errors.push(
-                "deadline 必须是 ISO 时间（如 2026-12-04T09:30）或 epoch 秒".to_string(),
-            );
+            rep.errors
+                .push("deadline 必须是 ISO 时间（如 2026-12-04T09:30）或 epoch 秒".to_string());
         }
     }
 
@@ -465,8 +470,7 @@ pub fn lint_with_registry(
             extras.sort_unstable();
             if !extras.is_empty() {
                 b_ok = false;
-                rep.errors
-                    .push(format!("budget 未知字段 {extras:?}"));
+                rep.errors.push(format!("budget 未知字段 {extras:?}"));
             }
             rep.budget_valid = b_ok;
         }
@@ -477,10 +481,7 @@ pub fn lint_with_registry(
     }
 
     // 8. `do` steps & VerbRegistry parameter validation
-    let wo_id_for_build = rep
-        .wo_id
-        .clone()
-        .unwrap_or_else(|| "WO-LINT".to_string());
+    let wo_id_for_build = rep.wo_id.clone().unwrap_or_else(|| "WO-LINT".to_string());
     parse_and_validate_steps(
         obj.get("do"),
         &wo_id_for_build,
@@ -567,9 +568,8 @@ pub fn lint_with_registry(
             .filter(|s| s.is_core())
             .all(|s| is_step_post_exempt(s, opts));
         if !all_exempt {
-            rep.errors.push(
-                "有动作就必须有 post 断言：写清楚执行后什么数字该变多少".to_string(),
-            );
+            rep.errors
+                .push("有动作就必须有 post 断言：写清楚执行后什么数字该变多少".to_string());
         }
     }
 
@@ -619,7 +619,10 @@ pub fn lint_with_registry(
     }
 
     // 13. Block-location state machine deduction & `budget.moves` check
-    rep.start_block = rep.pre.iter().find_map(CompiledAssertion::extract_me_block_eq);
+    rep.start_block = rep
+        .pre
+        .iter()
+        .find_map(CompiledAssertion::extract_me_block_eq);
     if let Some(sb) = rep.start_block.as_deref() {
         if BlockCoord::parse_with_dim(sb, opts.grid_dim).is_err() {
             rep.errors.push(format!(
@@ -795,13 +798,15 @@ fn parse_and_validate_steps(
     for (idx, item) in arr.iter().enumerate() {
         let step_n = idx + 1;
         let Some(step_obj) = item.as_object() else {
-            rep.errors
-                .push(format!("do 第 {step_n} 项必须是「动词: {{参数}}」的单键映射"));
+            rep.errors.push(format!(
+                "do 第 {step_n} 项必须是「动词: {{参数}}」的单键映射"
+            ));
             continue;
         };
         if step_obj.len() != 1 {
-            rep.errors
-                .push(format!("do 第 {step_n} 项必须是「动词: {{参数}}」的单键映射"));
+            rep.errors.push(format!(
+                "do 第 {step_n} 项必须是「动词: {{参数}}」的单键映射"
+            ));
             continue;
         }
         let (verb, raw_args_val) = step_obj.iter().next().expect("len == 1");
@@ -944,8 +949,7 @@ fn preclean_step_aliases(verb: &str, mut args: Map<String, Value>) -> Map<String
             }
             if let Some(arr) = args.get("src").and_then(Value::as_array).cloned() {
                 args.remove("src");
-                args.entry("source_grid_ids")
-                    .or_insert(Value::Array(arr));
+                args.entry("source_grid_ids").or_insert(Value::Array(arr));
             }
         }
         "warehouse_upgrade" => {

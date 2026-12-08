@@ -156,7 +156,12 @@ impl WorldCache {
     }
 
     /// Synchronize live road tolls from executed `move` and `repair` receipt steps.
-    pub fn ingest_receipt_steps(&self, slug: &str, cur_block_init: &str, steps: &[wt_wo::StepExecRecord]) {
+    pub fn ingest_receipt_steps(
+        &self,
+        slug: &str,
+        cur_block_init: &str,
+        steps: &[wt_wo::StepExecRecord],
+    ) {
         let mut dirty = false;
         let mut cur_blk = cur_block_init.to_string();
         let now = now_sec();
@@ -166,12 +171,23 @@ impl WorldCache {
             for s in steps {
                 if !s.ok {
                     // If `repair` hit `ROAD_ALREADY_PERFECT`, immediately zero out cached toll on that edge
-                    if s.verb == "repair" && s.error_code.as_deref() == Some("ROAD_ALREADY_PERFECT") {
-                        let tgt = s.body.get("target_block").and_then(Value::as_str).unwrap_or("");
+                    if s.verb == "repair" && s.error_code.as_deref() == Some("ROAD_ALREADY_PERFECT")
+                    {
+                        let tgt = s
+                            .body
+                            .get("target_block")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         if !tgt.is_empty() && !cur_blk.is_empty() {
-                            for (a_blk, b_blk) in [(cur_blk.as_str(), tgt), (tgt, cur_blk.as_str())] {
-                                if let Some(b_entry) = blocks.get_mut(a_blk).and_then(Value::as_object_mut) {
-                                    if let Some(adj_arr) = b_entry.get_mut("adjacent_roads").and_then(Value::as_array_mut) {
+                            for (a_blk, b_blk) in [(cur_blk.as_str(), tgt), (tgt, cur_blk.as_str())]
+                            {
+                                if let Some(b_entry) =
+                                    blocks.get_mut(a_blk).and_then(Value::as_object_mut)
+                                {
+                                    if let Some(adj_arr) = b_entry
+                                        .get_mut("adjacent_roads")
+                                        .and_then(Value::as_array_mut)
+                                    {
                                         for ar in adj_arr {
                                             if let Some(ao) = ar.as_object_mut() {
                                                 if Self::ar_target(a_blk, ao) == b_blk {
@@ -209,7 +225,8 @@ impl WorldCache {
                                 .and_then(Value::as_str)
                                 .unwrap_or(&cur_blk)
                                 .to_string();
-                            for (a_blk, b_blk) in [(&r_blk, tgt), (&tgt.to_string(), r_blk.as_str())]
+                            for (a_blk, b_blk) in
+                                [(&r_blk, tgt), (&tgt.to_string(), r_blk.as_str())]
                             {
                                 if a_blk.is_empty() || b_blk.is_empty() {
                                     continue;

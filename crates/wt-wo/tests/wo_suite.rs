@@ -26,10 +26,7 @@ use wt_wo::*;
 fn temp_test_dir(prefix: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "wt_wo_test_{prefix}_{}_{n}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("wt_wo_test_{prefix}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -131,10 +128,7 @@ fn test_normalize_raw_order_and_verdict_serialization() {
     });
 
     let norm = normalize_raw_order(&raw);
-    assert_eq!(
-        norm["budget"],
-        json!({"coins": 0, "toll": 35, "moves": 0})
-    );
+    assert_eq!(norm["budget"], json!({"coins": 0, "toll": 35, "moves": 0}));
     assert_eq!(norm["pre"], json!([]));
     assert_eq!(norm["post"], json!([]));
 
@@ -547,13 +541,28 @@ fn test_lint_rules_starter_shapes_presence_evidence_and_v15_exemptions() {
     // 6. New v1.5 post-exempt verbs (`broadcast`, `inbox_dismiss`, `forum_unlock`, `forum_close`,
     //    `expedition_talk`, `expedition_deliver_cookie`, `arena_cancel`)
     let v15_exempt_cases = [
-        (json!([{"broadcast": {"message": "翡翠古林收木头"}}]), json!([])),
+        (
+            json!([{"broadcast": {"message": "翡翠古林收木头"}}]),
+            json!([]),
+        ),
         (json!([{"inbox_dismiss": {"peer": "my3"}}]), json!([])),
         (json!([{"forum_unlock": {"post": "fp_123456"}}]), json!([])),
-        (json!([{"forum_close": {"post": "fp_123456", "reason": "已收齐"}}]), json!([])),
-        (json!([{"expedition_talk": {"starter": "W01_WHALE"}}]), json!([r#"me.block == "6,6""#])),
-        (json!([{"expedition_deliver_cookie": {"npc": "npc_baker"}}]), json!([r#"me.block == "3,3""#])),
-        (json!([{"arena_cancel": {"duel": "duel_123456"}}]), json!([])),
+        (
+            json!([{"forum_close": {"post": "fp_123456", "reason": "已收齐"}}]),
+            json!([]),
+        ),
+        (
+            json!([{"expedition_talk": {"starter": "W01_WHALE"}}]),
+            json!([r#"me.block == "6,6""#]),
+        ),
+        (
+            json!([{"expedition_deliver_cookie": {"npc": "npc_baker"}}]),
+            json!([r#"me.block == "3,3""#]),
+        ),
+        (
+            json!([{"arena_cancel": {"duel": "duel_123456"}}]),
+            json!([]),
+        ),
     ];
     for (idx, (steps, pre)) in v15_exempt_cases.into_iter().enumerate() {
         let w = make_order(
@@ -802,8 +811,7 @@ fn test_cross_platform_account_lock_and_pid_liveness() {
 
     // 1. Acquire live lock and verify JSON schema `{pid, wo_id, host, since, ttl_sec: 900, by: "wt-wo/2.0"}`
     let guard = acquire_account_lock(&locks_dir, "mfarm", "WO-LOCK-1", 900).unwrap();
-    let raw_lock: Value =
-        serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
+    let raw_lock: Value = serde_json::from_str(&fs::read_to_string(guard.path()).unwrap()).unwrap();
     assert_eq!(raw_lock["pid"], json!(std::process::id()));
     assert_eq!(raw_lock["wo_id"], json!("WO-LOCK-1"));
     assert_eq!(raw_lock["ttl_sec"], json!(900));
@@ -957,7 +965,16 @@ impl MockTownState {
             );
         };
 
-        mk_acct(&mut s, "tok-mfarm-secret-token", "res_aa0000000001", "6,4", 310, 184, 30, false);
+        mk_acct(
+            &mut s,
+            "tok-mfarm-secret-token",
+            "res_aa0000000001",
+            "6,4",
+            310,
+            184,
+            30,
+            false,
+        );
         s.accts
             .get_mut("tok-mfarm-secret-token")
             .unwrap()
@@ -972,15 +989,42 @@ impl MockTownState {
             json!({"species_id": "spd_aa00000003", "crop_code": "WHALE_BLOSSOM", "quality_tier": "NORMAL", "quantity": 1, "remaining_uses": 8}),
         );
 
-        mk_acct(&mut s, "tok-mshop-secret-token", "res_aa0000000002", "3,3", 240, 76, 20, false);
+        mk_acct(
+            &mut s,
+            "tok-mshop-secret-token",
+            "res_aa0000000002",
+            "3,3",
+            240,
+            76,
+            20,
+            false,
+        );
         s.accts
             .get_mut("tok-mshop-secret-token")
             .unwrap()
             .cargo
             .insert(("ROASTED_POTATO".into(), "FINE".into()), 6);
 
-        mk_acct(&mut s, "tok-my5-secret-token", "res_aa0000000005", "6,4", 260, 95, 44, true);
-        mk_acct(&mut s, "tok-neon", "res_bb0000000077", "6,4", 400, 600, 0, false);
+        mk_acct(
+            &mut s,
+            "tok-my5-secret-token",
+            "res_aa0000000005",
+            "6,4",
+            260,
+            95,
+            44,
+            true,
+        );
+        mk_acct(
+            &mut s,
+            "tok-neon",
+            "res_bb0000000077",
+            "6,4",
+            400,
+            600,
+            0,
+            false,
+        );
 
         // Grids
         s.grids.insert(
@@ -1093,7 +1137,8 @@ impl MockTownState {
         for inj in &mut self.injected {
             if inj.0 == method && inj.1 == path && inj.5 > 0 {
                 inj.5 -= 1;
-                let mut e = json!({"code": inj.3, "message": format!("injected {} (tok={token})", inj.3)});
+                let mut e =
+                    json!({"code": inj.3, "message": format!("injected {} (tok={token})", inj.3)});
                 if let Some(ra) = inj.4 {
                     e["retry_after_sec"] = json!(ra);
                 }
@@ -1118,8 +1163,7 @@ impl MockTownState {
             }
             if method == "POST" {
                 if let Some(ik) = idem {
-                    self.idem_cache
-                        .insert((token, ik), (st, resp.clone()));
+                    self.idem_cache.insert((token, ik), (st, resp.clone()));
                 }
             }
         }
@@ -1128,7 +1172,10 @@ impl MockTownState {
 
     fn dispatch(&mut self, token: &str, method: &str, path: &str, body: &Value) -> (u16, Value) {
         let Some(acct) = self.accts.get(token).cloned() else {
-            return (401, json!({"error": {"code": "INVALID_TOKEN", "message": "bad token"}}));
+            return (
+                401,
+                json!({"error": {"code": "INVALID_TOKEN", "message": "bad token"}}),
+            );
         };
         if acct.sleeping
             && !matches!(
@@ -1148,9 +1195,7 @@ impl MockTownState {
                     .cargo
                     .iter()
                     .filter(|(_, &n)| n > 0)
-                    .map(|((c, q), &n)| {
-                        json!({"goods_code": c, "quality_tier": q, "quantity": n})
-                    })
+                    .map(|((c, q), &n)| json!({"goods_code": c, "quality_tier": q, "quantity": n}))
                     .collect();
                 let owned: Vec<Value> = self
                     .grids
@@ -1168,7 +1213,9 @@ impl MockTownState {
                         g["owner_id"].as_str() != Some(&acct.rid)
                             && g.get("authorized")
                                 .and_then(Value::as_array)
-                                .map_or(false, |arr| arr.iter().any(|x| x.as_str() == Some(&acct.rid)))
+                                .map_or(false, |arr| {
+                                    arr.iter().any(|x| x.as_str() == Some(&acct.rid))
+                                })
                     })
                     .cloned()
                     .collect();
@@ -1252,7 +1299,10 @@ impl MockTownState {
                         roads.push(json!({"target_block": tgt, "toll": toll}));
                     }
                 }
-                (200, json!({"block_id": acct.block, "adjacent_roads": roads}))
+                (
+                    200,
+                    json!({"block_id": acct.block, "adjacent_roads": roads}),
+                )
             }
             ("GET", "/trade-post/listings") => {
                 let items: Vec<Value> = self
@@ -1297,7 +1347,10 @@ impl MockTownState {
                 }
                 let a = self.accts.get_mut(token).unwrap();
                 a.sleeping = false;
-                (200, json!({"online_status": "ONLINE", "current_block": a.block}))
+                (
+                    200,
+                    json!({"online_status": "ONLINE", "current_block": a.block}),
+                )
             }
             ("POST", "/auth/offline") => {
                 let a = self.accts.get_mut(token).unwrap();
@@ -1352,7 +1405,10 @@ impl MockTownState {
                 let seed = a.seeds.get_mut(sp).unwrap();
                 let q = seed["quantity"].as_i64().unwrap_or(0) - 1;
                 seed["quantity"] = json!(q);
-                let crop = seed["crop_code"].as_str().unwrap_or("SUNFLOWER").to_string();
+                let crop = seed["crop_code"]
+                    .as_str()
+                    .unwrap_or("SUNFLOWER")
+                    .to_string();
                 let rid = a.rid.clone();
                 self.seq += 1;
                 let pid = format!("plt_aa{:08}", self.seq);
@@ -1403,7 +1459,10 @@ impl MockTownState {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let price = body.get("bid_price").and_then(Value::as_i64).unwrap_or(0);
-                (200, json!({"status": "BID_RECORDED", "merchant_order_id": oid, "bid_price": price}))
+                (
+                    200,
+                    json!({"status": "BID_RECORDED", "merchant_order_id": oid, "bid_price": price}),
+                )
             }
             ("POST", "/move") => {
                 let tgt = body
@@ -1477,7 +1536,10 @@ impl MockTownState {
                 self.accts.get_mut(token).unwrap().tc += 600;
                 (200, json!({"reply": "欢迎来到鲸鲸小镇！"}))
             }
-            _ => (404, json!({"error": {"code": "HTTP_404", "message": "not found"}})),
+            _ => (
+                404,
+                json!({"error": {"code": "HTTP_404", "message": "not found"}}),
+            ),
         }
     }
 }
@@ -1539,8 +1601,9 @@ async fn spawn_mock_town(state: Arc<Mutex<MockTownState>>) -> String {
                         serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}))
                     };
 
-                    let (status, resp_json) =
-                        st_conn.lock().handle_http(&method, &target, &headers, &body_json);
+                    let (status, resp_json) = st_conn
+                        .lock()
+                        .handle_http(&method, &target, &headers, &body_json);
                     let resp_bytes = serde_json::to_vec(&resp_json).unwrap();
                     let reason = match status {
                         200 => "OK",
@@ -1631,10 +1694,7 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         *seen_events.lock(),
         vec!["wo.start", "wo.step.start", "wo.step.done", "wo.done"]
     );
-    assert_eq!(
-        world.lock().post_log[0].1.as_deref(),
-        Some("WO-E2E-cook/1")
-    );
+    assert_eq!(world.lock().post_log[0].1.as_deref(), Some("WO-E2E-cook/1"));
 
     // Re-running identical (or even modified) order with same ID returns `ALREADY_DONE` without new POST!
     let again = exec.execute_json(&w_cook, false, Some(true)).await;
@@ -1642,7 +1702,9 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     let mut w_cook_mod = w_cook.clone();
     w_cook_mod["why"] = json!("篡改过 tape:e2e");
     assert_eq!(
-        exec.execute_json(&w_cook_mod, false, Some(true)).await.verdict,
+        exec.execute_json(&w_cook_mod, false, Some(true))
+            .await
+            .verdict,
         Verdict::AlreadyDone
     );
     assert_eq!(world.lock().post_log.len(), 1);
@@ -1801,7 +1863,10 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         )
         .await;
     assert_eq!(r_ws.verdict, Verdict::Ok, "{}", r_ws.line);
-    assert_eq!(r_ws.receipt.as_ref().unwrap().sleep.as_ref().unwrap().ok, true);
+    assert_eq!(
+        r_ws.receipt.as_ref().unwrap().sleep.as_ref().unwrap().ok,
+        true
+    );
     assert!(world.lock().accts["tok-my5-secret-token"].sleeping);
 
     // `sleep` refused when `quota_used == 2` (`SLEEP_REFUSED` recorded, business verdict remains `OK`!)
@@ -1938,7 +2003,12 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         .await;
     assert_eq!(r_fill.verdict, Verdict::Ok, "{}", r_fill.line);
     let chk_fill = check_receipt("WO-E2E-fill", None, &cfg);
-    assert_eq!(chk_fill.verdict, CheckVerdict::Verified, "{}", chk_fill.line);
+    assert_eq!(
+        chk_fill.verdict,
+        CheckVerdict::Verified,
+        "{}",
+        chk_fill.line
+    );
     assert_eq!(chk_fill.exit_code, 0);
 
     // 9b. `bid` (sealed quote: 0 coin change, `ledger_new == []`) -> MUST be `VERIFIED`, NOT `SUSPECT`!
@@ -1971,10 +2041,7 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
 
     // 9c. Full-`travel_credit` `move` (`toll = 13`, `tc: 30 -> 17`, `deltas.coins == 0`, `ledger_new == []`)
     //     -> MUST be `VERIFIED`, NOT `SUSPECT`!
-    world
-        .lock()
-        .tolls
-        .insert(("6,4".into(), "5,4".into()), 13);
+    world.lock().tolls.insert(("6,4".into(), "5,4".into()), 13);
     let r_mv = exec
         .execute_json(
             &make_order(
@@ -1992,7 +2059,13 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         .await;
     assert_eq!(r_mv.verdict, Verdict::Ok, "{}", r_mv.line);
     assert_eq!(
-        r_mv.receipt.as_ref().unwrap().budget_used.as_ref().unwrap().toll,
+        r_mv.receipt
+            .as_ref()
+            .unwrap()
+            .budget_used
+            .as_ref()
+            .unwrap()
+            .toll,
         Some(13)
     );
     assert!(r_mv
@@ -2011,7 +2084,11 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     forged.wo_id = "WO-E2E-forged".into();
     forged.ledger_new = Some(vec![]);
     let forged_path = cfg.paths.receipt_path("WO-E2E-forged", false);
-    atomic_write_str(&forged_path, &serde_json::to_string_pretty(&forged).unwrap()).unwrap();
+    atomic_write_str(
+        &forged_path,
+        &serde_json::to_string_pretty(&forged).unwrap(),
+    )
+    .unwrap();
     let chk_forged = check_receipt("WO-E2E-forged", None, &cfg);
     assert_eq!(chk_forged.verdict, CheckVerdict::Suspect);
 
@@ -2029,7 +2106,9 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     // 9f. A pure `wake`/`sleep` receipt has no core steps but IS a valid execution record.
     let mut ws_only = r_ws.receipt.clone().expect("wake/sleep receipt");
     ws_only.wo_id = "WO-E2E-wsonly".into();
-    ws_only.steps.retain(|s| matches!(s.verb.as_str(), "wake" | "sleep"));
+    ws_only
+        .steps
+        .retain(|s| matches!(s.verb.as_str(), "wake" | "sleep"));
     ws_only.post = None;
     ws_only.deltas = Some(ReceiptDeltas {
         coins: Some(0),

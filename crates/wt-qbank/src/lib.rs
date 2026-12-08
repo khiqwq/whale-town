@@ -27,9 +27,9 @@ pub mod solvers_math;
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use header::{
-    annotate_hanzi_counts, count_hanzi, extract_f64s, extract_u64s, format_number,
-    parse_cn_or_int, parse_discount_token, solve_onboarding_stage3, strip_exam_header,
-    strip_header_only, IntoStorageNote, DEFAULT_CONFIRM_PHRASE, DEFAULT_STORAGE_PLAN,
+    annotate_hanzi_counts, count_hanzi, extract_f64s, extract_u64s, format_number, parse_cn_or_int,
+    parse_discount_token, solve_onboarding_stage3, strip_exam_header, strip_header_only,
+    IntoStorageNote, DEFAULT_CONFIRM_PHRASE, DEFAULT_STORAGE_PLAN,
 };
 pub use solvers_logic::{
     min_bins_exact_or_ffd, solve_bin_packing, solve_extra_logic, solve_logs, solve_truth,
@@ -364,11 +364,13 @@ mod tests {
             Some("42")
         );
         assert_eq!(
-            solve_incl_excl(&format!("{base}请问只经营鲸木料而不经营船帆布的有多少人？")).as_deref(),
+            solve_incl_excl(&format!("{base}请问只经营鲸木料而不经营船帆布的有多少人？"))
+                .as_deref(),
             Some("18")
         );
         assert_eq!(
-            solve_incl_excl(&format!("{base}请问只经营船帆布而不经营鲸木料的有多少人？")).as_deref(),
+            solve_incl_excl(&format!("{base}请问只经营船帆布而不经营鲸木料的有多少人？"))
+                .as_deref(),
             Some("14")
         );
         assert_eq!(
@@ -493,7 +495,8 @@ mod tests {
         // Doubling minus N: 3 times `每次翻倍再吃掉 6 个，经过 3 次后还剩 10 个`
         // Backward: (10+6)/2 = 8 -> (8+6)/2 = 7 -> (7+6)/2? Let's pick integer:
         // Start x=7: (7*2-6)=8 -> (8*2-6)=10 -> (10*2-6)=14!
-        let dbl = "篮中有一批浆果，每次翻倍后再吃掉 6 个，经过 3 次后还剩 14 个，请问最初有多少个浆果？";
+        let dbl =
+            "篮中有一批浆果，每次翻倍后再吃掉 6 个，经过 3 次后还剩 14 个，请问最初有多少个浆果？";
         assert_eq!(solve_reverse(dbl).as_deref(), Some("7"));
 
         // Monkey eating peaches (`每天吃掉前一天剩下的一半又多 1 个，第 4 天早上只剩 1 个`)
@@ -545,7 +548,8 @@ mod tests {
     #[test]
     fn test_auxiliary_hanzi_annotation_onboarding_stage3_batch_and_custom_registry() {
         // 1. annotate_hanzi_counts
-        let poem = "请找出汉字数为奇数的行并拼出藏头密码：\n1. 鲸跃沧海起长风，\n2. 湾内千帆映日红！";
+        let poem =
+            "请找出汉字数为奇数的行并拼出藏头密码：\n1. 鲸跃沧海起长风，\n2. 湾内千帆映日红！";
         let annotated = annotate_hanzi_counts(poem);
         assert!(annotated.contains("1. 鲸跃沧海起长风，  [精确统计: 正文汉字=7字(奇数)]"));
         assert!(annotated.contains("2. 湾内千帆映日红！  [精确统计: 正文汉字=7字(奇数)]"));
@@ -576,7 +580,8 @@ mod tests {
         // 4. Custom solver registration on isolated registry
         let reg = SolverRegistry::new_builtin();
         reg.register("secret_passphrase", |p| {
-            p.contains("暗号：天王盖地虎").then(|| "宝塔镇河妖".to_string())
+            p.contains("暗号：天王盖地虎")
+                .then(|| "宝塔镇河妖".to_string())
         });
         assert_eq!(
             reg.solve_with_kind("请对暗号：天王盖地虎"),
@@ -667,7 +672,10 @@ mod tests {
         }
 
         if total_files == 0 {
-            println!("Skipping live corpus assertions: 0 exam files in {:?}", exams_dir);
+            println!(
+                "Skipping live corpus assertions: 0 exam files in {:?}",
+                exams_dir
+            );
             return;
         }
         let hit_rate = (solved_files as f64) * 100.0 / (total_files as f64);
@@ -764,14 +772,27 @@ mod tests {
     #[test]
     fn test_east_bay_caravan_permutation_clause_scoped_adj_and_allow_any() {
         let prompt = "【高产双题勘探 · 第 1/2 题】两道难题全部答对才可收获 6 单位原料（任一题答错将触发 45 秒重罚冷却）：\n受海雾影响，东湾只开放这 6 个编号车位供本批次使用。现需将 6 个商队马车（A、B、C、D、E、F）一一排入从第 1 位到第 6 位（由前到后），每个车位恰好放 1 个，且必须同时满足以下全部约束：\n1) 「E」须与「B」相邻停放，中间不能夹着其他对象；\n2) 「B」与「A」不得排在相邻车位；\n3) 「A」必须位于「B」与「F」之间（谁在前谁在后不限，也不要求紧邻）；\n4) 从编号看，「B」夹在「E」和「D」中间；\n5) 「D」必须排在「F」之后（编号更大，不要求紧邻）；\n6) 「A」与「F」所在的车位编号之差必须恰好为 1；\n7) 「C」和「A」的编号差值绝对值必须正好等于 2；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 A,B,C,D,E,F）：";
-        let ans = solve(prompt).expect("should deterministically solve East Bay 6-caravan permutation");
+        let ans =
+            solve(prompt).expect("should deterministically solve East Bay 6-caravan permutation");
         let order: Vec<&str> = ans.split(',').collect();
         assert_eq!(order.len(), 6);
         let pos = |x: &str| -> isize {
-            (order.iter().position(|&item| item == x).expect("missing item") + 1) as isize
+            (order
+                .iter()
+                .position(|&item| item == x)
+                .expect("missing item")
+                + 1) as isize
         };
-        assert_eq!((pos("E") - pos("B")).abs(), 1, "rule 1: E & B must be adjacent (got {ans})");
-        assert_ne!((pos("B") - pos("A")).abs(), 1, "rule 2: B & A must not be adjacent");
+        assert_eq!(
+            (pos("E") - pos("B")).abs(),
+            1,
+            "rule 1: E & B must be adjacent (got {ans})"
+        );
+        assert_ne!(
+            (pos("B") - pos("A")).abs(),
+            1,
+            "rule 2: B & A must not be adjacent"
+        );
         assert!(
             (pos("B") < pos("A") && pos("A") < pos("F"))
                 || (pos("F") < pos("A") && pos("A") < pos("B")),
@@ -790,10 +811,20 @@ mod tests {
         let p_xiji = "【高产双题勘探 · 第 2/2 题】第 1 题已通过！答对本最终题即可收获 6 单位原料（答错将作废并触发 45 秒重罚冷却）：\n受海雾影响，西矶只开放这 6 个编号仓格供本批次使用。现需将 6 个货箱（子、丑、寅、卯、辰、巳）一一排入从 1 号到 6 号仓格（由左到右），每个仓格恰好放 1 个，且必须同时满足以下全部约束：\n1) 从编号看，「辰」夹在「卯」和「子」中间；\n2) 「巳」与「辰」分居「子」的两侧；\n3) 不允许把「辰」放在「子」的后面；\n4) 「辰」与「子」所在的仓格编号之差必须恰好为 1；\n5) 「子」和「卯」的编号差值绝对值必须正好等于 2；\n6) 「寅」和「丑」中间至少要隔开 1 个仓格；\n7) 「丑」不得占用奇数号仓格（1/3/5 号均不可）；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 子,丑,寅,卯,辰,巳）：";
         let ans_xiji = solve(p_xiji).expect("should solve Xiji 6-crate permutation");
         let ord_xiji: Vec<&str> = ans_xiji.split(',').collect();
-        let px = |x: &str| -> isize { (ord_xiji.iter().position(|&v| v == x).unwrap() + 1) as isize };
-        assert!(px("辰") < px("子"), "不允许把辰放在子后面 => 辰 < 子, got {ans_xiji}");
-        assert!((px("卯") < px("辰") && px("辰") < px("子")) || (px("子") < px("辰") && px("辰") < px("卯")));
-        assert!((px("巳") < px("子") && px("子") < px("辰")) || (px("辰") < px("子") && px("子") < px("巳")));
+        let px =
+            |x: &str| -> isize { (ord_xiji.iter().position(|&v| v == x).unwrap() + 1) as isize };
+        assert!(
+            px("辰") < px("子"),
+            "不允许把辰放在子后面 => 辰 < 子, got {ans_xiji}"
+        );
+        assert!(
+            (px("卯") < px("辰") && px("辰") < px("子"))
+                || (px("子") < px("辰") && px("辰") < px("卯"))
+        );
+        assert!(
+            (px("巳") < px("子") && px("子") < px("辰"))
+                || (px("辰") < px("子") && px("子") < px("巳"))
+        );
         assert_eq!((px("辰") - px("子")).abs(), 1);
         assert_eq!((px("子") - px("卯")).abs(), 2);
         assert!((px("寅") - px("丑")).abs() >= 2);
@@ -802,19 +833,26 @@ mod tests {
         let p_plaza = "【高产双题勘探 · 第 1/2 题】两道难题全部答对才可收获 6 单位原料（任一题答错将触发 45 秒重罚冷却）：\n商会审计官将现场核查鲸鲸广场的最终排位表。现需将 6 个商队马车（A、B、C、D、E、F）一一排入从第 1 位到第 6 位（由前到后），每个车位恰好放 1 个，且必须同时满足以下全部约束：\n1) 不允许把「D」放在「A」的后面；\n2) 从「B」数到「F」，两者中间不多不少正好隔开 2 位；\n3) 从「F」数到「E」，两者中间不多不少正好隔开 1 位；\n4) 把「E」放在「D」隔壁是不允许的；\n5) 「A」与「F」所在的车位编号之差必须恰好为 1；\n6) 「D」与「C」分居「E」的两侧；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 A,B,C,D,E,F）：";
         let ans_plaza = solve(p_plaza).expect("should solve Plaza 6-caravan permutation");
         let ord_plaza: Vec<&str> = ans_plaza.split(',').collect();
-        let pp = |x: &str| -> isize { (ord_plaza.iter().position(|&v| v == x).unwrap() + 1) as isize };
-        assert!(pp("D") < pp("A"), "不允许把D放在A后面 => D < A, got {ans_plaza}");
+        let pp =
+            |x: &str| -> isize { (ord_plaza.iter().position(|&v| v == x).unwrap() + 1) as isize };
+        assert!(
+            pp("D") < pp("A"),
+            "不允许把D放在A后面 => D < A, got {ans_plaza}"
+        );
         assert_eq!((pp("B") - pp("F")).abs(), 3);
         assert_eq!((pp("F") - pp("E")).abs(), 2);
         assert_ne!((pp("E") - pp("D")).abs(), 1);
         assert_eq!((pp("A") - pp("F")).abs(), 1);
-        assert!((pp("D") < pp("E") && pp("E") < pp("C")) || (pp("C") < pp("E") && pp("E") < pp("D")));
+        assert!(
+            (pp("D") < pp("E") && pp("E") < pp("C")) || (pp("C") < pp("E") && pp("E") < pp("D"))
+        );
 
         // Live `gch_7c7c1f91d3` (`WO-1207-buy-1809699`) + anchor-first negated variant (`「巳」的后面不能放「子」`)
         let p_my81 = "【高产双题勘探 · 第 1/2 题】两道难题全部答对才可收获 25 单位原料（任一题答错将触发 45 秒重罚冷却）：\n商会审计官将现场核查鲸鲸广场的最终排位表。现需将 6 个货箱（子、丑、寅、卯、辰、巳）一一排入从 1 号到 6 号仓格（由左到右），每个仓格恰好放 1 个，且必须同时满足以下全部约束：\n1) 「巳」须与「子」相邻停放，中间不能夹着其他对象；\n2) 不允许把「子」放在「巳」的后面；\n3) 「子」与「辰」分居「寅」的两侧；\n4) 严禁将「寅」安排在「辰」的紧邻位置；\n5) 「巳」和「丑」的编号差值绝对值必须正好等于 2；\n6) 「卯」不得占用奇数号仓格（1/3/5 号均不可）；\n7) 「寅」与「子」不得排在相邻仓格；\n请给出任意一个满足上述全部条件的合法排列（按 1 号到 6 号顺序用英文逗号分隔，格式参考 子,丑,寅,卯,辰,巳）：";
         assert_eq!(solve(p_my81).as_deref(), Some("子,巳,寅,丑,辰,卯"));
 
-        let p_anchor_first = p_my81.replace("不允许把「子」放在「巳」的后面", "「巳」的后面不能放「子」");
+        let p_anchor_first =
+            p_my81.replace("不允许把「子」放在「巳」的后面", "「巳」的后面不能放「子」");
         assert_eq!(solve(&p_anchor_first).as_deref(), Some("子,巳,寅,丑,辰,卯"));
 
         // Live `gch_8880a08536` (`WO-1207-buy-2698286`): `「丑」的编号必须严格小于「巳」` must keep `丑 < 巳`!
@@ -823,10 +861,16 @@ mod tests {
         let ord_lt: Vec<&str> = ans_lt.split(',').collect();
         assert_eq!(ord_lt.len(), 6);
         let pl = |x: &str| -> isize { (ord_lt.iter().position(|&v| v == x).unwrap() + 1) as isize };
-        assert!(pl("丑") < pl("巳"), "rule 1: 丑 strictly < 巳, got {ans_lt}");
+        assert!(
+            pl("丑") < pl("巳"),
+            "rule 1: 丑 strictly < 巳, got {ans_lt}"
+        );
         assert_eq!((pl("辰") - pl("卯")).abs(), 1, "rule 2: |辰 - 卯| == 1");
         assert!((pl("子") - pl("辰")).abs() >= 2, "rule 3: |子 - 辰| >= 2");
-        assert!(pl("丑") < pl("辰") && pl("辰") < pl("巳"), "rule 4: 辰 between 丑 and 巳");
+        assert!(
+            pl("丑") < pl("辰") && pl("辰") < pl("巳"),
+            "rule 4: 辰 between 丑 and 巳"
+        );
         assert_eq!((pl("寅") - pl("辰")).abs(), 3, "rule 5: |寅 - 辰| == 3");
         assert!(
             (pl("辰") < pl("子") && pl("子") < pl("寅"))

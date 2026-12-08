@@ -407,10 +407,7 @@ mod tests {
 
     #[test]
     fn read_tail_jsonl_discards_partial_first_line_and_clamps_zero() {
-        let path = temp_jsonl(
-            "window",
-            "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n",
-        );
+        let path = temp_jsonl("window", "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n");
 
         // Each record is 10 bytes; seeking 25 bytes from EOF lands mid-record #1,
         // so the partial first line is discarded and only #2/#3 remain.

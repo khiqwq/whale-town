@@ -472,8 +472,8 @@ impl CircuitBreaker {
         let now = Instant::now();
         let mut g = self.inner.lock();
         g.consecutive_failures = g.consecutive_failures.saturating_add(1);
-        let was_half_open = g.half_open_probe_in_flight
-            || g.open_until.map_or(false, |until| now >= until);
+        let was_half_open =
+            g.half_open_probe_in_flight || g.open_until.map_or(false, |until| now >= until);
         g.half_open_probe_in_flight = false;
         if was_half_open || g.consecutive_failures >= self.failure_threshold {
             g.open_until = Some(now + self.open_duration);
@@ -667,7 +667,9 @@ impl WhaleClient {
             let jitter: f64 = rng.gen_range(0.1..=0.6);
             clamped + jitter
         } else {
-            let exp = 2_f64.powi(attempt.min(5) as i32).min(MAX_TRANSIENT_WAIT_SEC);
+            let exp = 2_f64
+                .powi(attempt.min(5) as i32)
+                .min(MAX_TRANSIENT_WAIT_SEC);
             let jitter_mult: f64 = rng.gen_range(0.8..=1.25);
             exp * jitter_mult
         };
@@ -742,9 +744,7 @@ impl WhaleClient {
             if let Some(json_body) = body {
                 req = req.header(CONTENT_TYPE, "application/json").json(json_body);
             } else if method == Method::POST {
-                req = req
-                    .header(CONTENT_TYPE, "application/json")
-                    .body("{}");
+                req = req.header(CONTENT_TYPE, "application/json").body("{}");
             }
 
             match req.send().await {
@@ -797,8 +797,7 @@ impl WhaleClient {
                         };
                     }
 
-                    let mut parsed =
-                        parse_api_error(status, &json_val, retry_hdr.as_deref());
+                    let mut parsed = parse_api_error(status, &json_val, retry_hdr.as_deref());
                     parsed.message = redact_token(&parsed.message, secret);
 
                     // Update circuit breaker: only 5xx or `SERVER_BUSY` count as upstream outages;
@@ -945,10 +944,7 @@ mod tests {
     #[test]
     fn test_redact_token_never_leaks_full_or_prefix() {
         let tok = "wt_live_9876543210abcdef_secret";
-        let raw = format!(
-            "Authorization: Bearer {tok} failed, partial={}",
-            &tok[..12]
-        );
+        let raw = format!("Authorization: Bearer {tok} failed, partial={}", &tok[..12]);
         let scrubbed = redact_token(&raw, tok);
         assert!(!scrubbed.contains(tok));
         assert!(!scrubbed.contains(&tok[..12]));
@@ -957,7 +953,10 @@ mod tests {
 
     #[test]
     fn test_classify_error_covers_all_required_v15_codes() {
-        assert_eq!(classify_error(0, Some("NETWORK"), None), ErrorClass::Transient);
+        assert_eq!(
+            classify_error(0, Some("NETWORK"), None),
+            ErrorClass::Transient
+        );
         assert_eq!(classify_error(502, None, None), ErrorClass::Transient);
         assert_eq!(
             classify_error(429, Some("RATE_LIMITED"), Some(15.0)),
@@ -1070,7 +1069,12 @@ mod tests {
         let client = WhaleClient::new(cfg).unwrap();
 
         let res = client
-            .post_json("/gather", "wt_secret_tok_123456", &json!({}), Some("wo-test/1"))
+            .post_json(
+                "/gather",
+                "wt_secret_tok_123456",
+                &json!({}),
+                Some("wo-test/1"),
+            )
             .await
             .unwrap();
         assert_eq!(res["gained"], json!(15));

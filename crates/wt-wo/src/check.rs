@@ -66,11 +66,7 @@ pub struct CheckReport {
 
 /// Verify an executed Work-Order receipt on disk (`target` may be either a `wo_id` or a direct file path)
 /// without making any network requests.
-pub fn check_receipt(
-    target: &str,
-    fleet_path: Option<&Path>,
-    config: &WoConfig,
-) -> CheckReport {
+pub fn check_receipt(target: &str, fleet_path: Option<&Path>, config: &WoConfig) -> CheckReport {
     let direct = Path::new(target);
     let resolved_path = if direct.exists() {
         direct.to_path_buf()
@@ -295,11 +291,12 @@ pub fn format_verbs_table(registry: &VerbRegistry) -> String {
         let mut arg_parts = Vec::new();
         for p in &spec.params {
             let req_mark = if p.required { "*" } else { "" };
-            let local_mark = if p.api_field.is_none() && !spec.path.contains(&format!("{{{}}}", p.name)) {
-                "(本地)"
-            } else {
-                ""
-            };
+            let local_mark =
+                if p.api_field.is_none() && !spec.path.contains(&format!("{{{}}}", p.name)) {
+                    "(本地)"
+                } else {
+                    ""
+                };
             arg_parts.push(format!(
                 "{}{}:{}{}",
                 p.name,

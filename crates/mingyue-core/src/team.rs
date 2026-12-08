@@ -53,16 +53,42 @@ pub fn default_triggers(lane_id: &str) -> BTreeMap<String, bool> {
     let active: &[&str] = match lane_id {
         "hub" => &["heartbeat", "message", "notice", "goal", "alert"],
         "farm" | "shop" => &[
-            "heartbeat", "message", "dm", "market", "merchant", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "dm",
+            "market",
+            "merchant",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
         "dip" => &[
-            "heartbeat", "message", "dm", "forum", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "dm",
+            "forum",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
         "store" | "cook" => &["heartbeat", "message", "dm", "alert", "wo_failed", "goal"],
         "buy" => &[
-            "heartbeat", "message", "market", "merchant", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "market",
+            "merchant",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
-        "intel" => &["heartbeat", "message", "forum", "market", "merchant", "notice"],
+        "intel" => &[
+            "heartbeat",
+            "message",
+            "forum",
+            "market",
+            "merchant",
+            "notice",
+        ],
         "ledger" => &["heartbeat", "message", "goal", "wo_failed"],
         "park" => &[],
         _ => &["heartbeat", "message", "dm", "alert", "wo_failed", "goal"],
@@ -183,7 +209,10 @@ impl Team {
     }
 
     pub fn enabled(&self, lane: &str, trigger_name: &str) -> bool {
-        self.triggers(lane).get(trigger_name).copied().unwrap_or(false)
+        self.triggers(lane)
+            .get(trigger_name)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn fire(
@@ -379,7 +408,13 @@ impl Team {
                     }
                 }
             } else if depth < MAX_CHAIN {
-                self.fire("message", Some(&lid), &format!("{fname} 说：{preview}"), 10.0, None);
+                self.fire(
+                    "message",
+                    Some(&lid),
+                    &format!("{fname} 说：{preview}"),
+                    10.0,
+                    None,
+                );
             }
         }
 
@@ -604,12 +639,7 @@ impl Team {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    fired_events.push((
-                        lane,
-                        name,
-                        msg,
-                        Value::Object(obj.clone()),
-                    ));
+                    fired_events.push((lane, name, msg, Value::Object(obj.clone())));
                     changed = true;
                 }
                 if obj.get("last").and_then(Value::as_bool) != Some(now_val) {
@@ -738,7 +768,9 @@ impl GoalContext {
         let t = assets.get("team").and_then(Value::as_object);
         let mut team_map = BTreeMap::new();
         if let Some(tobj) = t {
-            for k in ["coins", "tc", "awake", "sleeping", "starved", "food", "plots", "land"] {
+            for k in [
+                "coins", "tc", "awake", "sleeping", "starved", "food", "plots", "land",
+            ] {
                 let v = tobj.get(k).and_then(Value::as_f64).unwrap_or(0.0);
                 team_map.insert(k.to_string(), GoalVal::Num(v));
             }
@@ -778,11 +810,14 @@ impl GoalContext {
             let mut rm = BTreeMap::new();
             rm.insert(
                 "coins".into(),
-                r.coins.map(|v| GoalVal::Num(v as f64)).unwrap_or(GoalVal::Null),
+                r.coins
+                    .map(|v| GoalVal::Num(v as f64))
+                    .unwrap_or(GoalVal::Null),
             );
             rm.insert(
                 "tc".into(),
-                r.tc.map(|v| GoalVal::Num(v as f64)).unwrap_or(GoalVal::Null),
+                r.tc.map(|v| GoalVal::Num(v as f64))
+                    .unwrap_or(GoalVal::Null),
             );
             rm.insert(
                 "hunger".into(),
@@ -1016,9 +1051,7 @@ fn tokenize_goal(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 let raw: String = chars[start..i].iter().collect();
-                let n = raw
-                    .parse::<f64>()
-                    .map_err(|_| format!("无效数字 {raw}"))?;
+                let n = raw.parse::<f64>().map_err(|_| format!("无效数字 {raw}"))?;
                 out.push(Tok::Num(n));
             }
             a if a.is_ascii_alphabetic() || a == '_' => {

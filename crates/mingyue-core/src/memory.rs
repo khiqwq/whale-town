@@ -368,11 +368,7 @@ pub fn tool_text(result: &Value, limit: usize) -> String {
     }
 }
 
-pub fn fold_old_tool_results(
-    messages: &mut [Value],
-    keep_last: usize,
-    budget: usize,
-) -> usize {
+pub fn fold_old_tool_results(messages: &mut [Value], keep_last: usize, budget: usize) -> usize {
     let eff_budget = if budget == 0 { TURN_BUDGET } else { budget };
     let mut total: usize = messages
         .iter()
@@ -409,9 +405,8 @@ pub fn fold_old_tool_results(
             continue;
         }
         let head: String = cur.chars().take(200).collect();
-        let short = format!(
-            "{FOLD_MARK}（较早的工具结果，你当时已经读过并分析过；别为它重复查询）{head}…"
-        );
+        let short =
+            format!("{FOLD_MARK}（较早的工具结果，你当时已经读过并分析过；别为它重复查询）{head}…");
         let cur_len = cur.chars().count();
         let short_len = short.chars().count();
         total = total.saturating_sub(cur_len.saturating_sub(short_len));

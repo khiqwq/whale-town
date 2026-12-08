@@ -400,7 +400,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ExprError> {
                     out.push(Token::Comp(CompOp::NotEq));
                     i += 2;
                 } else {
-                    return Err(ExprError("不支持 '!' 一元非运算，不等比较请写 '!='".to_string()));
+                    return Err(ExprError(
+                        "不支持 '!' 一元非运算，不等比较请写 '!='".to_string(),
+                    ));
                 }
             }
             '>' => {
@@ -684,9 +686,7 @@ impl<'a> Parser<'a> {
     fn parse_path_tail(&mut self, root: String) -> Result<AttrPath, ExprError> {
         if !is_known_namespace(&root) {
             let known = registered_namespaces().join(", ");
-            return Err(ExprError(format!(
-                "未知命名空间 {root:?}（可用：{known}）"
-            )));
+            return Err(ExprError(format!("未知命名空间 {root:?}（可用：{known}）")));
         }
         let mut segments = Vec::new();
         loop {
@@ -707,7 +707,8 @@ impl<'a> Parser<'a> {
                             Some(Token::Int(n)) => PathSeg::Index(-n),
                             _ => {
                                 return Err(ExprError(
-                                    "下标只能是字符串或整数常量，例如 wh[\"A:6,4:0,0\"]".to_string(),
+                                    "下标只能是字符串或整数常量，例如 wh[\"A:6,4:0,0\"]"
+                                        .to_string(),
                                 ));
                             }
                         },
@@ -1027,10 +1028,16 @@ impl Snapshot {
             .unwrap_or(0);
 
         let exam_sec = ms_obj
-            .filter(|m| m.get("exam_valid").and_then(Value::as_bool).unwrap_or(false))
+            .filter(|m| {
+                m.get("exam_valid")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
             .map(|m| as_i64_or_zero(m.get("exam_remaining_sec")))
             .unwrap_or(0);
-        let merchant_banned = ms_obj.and_then(|m| m.get("banned")).and_then(Value::as_bool);
+        let merchant_banned = ms_obj
+            .and_then(|m| m.get("banned"))
+            .and_then(Value::as_bool);
         let merchant_ban_sec = ms_obj
             .filter(|m| m.get("banned").and_then(Value::as_bool).unwrap_or(false))
             .map(|m| as_i64_or_zero(m.get("ban_remaining_sec")))
@@ -1114,7 +1121,9 @@ impl Snapshot {
             recent_meals,
             picky,
             trade_unlocked: obj.get("trade_unlocked").and_then(Value::as_bool),
-            gather_count: obj.contains_key("gather_count").then(|| as_i64_or_zero(obj.get("gather_count"))),
+            gather_count: obj
+                .contains_key("gather_count")
+                .then(|| as_i64_or_zero(obj.get("gather_count"))),
             quest_step,
             fields: Map::new(),
         };
@@ -1135,7 +1144,8 @@ impl Snapshot {
         // Starter warehouse + owned/authorized grids
         if let Some(sw) = obj.get("starter_warehouse").and_then(Value::as_object) {
             if let Some(gid) = sw.get("grid_id").and_then(Value::as_str) {
-                snap.wh.insert(gid.to_string(), parse_grid_entry(sw, "starter"));
+                snap.wh
+                    .insert(gid.to_string(), parse_grid_entry(sw, "starter"));
             }
         }
         let mut complete = false;
@@ -1181,7 +1191,9 @@ impl Snapshot {
             for (slot, eq_m) in &eq_by_slot {
                 if let Some(iid) = eq_m.get("item_id").and_then(Value::as_str) {
                     let mut entry = eq_m.clone();
-                    entry.entry("slot".to_string()).or_insert_with(|| json!(slot));
+                    entry
+                        .entry("slot".to_string())
+                        .or_insert_with(|| json!(slot));
                     entry.insert("equipped".into(), json!(true));
                     entry.insert("exists".into(), json!(true));
                     imap.insert(iid.to_string(), entry);
@@ -1195,10 +1207,7 @@ impl Snapshot {
             snap.reclaim_sites = rec_arr.iter().filter(|x| x.is_object()).cloned().collect();
         }
         if let Some(ntc) = obj.get("system_notice").filter(|v| v.is_object()) {
-            let unread = ntc
-                .get("unread_count")
-                .and_then(Value::as_i64)
-                .unwrap_or(1);
+            let unread = ntc.get("unread_count").and_then(Value::as_i64).unwrap_or(1);
             if unread > 0 {
                 snap.system_notice = Some(ntc.clone());
             }
@@ -1736,10 +1745,18 @@ pub fn parse_subuser_entry(m: &Map<String, Value>, sid: &str) -> Map<String, Val
     out.insert("status".into(), json!(status));
     let level = as_opt_i64(m.get("level").or_else(|| m.get("lv"))).unwrap_or(1);
     out.insert("level".into(), json!(level));
-    let star = as_opt_i64(m.get("star").or_else(|| m.get("stars")).or_else(|| m.get("tier")))
-        .unwrap_or(1);
+    let star = as_opt_i64(
+        m.get("star")
+            .or_else(|| m.get("stars"))
+            .or_else(|| m.get("tier")),
+    )
+    .unwrap_or(1);
     out.insert("star".into(), json!(star));
-    if let Some(b) = m.get("bound").or_else(|| m.get("is_bound")).and_then(Value::as_bool) {
+    if let Some(b) = m
+        .get("bound")
+        .or_else(|| m.get("is_bound"))
+        .and_then(Value::as_bool)
+    {
         out.insert("bound".into(), json!(b));
     }
     if let Some(code) = m
@@ -1873,33 +1890,31 @@ fn compare_values(op: CompOp, left: &EvalValue, right: &EvalValue) -> Result<boo
             };
             Ok(if op == CompOp::Eq { eq } else { !eq })
         }
-        CompOp::Gt | CompOp::GtEq | CompOp::Lt | CompOp::LtEq => {
-            match (left, right) {
-                (EvalValue::Int(a), EvalValue::Int(b)) => Ok(match op {
+        CompOp::Gt | CompOp::GtEq | CompOp::Lt | CompOp::LtEq => match (left, right) {
+            (EvalValue::Int(a), EvalValue::Int(b)) => Ok(match op {
+                CompOp::Gt => a > b,
+                CompOp::GtEq => a >= b,
+                CompOp::Lt => a < b,
+                CompOp::LtEq => a <= b,
+                _ => unreachable!(),
+            }),
+            _ => {
+                let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) else {
+                    return Err(format!(
+                        "无法比较 {} 与 {}",
+                        left.to_json(),
+                        right.to_json()
+                    ));
+                };
+                Ok(match op {
                     CompOp::Gt => a > b,
                     CompOp::GtEq => a >= b,
                     CompOp::Lt => a < b,
                     CompOp::LtEq => a <= b,
                     _ => unreachable!(),
-                }),
-                _ => {
-                    let (Some(a), Some(b)) = (left.as_f64(), right.as_f64()) else {
-                        return Err(format!(
-                            "无法比较 {} 与 {}",
-                            left.to_json(),
-                            right.to_json()
-                        ));
-                    };
-                    Ok(match op {
-                        CompOp::Gt => a > b,
-                        CompOp::GtEq => a >= b,
-                        CompOp::Lt => a < b,
-                        CompOp::LtEq => a <= b,
-                        _ => unreachable!(),
-                    })
-                }
+                })
             }
-        }
+        },
     }
 }
 

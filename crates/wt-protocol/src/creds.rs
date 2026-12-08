@@ -20,7 +20,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CredError {
-    #[error("invalid credential slug {0:?}: must be an explicit filename stem without path separators")]
+    #[error(
+        "invalid credential slug {0:?}: must be an explicit filename stem without path separators"
+    )]
     InvalidSlug(String),
     #[error("credential not found for slug {0:?} in {1}")]
     NotFound(String, PathBuf),
@@ -419,10 +421,7 @@ mod tests {
         let store = CredentialStore::new(&tmp_dir);
         assert_eq!(store.len(), 1);
         assert!(store.is_team_rid("res_111111"));
-        assert_eq!(
-            store.resolve_resident("my1").as_deref(),
-            Some("res_111111")
-        );
+        assert_eq!(store.resolve_resident("my1").as_deref(), Some("res_111111"));
         // Unchanged mtime -> refresh returns Ok(false)
         assert_eq!(store.refresh_if_changed().unwrap(), false);
 

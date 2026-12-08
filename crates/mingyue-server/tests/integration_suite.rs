@@ -11,12 +11,8 @@
 
 use flate2::read::GzDecoder;
 use futures::StreamExt;
-use mingyue_core::{
-    AgentTool, AppOptions, HubContext, MingyueApp, RoutineTask, ToolScope,
-};
-use mingyue_server::{
-    decode_rfc2047, embedded_asset_count, MingyueServer, ServerConfig,
-};
+use mingyue_core::{AgentTool, AppOptions, HubContext, MingyueApp, RoutineTask, ToolScope};
+use mingyue_server::{decode_rfc2047, embedded_asset_count, MingyueServer, ServerConfig};
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::fs;
@@ -36,12 +32,8 @@ impl TempTestDir {
     fn new(tag: &str) -> Self {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "mingyue_it_{}_{}_{}",
-            tag,
-            std::process::id(),
-            n
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("mingyue_it_{}_{}_{}", tag, std::process::id(), n));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp test dir");
         Self { path: dir }
@@ -129,11 +121,21 @@ async fn test_embedded_dashboard_and_static_serving() {
     let r_idx = http.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(r_idx.status().as_u16(), 200);
     assert_eq!(
-        r_idx.headers().get("content-type").unwrap().to_str().unwrap(),
+        r_idx
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "text/html; charset=utf-8"
     );
     assert_eq!(
-        r_idx.headers().get("x-frame-options").unwrap().to_str().unwrap(),
+        r_idx
+            .headers()
+            .get("x-frame-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "DENY"
     );
     let idx_etag = r_idx
@@ -161,7 +163,11 @@ async fn test_embedded_dashboard_and_static_serving() {
     let r_js = http.get(format!("{base}/app/api.js")).send().await.unwrap();
     assert_eq!(r_js.status().as_u16(), 200);
     assert_eq!(
-        r_js.headers().get("content-type").unwrap().to_str().unwrap(),
+        r_js.headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap(),
         "text/javascript; charset=utf-8"
     );
 
@@ -179,10 +185,7 @@ async fn test_embedded_dashboard_and_static_serving() {
 #[tokio::test]
 async fn test_http_security_etag_gzip_and_control_actions() {
     // Test RFC 2047 UTF-8 decoding helper directly first
-    assert_eq!(
-        decode_rfc2047("=?utf-8?B?5Y+45Luk?="),
-        "司令"
-    );
+    assert_eq!(decode_rfc2047("=?utf-8?B?5Y+45Luk?="), "司令");
 
     let tmp = TempTestDir::new("http_ctrl");
     let srv = boot_demo_server(&tmp.path, None, Some(vec!["boss@example.com".to_string()])).await;
@@ -341,8 +344,14 @@ async fn test_http_security_etag_gzip_and_control_actions() {
         }
     };
 
-    assert_eq!(post_ctrl(json!({"action": "pause"})).await["ok"], json!(true));
-    assert_eq!(post_ctrl(json!({"action": "resume"})).await["ok"], json!(true));
+    assert_eq!(
+        post_ctrl(json!({"action": "pause"})).await["ok"],
+        json!(true)
+    );
+    assert_eq!(
+        post_ctrl(json!({"action": "resume"})).await["ok"],
+        json!(true)
+    );
     assert_eq!(
         post_ctrl(json!({"action": "pause_lane", "lane": "shop"})).await["ok"],
         json!(true)
@@ -361,15 +370,18 @@ async fn test_http_security_etag_gzip_and_control_actions() {
         json!(true)
     );
     assert_eq!(
-        post_ctrl(json!({"action": "set_mode", "mode": "live", "confirm": "我确认实盘"})).await["ok"],
+        post_ctrl(json!({"action": "set_mode", "mode": "live", "confirm": "我确认实盘"})).await
+            ["ok"],
         json!(true)
     );
     assert_eq!(
-        post_ctrl(json!({"action": "policy_set", "min_reserve_coins": 300, "autarky": true})).await["ok"],
+        post_ctrl(json!({"action": "policy_set", "min_reserve_coins": 300, "autarky": true})).await
+            ["ok"],
         json!(true)
     );
     assert_eq!(
-        post_ctrl(json!({"action": "memory_pin", "lane": "hub", "text": "记住：6,4 是主基地"})).await["ok"],
+        post_ctrl(json!({"action": "memory_pin", "lane": "hub", "text": "记住：6,4 是主基地"}))
+            .await["ok"],
         json!(true)
     );
     assert_eq!(
@@ -424,11 +436,13 @@ async fn test_http_security_etag_gzip_and_control_actions() {
     assert_eq!(ag_res["ok"], json!(true));
     let new_lid = ag_res["lane"].as_str().unwrap().to_string();
     assert_eq!(
-        post_ctrl(json!({"action": "trigger", "lane": new_lid, "name": "market", "on": true})).await["ok"],
+        post_ctrl(json!({"action": "trigger", "lane": new_lid, "name": "market", "on": true}))
+            .await["ok"],
         json!(true)
     );
     assert_eq!(
-        post_ctrl(json!({"action": "agent_update", "lane": new_lid, "cadence_min": 25})).await["ok"],
+        post_ctrl(json!({"action": "agent_update", "lane": new_lid, "cadence_min": 25})).await
+            ["ok"],
         json!(true)
     );
     assert_eq!(
@@ -437,7 +451,10 @@ async fn test_http_security_etag_gzip_and_control_actions() {
     );
 
     assert_eq!(
-        post_ctrl(json!({"action": "brain_set", "parallel_thinkers": 4, "max_cycles_per_hour": 60})).await["ok"],
+        post_ctrl(
+            json!({"action": "brain_set", "parallel_thinkers": 4, "max_cycles_per_hour": 60})
+        )
+        .await["ok"],
         json!(true)
     );
 
@@ -668,7 +685,9 @@ async fn test_mcp_full_lifecycle_instant_wait_and_hot_restart_lease_recovery() {
         .unwrap();
     let full_tools = r_list46["result"]["tools"].as_array().unwrap();
     assert_eq!(full_tools.len(), 46);
-    assert!(full_tools.iter().any(|t| t["name"] == "get_expedition_status"));
+    assert!(full_tools
+        .iter()
+        .any(|t| t["name"] == "get_expedition_status"));
     assert!(full_tools.iter().any(|t| t["name"] == "get_arena"));
 
     // 5. `possess(agent="shop")`
@@ -706,7 +725,11 @@ async fn test_mcp_full_lifecycle_instant_wait_and_hot_restart_lease_recovery() {
         }),
     )
     .await;
-    assert_eq!(wo_out["ok"], json!(true), "submit_work_order failed: {wo_out}");
+    assert_eq!(
+        wo_out["ok"],
+        json!(true),
+        "submit_work_order failed: {wo_out}"
+    );
     assert_eq!(wo_out["execution"]["verdict"], json!("OK"));
     let wo_id = wo_out["wo_id"].as_str().unwrap().to_string();
 
@@ -1050,11 +1073,7 @@ async fn test_demo_brain_scheduler_no_deadlock_under_concurrent_http() {
         assert_eq!(r_cfg.expect("GET /team/config").status().as_u16(), 200);
         assert_eq!(r_ass.expect("GET /team/assets").status().as_u16(), 200);
         assert_eq!(r_blk.expect("GET /team/blocks").status().as_u16(), 200);
-        saw_cycles = saw_cycles.max(
-            st_val["brain"]["cycles_last_hour"]
-                .as_u64()
-                .unwrap_or(0),
-        );
+        saw_cycles = saw_cycles.max(st_val["brain"]["cycles_last_hour"].as_u64().unwrap_or(0));
     }
 
     assert!(
@@ -1205,7 +1224,10 @@ async fn test_oobe_config_hot_reload_secret_masking_vault_and_backup() {
         .control(&json!({"action": "backup_export", "kind": "full"}))
         .await;
     assert_eq!(full_exp["ok"], json!(true));
-    assert_eq!(full_exp["bundle"]["credentials"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        full_exp["bundle"]["credentials"].as_array().unwrap().len(),
+        1
+    );
 
     let oobe_ok = app
         .control(&json!({"action": "oobe_complete", "completed": true}))

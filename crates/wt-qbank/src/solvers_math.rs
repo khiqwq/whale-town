@@ -54,8 +54,7 @@ fn crt_combine(a1: u64, m1: u64, a2: u64, m2: u64) -> Option<(u64, u64)> {
     }
     // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g).
     let (_, inv, _) = egcd_i128((m1g % m2g) as i128, m2g as i128);
-    let t = ((diff / (g as i128)).rem_euclid(m2g as i128)
-        * inv.rem_euclid(m2g as i128))
+    let t = ((diff / (g as i128)).rem_euclid(m2g as i128) * inv.rem_euclid(m2g as i128))
         % (m2g as i128);
     let residue = ((a1 as i128) + (m1 as i128) * t).rem_euclid(modulus as i128);
     Some((residue as u64, modulus))
@@ -142,10 +141,9 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let day_re = Regex::new(
-        r"第\s*(\d+)\s*(?:天|日|小时|分钟)[^。\n]{0,16}?(?:同时|同日|恰好|同一天)",
-    )
-    .unwrap();
+    let day_re =
+        Regex::new(r"第\s*(\d+)\s*(?:天|日|小时|分钟)[^。\n]{0,16}?(?:同时|同日|恰好|同一天)")
+            .unwrap();
     let base_day = day_re
         .captures(&body)
         .and_then(|c| c.get(1)?.as_str().parse::<u64>().ok())
@@ -166,7 +164,8 @@ pub fn solve_snail(prompt: &str) -> Option<String> {
         || body.contains("青蛙")
         || body.contains("深沟");
     let has_motion = body.contains("爬") || body.contains("升") || body.contains("攀");
-    let has_slip = body.contains("滑") || body.contains("落") || body.contains("退") || body.contains("掉");
+    let has_slip =
+        body.contains("滑") || body.contains("落") || body.contains("退") || body.contains("掉");
     if !(has_scene && has_motion && has_slip) {
         return None;
     }
@@ -239,7 +238,8 @@ pub fn solve_bundle(prompt: &str) -> Option<String> {
 
     // Empty-bottle exchange (`K 个空瓶换 M 瓶`)
     if body.contains("空") && body.contains("瓶") && body.contains("换") {
-        let ex_re = Regex::new(r"(\d+)\s*个?空[^0-9\n]{0,6}?瓶(?:可以|可|能)?换\s*(\d+)\s*瓶").unwrap();
+        let ex_re =
+            Regex::new(r"(\d+)\s*个?空[^0-9\n]{0,6}?瓶(?:可以|可|能)?换\s*(\d+)\s*瓶").unwrap();
         let buy_re = Regex::new(r"买了\s*(\d+)\s*瓶").unwrap();
         if let (Some(ec), Some(bc)) = (ex_re.captures(&body), buy_re.captures(&body)) {
             let need = ec.get(1)?.as_str().parse::<u64>().ok()?;
@@ -293,7 +293,9 @@ pub fn solve_bundle(prompt: &str) -> Option<String> {
         r"(?:带了|手头有|预算(?:为)?|共有|拿)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|银币|元)",
     )
     .unwrap();
-    let asks_max_items = (ask_clause.contains("最多") || ask_clause.contains("一共能拿") || ask_clause.contains("共能得"))
+    let asks_max_items = (ask_clause.contains("最多")
+        || ask_clause.contains("一共能拿")
+        || ask_clause.contains("共能得"))
         && (ask_clause.contains("件")
             || ask_clause.contains("个")
             || ask_clause.contains("份")
@@ -376,9 +378,10 @@ pub fn solve_profit(prompt: &str) -> Option<String> {
 
     // Variant B: Mixed two-ingredient goods sold at uniform price (`10千克核桃和15千克枣混合...`)
     if body.contains("混合") && body.contains("进价") {
-        let mix_q =
-            Regex::new(r"(\d+(?:\.\d+)?)\s*千克([\u{4e00}-\u{9fff}]{1,5})和\s*(\d+(?:\.\d+)?)\s*千克")
-                .unwrap();
+        let mix_q = Regex::new(
+            r"(\d+(?:\.\d+)?)\s*千克([\u{4e00}-\u{9fff}]{1,5})和\s*(\d+(?:\.\d+)?)\s*千克",
+        )
+        .unwrap();
         let mix_c = Regex::new(r"进价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)/千克").unwrap();
         let mix_s =
             Regex::new(r"按每千克\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)(?:出售|卖出|售出)").unwrap();
@@ -455,7 +458,8 @@ pub fn solve_profit(prompt: &str) -> Option<String> {
     }
 
     // Check multi-stage selling first (e.g. sell N1 at P1, discount D sell N2, clearance sell N3 at P3)
-    let revenue = if let Some(multi_rev) = parse_multistage_revenue(after_buy, buy_qty - spoiled_qty)
+    let revenue = if let Some(multi_rev) =
+        parse_multistage_revenue(after_buy, buy_qty - spoiled_qty)
     {
         multi_rev
     } else {
@@ -463,10 +467,8 @@ pub fn solve_profit(prompt: &str) -> Option<String> {
             r"(?:以|按)?每[份件箱斤吨个]\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|银币|元)?[^。；\n]{0,12}?(?:全部)?(?:卖出|售出|售罄|出售|出手|卖光|清仓)",
         )
         .unwrap();
-        let sell_re2 = Regex::new(
-            r"(\d+(?:\.\d+)?)\s*(?:鲸币|金币|银币|元)\s*/\s*[份件箱斤吨个]",
-        )
-        .unwrap();
+        let sell_re2 =
+            Regex::new(r"(\d+(?:\.\d+)?)\s*(?:鲸币|金币|银币|元)\s*/\s*[份件箱斤吨个]").unwrap();
         let sell_re3 = Regex::new(
             r"按\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|银币|元)?[^。；\n]{0,10}?(?:清仓|售罄|卖出|售出)",
         )
@@ -597,12 +599,14 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
     let body = strip_exam_header(prompt);
 
     // Variant 1: WhaleTown Market Two-Plan Non-Stacking Checkout (`两项优惠不可叠加`)
-    if body.contains("两项优惠不可叠加") && body.contains("方案一") && body.contains("方案二") {
+    if body.contains("两项优惠不可叠加") && body.contains("方案一") && body.contains("方案二")
+    {
         let p1_re =
             Regex::new(r"满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)立减\s*(\d+(?:\.\d+)?)").unwrap();
         let p2_re = Regex::new(r"全单\s*([一二三四五六七八九\d.]+\s*折)").unwrap();
         let tot_re =
-            Regex::new(r"(?:标价合计|原价合计|总价为?)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
+            Regex::new(r"(?:标价合计|原价合计|总价为?)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)")
+                .unwrap();
         if let (Some(c1), Some(c2), Some(ct)) = (
             p1_re.captures(&body),
             p2_re.captures(&body),
@@ -665,9 +669,10 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
     // Variant 3: Multi-item cart `N 份 X（单价 P）` or `原价总计 S` / `合计 S` + discount / threshold full-reduction / surcharge
     let pair_re1 =
         Regex::new(r"(\d+)\s*[份件箱个斤][^（(\n]{0,12}[（(]\s*单价\s*(\d+(?:\.\d+)?)").unwrap();
-    let pair_re2 =
-        Regex::new(r"单价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?[^。，；\n]{0,10}?(\d+)\s*[份件箱个斤]")
-            .unwrap();
+    let pair_re2 = Regex::new(
+        r"单价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?[^。，；\n]{0,10}?(\d+)\s*[份件箱个斤]",
+    )
+    .unwrap();
 
     let mut subtotal: Option<f64> = None;
     let pairs1: Vec<(f64, f64)> = pair_re1
@@ -698,22 +703,15 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
 
     // Variant 2.5: Two-category split cart where one category participates in full-reduction and the other
     // explicitly does NOT (`不参与满...减...`), stacked with member/storewide discount + optional unconditional voucher!
-    let orig_item_re =
-        Regex::new(r"原价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
+    let orig_item_re = Regex::new(r"原价\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
     let orig_matches: Vec<(usize, f64)> = orig_item_re
         .captures_iter(&body)
-        .filter_map(|c| {
-            Some((
-                c.get(0)?.end(),
-                c.get(1)?.as_str().parse::<f64>().ok()?,
-            ))
-        })
+        .filter_map(|c| Some((c.get(0)?.end(), c.get(1)?.as_str().parse::<f64>().ok()?)))
         .collect();
 
-    let voucher_re = Regex::new(
-        r"(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?(?:的)?无门槛(?:代金|现金|优惠|立减)券",
-    )
-    .unwrap();
+    let voucher_re =
+        Regex::new(r"(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?(?:的)?无门槛(?:代金|现金|优惠|立减)券")
+            .unwrap();
     let voucher_off = voucher_re
         .captures(&body)
         .and_then(|c| c.get(1))
@@ -780,7 +778,10 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
     }
 
     // Also support explicit cart subtotal `原价总计 S` / `总计 S 鲸币/金币/元` (or sum of distinct `原价` items) when paired with `满...减`!
-    if subtotal.is_none() && body.contains("满") && body.contains("减") && !body.contains("原价总额是多少")
+    if subtotal.is_none()
+        && body.contains("满")
+        && body.contains("减")
+        && !body.contains("原价总额是多少")
     {
         let tot_re = Regex::new(
             r"(?:原价总计|标价总计|原价合计|标价合计|总计|合计)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)",
@@ -802,9 +803,10 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
     let every_full_re =
         Regex::new(r"每满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减\s*(\d+(?:\.\d+)?)")
             .unwrap();
-    let single_full_re =
-        Regex::new(r"满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减(?:免)?\s*(\d+(?:\.\d+)?)")
-            .unwrap();
+    let single_full_re = Regex::new(
+        r"满\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?\s*(?:立)?减(?:免)?\s*(\d+(?:\.\d+)?)",
+    )
+    .unwrap();
 
     let disc_match = disc_re.captures(&body);
     let every_match = every_full_re.captures(&body);
@@ -829,7 +831,8 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
         } else {
             // Unconditional tail reduction (`减免了 20 鲸币尾数`)
             let direct_cut_re =
-                Regex::new(r"(?:减免了?|立减|优惠了?)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?").unwrap();
+                Regex::new(r"(?:减免了?|立减|优惠了?)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?")
+                    .unwrap();
             if let Some(dc) = direct_cut_re.captures(&body) {
                 let cut = dc.get(1)?.as_str().parse::<f64>().ok()?;
                 return Some(cur - cut);
@@ -869,8 +872,7 @@ pub fn solve_shop(prompt: &str) -> Option<String> {
         let pct = pc.get(1)?.as_str().parse::<f64>().ok()?;
         total *= 1.0 + pct / 100.0;
     } else {
-        let flat_add_re =
-            Regex::new(r"加收\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?").unwrap();
+        let flat_add_re = Regex::new(r"加收\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)?").unwrap();
         if let Some(ac) = flat_add_re.captures(&body) {
             let add = ac.get(1)?.as_str().parse::<f64>().ok()?;
             total += add;
@@ -906,9 +908,10 @@ fn solve_three_sets(body: &str) -> Option<String> {
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok())?;
 
     let before_pair = body.split("同时").next().unwrap_or(body);
-    let single_re =
-        Regex::new(r"(?:会|经营|参加|选修|订阅)[\u{4e00}-\u{9fff}A-Za-z]{1,8}?的有?\s*(\d+)\s*(?:人|名|家|户)")
-            .unwrap();
+    let single_re = Regex::new(
+        r"(?:会|经营|参加|选修|订阅)[\u{4e00}-\u{9fff}A-Za-z]{1,8}?的有?\s*(\d+)\s*(?:人|名|家|户)",
+    )
+    .unwrap();
     let singles: Vec<i64> = single_re
         .captures_iter(before_pair)
         .filter_map(|c| c.get(1)?.as_str().parse::<i64>().ok())
@@ -929,8 +932,13 @@ fn solve_three_sets(body: &str) -> Option<String> {
     let s1: i64 = singles[..3].iter().sum();
     let s2: i64 = pairs[..3].iter().sum();
 
-    let all3_re = Regex::new(r"三(?:项|种)[^0-9？?\n]{0,8}?都(?:会|经营|参加|选修|订阅)?的有?\s*(\d+)\s*人").unwrap();
-    let none3_re = Regex::new(r"三(?:项|种)[^0-9？?\n]{0,8}?都不(?:会|经营|参加|选修|订阅)?的有?\s*(\d+)\s*人").unwrap();
+    let all3_re =
+        Regex::new(r"三(?:项|种)[^0-9？?\n]{0,8}?都(?:会|经营|参加|选修|订阅)?的有?\s*(\d+)\s*人")
+            .unwrap();
+    let none3_re = Regex::new(
+        r"三(?:项|种)[^0-9？?\n]{0,8}?都不(?:会|经营|参加|选修|订阅)?的有?\s*(\d+)\s*人",
+    )
+    .unwrap();
 
     let ask_clause = body
         .rsplit_once(['。', '；', '\n'])
@@ -1017,16 +1025,15 @@ fn solve_two_sets(body: &str) -> Option<String> {
 
     // Total population (optional when asking union from |A|, |B|, |A∩B|)
     let tot_re =
-        Regex::new(r"(?:商会有|共有|单位有|班有|全班|总共有?)\s*(\d+)\s*(?:名|位|个|人|家|户)").unwrap();
+        Regex::new(r"(?:商会有|共有|单位有|班有|全班|总共有?)\s*(\d+)\s*(?:名|位|个|人|家|户)")
+            .unwrap();
     let total = tot_re
         .captures(body)
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok());
 
     // Neither (`还有 N 人既不...` / `两样都不会的有 N 人` / `都不经营的有 N 人`)
-    let neither_re1 = Regex::new(
-        r"(\d+)\s*(?:人|名|家|户)(?:既不|两样都不|两种都不|都不)",
-    )
-    .unwrap();
+    let neither_re1 =
+        Regex::new(r"(\d+)\s*(?:人|名|家|户)(?:既不|两样都不|两种都不|都不)").unwrap();
     let neither_re2 = Regex::new(
         r"(?:既不[^0-9？?\n]{1,20}|两样都不[\u{4e00}-\u{9fff}]{0,4}|两种都不[\u{4e00}-\u{9fff}]{0,4}|都不[\u{4e00}-\u{9fff}]{1,6})的有?\s*(\d+)\s*(?:人|名|家|户)",
     )
@@ -1037,10 +1044,9 @@ fn solve_two_sets(body: &str) -> Option<String> {
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok());
 
     // Both (`有 N 人既...也/又...` / `同时经营...的有 N 人` / `两样都会的有 N 人`)
-    let both_re1 = Regex::new(
-        r"(\d+)\s*(?:人|名|家|户)(?:既[\u{4e00}-\u{9fff}]{1,12}?(?:也|又)|同时)",
-    )
-    .unwrap();
+    let both_re1 =
+        Regex::new(r"(\d+)\s*(?:人|名|家|户)(?:既[\u{4e00}-\u{9fff}]{1,12}?(?:也|又)|同时)")
+            .unwrap();
     let both_re2 = Regex::new(
         r"(?:同时[\u{4e00}-\u{9fff}和与]{2,16}|两样都[\u{4e00}-\u{9fff}]{1,4}|两种都[\u{4e00}-\u{9fff}]{1,4})的有?\s*(\d+)\s*(?:人|名|家|户)",
     )
@@ -1061,7 +1067,8 @@ fn solve_two_sets(body: &str) -> Option<String> {
             let nei = tot_opt.map(|t| t - u);
             (b, u, nei)
         }
-        (Some(tot), None, None) if body.contains("每人至少") || body.contains("人人至少") => {
+        (Some(tot), None, None) if body.contains("每人至少") || body.contains("人人至少") =>
+        {
             let u = tot;
             let b = count_a + count_b - u;
             (b, u, Some(0))
@@ -1169,7 +1176,10 @@ pub fn solve_reverse(prompt: &str) -> Option<String> {
     }
 
     // Subfamily B: Iterative `每次翻倍/变为 M 倍，再吃/卖/喝/送/花掉 D (或加 D)，经过 K 次剩 R`
-    if body.contains("最初") || body.contains("原来有") || body.contains("原有") || body.contains("起初")
+    if body.contains("最初")
+        || body.contains("原来有")
+        || body.contains("原有")
+        || body.contains("起初")
     {
         if let Some(ans) = solve_iterative_reverse(&body) {
             return Some(ans);
@@ -1195,9 +1205,10 @@ fn solve_iterative_reverse(body: &str) -> Option<String> {
         let more_re =
             Regex::new(r"一半(?:又|再)?(?:多(?:吃|卖|拿|用|送)?|零)\s*([一二两三四五六七八九十\d]+)\s*[个只份件枚斤]")
                 .unwrap();
-        let less_re =
-            Regex::new(r"一半(?:少(?:吃|卖|拿|用|送)?|还差)\s*([一二两三四五六七八九十\d]+)\s*[个只份件枚斤]")
-                .unwrap();
+        let less_re = Regex::new(
+            r"一半(?:少(?:吃|卖|拿|用|送)?|还差)\s*([一二两三四五六七八九十\d]+)\s*[个只份件枚斤]",
+        )
+        .unwrap();
 
         let delta: i64 = if let Some(c) = more_re.captures(body) {
             // Remaining = x/2 - d  =>  x = (rem + d) * 2
@@ -1211,10 +1222,9 @@ fn solve_iterative_reverse(body: &str) -> Option<String> {
 
         let morning_re =
             Regex::new(r"第\s*([一二两三四五六七八九十\d]+)\s*天(?:早上|清晨|还没吃)").unwrap();
-        let steps_re = Regex::new(
-            r"(?:经过|连续|一共|共)?\s*([一二两三四五六七八九十\d]+)\s*(?:次|天|道|轮)",
-        )
-        .unwrap();
+        let steps_re =
+            Regex::new(r"(?:经过|连续|一共|共)?\s*([一二两三四五六七八九十\d]+)\s*(?:次|天|道|轮)")
+                .unwrap();
         let rem_re = Regex::new(
             r"(?:只剩|还剩|剩下|剩余|剩)\s*([一二两三四五六七八九十\d]+)\s*[个只份件枚斤]?",
         )
@@ -1243,10 +1253,12 @@ fn solve_iterative_reverse(body: &str) -> Option<String> {
     }
 
     // 2. Multiplying ("每次翻倍/变为 M 倍，再吃/喝/卖/送/付 D 个，经过 K 次后还剩/恰好用完 R")
-    let mult: i64 = if body.contains("翻倍") || body.contains("翻一倍") || body.contains("加倍") {
+    let mult: i64 = if body.contains("翻倍") || body.contains("翻一倍") || body.contains("加倍")
+    {
         2
     } else {
-        let m_re = Regex::new(r"(?:变为原来的?|乘以?)\s*([一二两三四五六七八九十\d]+)\s*倍?").unwrap();
+        let m_re =
+            Regex::new(r"(?:变为原来的?|乘以?)\s*([一二两三四五六七八九十\d]+)\s*倍?").unwrap();
         m_re.captures(body)
             .and_then(|c| parse_cn_or_int(c.get(1)?.as_str()))? as i64
     };
@@ -1283,14 +1295,15 @@ fn solve_iterative_reverse(body: &str) -> Option<String> {
         return None;
     }
 
-    let rem: i64 = if body.contains("喝光") || body.contains("用完") || body.contains("一滴不剩") || body.contains("分文不剩")
+    let rem: i64 = if body.contains("喝光")
+        || body.contains("用完")
+        || body.contains("一滴不剩")
+        || body.contains("分文不剩")
     {
         0
     } else {
-        let rem_re = Regex::new(
-            r"(?:只剩|还剩|剩下|剩余|剩)\s*([一二两三四五六七八九十\d]+)",
-        )
-        .unwrap();
+        let rem_re =
+            Regex::new(r"(?:只剩|还剩|剩下|剩余|剩)\s*([一二两三四五六七八九十\d]+)").unwrap();
         rem_re
             .captures(body)
             .and_then(|c| parse_cn_or_int(c.get(1)?.as_str()))? as i64
@@ -1384,14 +1397,17 @@ pub fn solve_tiered_fee(prompt: &str) -> Option<String> {
     let body = strip_exam_header(prompt);
 
     // 1. WhaleTown Warehouse Tiered Storage (`阶梯仓储规章`)
-    if body.contains("阶梯仓储规章") || (body.contains("免费寄存") && body.contains("仓储费")) {
+    if body.contains("阶梯仓储规章") || (body.contains("免费寄存") && body.contains("仓储费"))
+    {
         if let Some(ans) = solve_warehouse_storage_tier(&body) {
             return Some(ans);
         }
     }
 
     // 2. WhaleTown Port Berth / Entry Rules (`入港规章` / `停泊费` / `入港费`)
-    if body.contains("停泊费") || body.contains("入港规章") || (body.contains("入港费") && body.contains("基础"))
+    if body.contains("停泊费")
+        || body.contains("入港规章")
+        || (body.contains("入港费") && body.contains("基础"))
     {
         if let Some(ans) = solve_port_fee(&body) {
             return Some(ans);
@@ -1413,12 +1429,16 @@ pub fn solve_tiered_fee(prompt: &str) -> Option<String> {
 
 fn solve_warehouse_storage_tier(body: &str) -> Option<String> {
     let free_re = Regex::new(r"前\s*(\d+)\s*天[^；。\n]*免费").unwrap();
-    let mid_re =
-        Regex::new(r"第\s*(\d+)\s*天至第\s*(\d+)\s*天[^；。\n]*每天收费\s*(\d+)").unwrap();
+    let mid_re = Regex::new(r"第\s*(\d+)\s*天至第\s*(\d+)\s*天[^；。\n]*每天收费\s*(\d+)").unwrap();
     let top_re = Regex::new(r"第\s*(\d+)\s*天起每天收费\s*(\d+)").unwrap();
     let stay_re = Regex::new(r"共\s*(\d+)\s*天").unwrap();
 
-    let free_days = free_re.captures(body)?.get(1)?.as_str().parse::<u64>().ok()?;
+    let free_days = free_re
+        .captures(body)?
+        .get(1)?
+        .as_str()
+        .parse::<u64>()
+        .ok()?;
     let mc = mid_re.captures(body)?;
     let mid_start = mc.get(1)?.as_str().parse::<u64>().ok()?;
     let mid_end = mc.get(2)?.as_str().parse::<u64>().ok()?;
@@ -1426,7 +1446,12 @@ fn solve_warehouse_storage_tier(body: &str) -> Option<String> {
     let tc = top_re.captures(body)?;
     let top_start = tc.get(1)?.as_str().parse::<u64>().ok()?;
     let top_rate = tc.get(2)?.as_str().parse::<u64>().ok()?;
-    let total_days = stay_re.captures(body)?.get(1)?.as_str().parse::<u64>().ok()?;
+    let total_days = stay_re
+        .captures(body)?
+        .get(1)?
+        .as_str()
+        .parse::<u64>()
+        .ok()?;
 
     let mut fee = 0u64;
     for d in 1..=total_days {
@@ -1444,7 +1469,12 @@ fn solve_warehouse_storage_tier(body: &str) -> Option<String> {
 fn solve_port_fee(body: &str) -> Option<String> {
     let base_re =
         Regex::new(r"基础(?:停泊费|入港费|泊位费)?\s*(?:为)?\s*(\d+)\s*(?:鲸币|金币)").unwrap();
-    let base = base_re.captures(body)?.get(1)?.as_str().parse::<f64>().ok()?;
+    let base = base_re
+        .captures(body)?
+        .get(1)?
+        .as_str()
+        .parse::<f64>()
+        .ok()?;
 
     let over_re = Regex::new(
         r"(严格超过|严格大于|达到或超过|超过|大于)\s*(\d+)\s*(?:单位)?[^。；\n]{0,20}?(?:加收)?(?:超重费)?\s*(\d+)",
@@ -1482,9 +1512,10 @@ fn solve_port_fee(body: &str) -> Option<String> {
     }
 
     // Gold card vs guild half-price
-    let has_card = (body.contains("持有商会金卡") || body.contains("持商会金卡") || body.contains("持有金卡"))
-        && !body.contains("未持有")
-        && !body.contains("不持有");
+    let has_card =
+        (body.contains("持有商会金卡") || body.contains("持商会金卡") || body.contains("持有金卡"))
+            && !body.contains("未持有")
+            && !body.contains("不持有");
     let cut_re = Regex::new(r"金卡[^。；\n]{0,12}?减免\s*(\d+)").unwrap();
     if has_card {
         if let Some(cc) = cut_re.captures(body) {
@@ -1511,7 +1542,8 @@ fn solve_step_ceiling_fee(body: &str) -> Option<String> {
         let first_re = Regex::new(r"首小时收费\s*(\d+(?:\.\d+)?)").unwrap();
         let half_re = Regex::new(r"每半小时(?:收费|加收)\s*(\d+(?:\.\d+)?)").unwrap();
         let dur_re =
-            Regex::new(r"停车\s*(\d+(?:\.\d+)?)\s*小时(?:\s*(\d+(?:\.\d+)?)\s*分(?:钟)?)?").unwrap();
+            Regex::new(r"停车\s*(\d+(?:\.\d+)?)\s*小时(?:\s*(\d+(?:\.\d+)?)\s*分(?:钟)?)?")
+                .unwrap();
         if let (Some(fc), Some(hc)) = (first_re.captures(body), half_re.captures(body)) {
             let tail = &body[hc.get(0)?.end()..];
             if let Some(dc) = dur_re.captures_iter(tail).last() {
@@ -1541,10 +1573,9 @@ fn solve_step_ceiling_fee(body: &str) -> Option<String> {
             r"每(?:增加|续重)?\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)(?:加收|收费)\s*(\d+(?:\.\d+)?)",
         )
         .unwrap();
-        let w_re = Regex::new(
-            r"(?:包裹|货物|快件|邮件|重|重量(?:为)?)\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)",
-        )
-        .unwrap();
+        let w_re =
+            Regex::new(r"(?:包裹|货物|快件|邮件|重|重量(?:为)?)\s*(\d+(?:\.\d+)?)\s*(?:千克|公斤)")
+                .unwrap();
         if let (Some(bc), Some(sc)) = (base_re.captures(body), step_re.captures(body)) {
             let tail = &body[sc.get(0)?.end()..];
             if let Some(wc) = w_re.captures_iter(tail).last() {
@@ -1570,10 +1601,9 @@ fn solve_step_ceiling_fee(body: &str) -> Option<String> {
         .unwrap();
         let step_re =
             Regex::new(r"每公里(?:加收|收费)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)").unwrap();
-        let dist_re = Regex::new(
-            r"(?:距离|行驶了?|传送距离|路程(?:为)?|全程|乘车)\s*(\d+(?:\.\d+)?)\s*公里",
-        )
-        .unwrap();
+        let dist_re =
+            Regex::new(r"(?:距离|行驶了?|传送距离|路程(?:为)?|全程|乘车)\s*(\d+(?:\.\d+)?)\s*公里")
+                .unwrap();
         if let (Some(bc), Some(sc)) = (base_re.captures(body), step_re.captures(body)) {
             let tail = &body[sc.get(0)?.end()..];
             if let Some(dc) = dist_re.captures_iter(tail).last() {
@@ -1596,7 +1626,8 @@ fn solve_progressive_brackets(body: &str) -> Option<String> {
         let unit_re = Regex::new(r"基础清关费每吨\s*(\d+(?:\.\d+)?)").unwrap();
         let lim_re = Regex::new(r"超过\s*(\d+(?:\.\d+)?)\s*吨").unwrap();
         let disc_re = Regex::new(r"每吨减免\s*(\d+(?:\.\d+)?)").unwrap();
-        let qty_re = Regex::new(r"(?:报关了?|实际申报了?|共申报了?)\s*(\d+(?:\.\d+)?)\s*吨").unwrap();
+        let qty_re =
+            Regex::new(r"(?:报关了?|实际申报了?|共申报了?)\s*(\d+(?:\.\d+)?)\s*吨").unwrap();
         if let (Some(uc), Some(lc), Some(dc), Some(qc)) = (
             unit_re.captures(body),
             lim_re.captures(body),
@@ -1627,10 +1658,13 @@ fn solve_progressive_brackets(body: &str) -> Option<String> {
     // B. Tiered electricity bill -> solve kWh (`阶梯电价...电费总计 E 元`)
     if body.contains("电费总计") && body.contains("每度") {
         let tot_re = Regex::new(r"电费总计\s*(\d+(?:\.\d+)?)\s*元").unwrap();
-        let m1_re = Regex::new(r"(\d+)\s*度以内[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元").unwrap();
+        let m1_re =
+            Regex::new(r"(\d+)\s*度以内[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元").unwrap();
         let m2_re =
-            Regex::new(r"(\d+)\s*至\s*(\d+)\s*度[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元").unwrap();
-        let m3_re = Regex::new(r"(\d+)\s*度以上[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元").unwrap();
+            Regex::new(r"(\d+)\s*至\s*(\d+)\s*度[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元")
+                .unwrap();
+        let m3_re =
+            Regex::new(r"(\d+)\s*度以上[^0-9\n]{0,12}?每度\s*(\d+(?:\.\d+)?)\s*元").unwrap();
         if let (Some(tc), Some(c1), Some(c2), Some(c3)) = (
             tot_re.captures(body),
             m1_re.captures(body),
@@ -1656,10 +1690,9 @@ fn solve_progressive_brackets(body: &str) -> Option<String> {
     }
 
     // C. 3-tier progressive commodity discount (`T1以内按原价/不打折；T1到/至T2部分打D2折；超过T2部分打D3折`)
-    let unit_re = Regex::new(
-        r"(?:原价|单价)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)(?:/[吨个件箱斤])?",
-    )
-    .unwrap();
+    let unit_re =
+        Regex::new(r"(?:原价|单价)\s*(\d+(?:\.\d+)?)\s*(?:鲸币|金币|元)(?:/[吨个件箱斤])?")
+            .unwrap();
     let t1_re = Regex::new(r"(\d+(?:\.\d+)?)\s*[吨个件箱斤]以内").unwrap();
     let t2_re = Regex::new(
         r"(\d+(?:\.\d+)?)\s*(?:[吨个件箱斤]?(?:到|至))\s*(\d+(?:\.\d+)?)\s*[吨个件箱斤]部分[^；。\n]{0,12}?打\s*([一二三四五六七八九\d.]+\s*折)",
@@ -1710,9 +1743,11 @@ fn solve_progressive_brackets(body: &str) -> Option<String> {
     )
     .unwrap();
     let b2_q = Regex::new(r"(?:采购了?|购买了?)\s*(\d+(?:\.\d+)?)\s*[斤吨件箱个]").unwrap();
-    if let (Some(pc), Some(tc), Some(qc)) =
-        (b2_p.captures(body), b2_t.captures(body), b2_q.captures(body))
-    {
+    if let (Some(pc), Some(tc), Some(qc)) = (
+        b2_p.captures(body),
+        b2_t.captures(body),
+        b2_q.captures(body),
+    ) {
         let price = pc.get(1)?.as_str().parse::<f64>().ok()?;
         let thr = tc.get(1)?.as_str().parse::<f64>().ok()?;
         let rate = parse_discount_token(tc.get(2)?.as_str())?;
@@ -1734,10 +1769,9 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
     // 1. Sum-Difference pair (`一套 A 和 B 打包总价共 T 鲸币，已知 A 比 B 贵 D 鲸币`)
     if body.contains("打包总价") && body.contains("贵") {
         let tot_re = Regex::new(r"总价共?\s*(\d+)\s*(?:鲸币|金币|元)").unwrap();
-        let cmp_re = Regex::new(
-            r"已知([\u{4e00}-\u{9fff}]{1,6})比([\u{4e00}-\u{9fff}]{1,6})贵\s*(\d+)",
-        )
-        .unwrap();
+        let cmp_re =
+            Regex::new(r"已知([\u{4e00}-\u{9fff}]{1,6})比([\u{4e00}-\u{9fff}]{1,6})贵\s*(\d+)")
+                .unwrap();
         let ask_re = Regex::new(r"单买一件([\u{4e00}-\u{9fff}]{1,6})").unwrap();
         if let (Some(tc), Some(cc), Some(ac)) = (
             tot_re.captures(&body),
@@ -1779,7 +1813,10 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
     }
 
     // 3. Harmonic round-trip average speed (`单趟距离为 D 海里...去程逆风时速 V1...返程顺风时速 V2...平均时速`)
-    if body.contains("往返") && body.contains("去程") && body.contains("返程") && body.contains("时速")
+    if body.contains("往返")
+        && body.contains("去程")
+        && body.contains("返程")
+        && body.contains("时速")
     {
         let v1_re = Regex::new(r"去程[^0-9\n]{0,10}?时速为?\s*(\d+(?:\.\d+)?)").unwrap();
         let v2_re = Regex::new(r"返程[^0-9\n]{0,10}?时速为?\s*(\d+(?:\.\d+)?)").unwrap();
@@ -1811,11 +1848,7 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
         if hms.len() == 2 {
             if let Some(lc) = load_re.captures(&body) {
                 let load_m = lc.get(1)?.as_str().parse::<u64>().ok()?;
-                let total_m = hms
-                    .iter()
-                    .map(|&(h, m)| h * 60 + m)
-                    .sum::<u64>()
-                    + load_m;
+                let total_m = hms.iter().map(|&(h, m)| h * 60 + m).sum::<u64>() + load_m;
                 if body.contains("多少分钟") || body.contains("合计耗时多少分") {
                     return Some((total_m.to_string(), "voyage_minutes"));
                 }
@@ -1824,13 +1857,16 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
     }
 
     // 5. Break-even production (`固定成本 F，变动成本 V，售价 P，达到收支平衡...至少生产并售出多少`)
-    if body.contains("固定成本") && body.contains("变动成本") && body.contains("收支平衡") {
+    if body.contains("固定成本") && body.contains("变动成本") && body.contains("收支平衡")
+    {
         let f_re = Regex::new(r"固定成本为?(?:每月|每年)?\s*(\d+(?:\.\d+)?)").unwrap();
         let v_re = Regex::new(r"变动成本为?\s*(\d+(?:\.\d+)?)").unwrap();
         let p_re = Regex::new(r"售价为?\s*(\d+(?:\.\d+)?)").unwrap();
-        if let (Some(fc), Some(vc), Some(pc)) =
-            (f_re.captures(&body), v_re.captures(&body), p_re.captures(&body))
-        {
+        if let (Some(fc), Some(vc), Some(pc)) = (
+            f_re.captures(&body),
+            v_re.captures(&body),
+            p_re.captures(&body),
+        ) {
             let fixed = fc.get(1)?.as_str().parse::<f64>().ok()?;
             let var = vc.get(1)?.as_str().parse::<f64>().ok()?;
             let price = pc.get(1)?.as_str().parse::<f64>().ok()?;

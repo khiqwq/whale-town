@@ -89,8 +89,7 @@ pub struct PersistedMcpSession {
     pub full: bool,
 }
 
-pub type OnReleaseCallback =
-    Arc<dyn Fn(&str, &LeaseHolder, &str, &[WakeEntry]) + Send + Sync>;
+pub type OnReleaseCallback = Arc<dyn Fn(&str, &LeaseHolder, &str, &[WakeEntry]) + Send + Sync>;
 
 struct PossessionInner {
     holders: BTreeMap<String, LeaseHolder>,
@@ -131,17 +130,15 @@ impl Possession {
                 if let Some(obj) = doc.as_object() {
                     if let Some(sess_obj) = obj.get("sessions").and_then(Value::as_object) {
                         for (sid, sv) in sess_obj {
-                            if let Ok(ps) = serde_json::from_value::<PersistedMcpSession>(sv.clone())
+                            if let Ok(ps) =
+                                serde_json::from_value::<PersistedMcpSession>(sv.clone())
                             {
                                 persisted_sessions.insert(sid.clone(), ps);
                             }
                         }
                     }
 
-                    let leases_obj = obj
-                        .get("leases")
-                        .and_then(Value::as_object)
-                        .unwrap_or(obj);
+                    let leases_obj = obj.get("leases").and_then(Value::as_object).unwrap_or(obj);
 
                     for (lane, lv) in leases_obj {
                         if lane == "leases" || lane == "sessions" || lane == "updated_at" {
@@ -332,14 +329,7 @@ impl Possession {
         Value::Object(out)
     }
 
-    pub fn take(
-        &self,
-        lane: &str,
-        session: &str,
-        client: &str,
-        note: &str,
-        force: bool,
-    ) -> Value {
+    pub fn take(&self, lane: &str, session: &str, client: &str, note: &str, force: bool) -> Value {
         if !self.roster.has_lane(lane) {
             return json!({
                 "ok": false,
@@ -617,12 +607,7 @@ impl Possession {
         };
         let mins = (self.idle_sec / 60.0) as i64;
         for lid in &idle {
-            self.release(
-                lid,
-                None,
-                "",
-                &format!("闲置超过 {mins} 分钟，自动交还"),
-            );
+            self.release(lid, None, "", &format!("闲置超过 {mins} 分钟，自动交还"));
         }
         if !self.allowed() {
             self.release_all("老板关掉了「允许外部 agent 接管」");

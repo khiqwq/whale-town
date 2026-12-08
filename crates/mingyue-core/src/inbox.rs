@@ -19,11 +19,7 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn new(
-        client: WhaleClient,
-        cred_store: Arc<CredentialStore>,
-        roster: Arc<Roster>,
-    ) -> Self {
+    pub fn new(client: WhaleClient, cred_store: Arc<CredentialStore>, roster: Arc<Roster>) -> Self {
         Self {
             client,
             cred_store,
@@ -33,13 +29,7 @@ impl Inbox {
         }
     }
 
-    pub async fn read(
-        &self,
-        slug: &str,
-        limit: usize,
-        max_age: f64,
-        fresh: bool,
-    ) -> Value {
+    pub async fn read(&self, slug: &str, limit: usize, max_age: f64, fresh: bool) -> Value {
         if self.roster.get_resident(slug).is_none() {
             return json!({"ok": false, "error": format!("没有居民 {slug}")});
         }
@@ -208,7 +198,10 @@ impl Inbox {
                     .into_iter()
                     .filter_map(|m| {
                         let mo = m.as_object()?;
-                        let from_rid = mo.get("from_resident_id").and_then(Value::as_str).unwrap_or("");
+                        let from_rid = mo
+                            .get("from_resident_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
                         let mine = !me_rid.is_empty() && from_rid == me_rid;
                         let frm = if mine {
                             "我方".to_string()

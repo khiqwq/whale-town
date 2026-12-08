@@ -68,7 +68,11 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let dashboard_dir = manifest_dir.join("..").join("..").join("mingyue").join("dashboard");
+    let dashboard_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("mingyue")
+        .join("dashboard");
     println!("cargo:rerun-if-changed={}", dashboard_dir.display());
 
     let mut files = Vec::new();

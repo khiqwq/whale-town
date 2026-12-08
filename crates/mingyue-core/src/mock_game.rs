@@ -107,14 +107,8 @@ impl MockWorld {
                 "ROASTED_POTATO".into(),
                 BTreeMap::from([("NORMAL".into(), 6)]),
             );
-            goods.insert(
-                "FIELD_BREAD".into(),
-                BTreeMap::from([("NORMAL".into(), 4)]),
-            );
-            goods.insert(
-                "CORN_CAKE".into(),
-                BTreeMap::from([("NORMAL".into(), 4)]),
-            );
+            goods.insert("FIELD_BREAD".into(), BTreeMap::from([("NORMAL".into(), 4)]));
+            goods.insert("CORN_CAKE".into(), BTreeMap::from([("NORMAL".into(), 4)]));
 
             let mut skills = vec!["cook_basic".to_string()];
             let mut seeds = Vec::new();
@@ -786,7 +780,10 @@ fn build_mock_router(world: Arc<MockWorld>) -> Router {
         .route("/auth/verify", post(h_auth_verify))
         .route("/auth/online", post(h_wake))
         .route("/auth/wake", post(h_wake))
-        .route("/auth/offline/check", get(h_offline_check).post(h_offline_check))
+        .route(
+            "/auth/offline/check",
+            get(h_offline_check).post(h_offline_check),
+        )
         .route("/auth/offline", post(h_sleep))
         .route("/auth/reconnect/start", post(h_exam_start))
         .route("/auth/reconnect/verify", post(h_reconnect_verify))
@@ -1217,7 +1214,11 @@ async fn h_cook(
         .and_then(Value::as_str)
         .unwrap_or("ROASTED_POTATO")
         .to_ascii_uppercase();
-    let batches = body.get("batches").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let batches = body
+        .get("batches")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
     let Some(r) = g.residents.get_mut(&rid) else {
         return api_err(404, "NOT_FOUND", "not found");
     };
@@ -1441,10 +1442,7 @@ async fn h_wh_deposit(
                     .or_insert_with(|| json!({}))
                     .as_object_mut();
                 if let Some(go) = gd {
-                    let qm = go
-                        .entry(code)
-                        .or_insert_with(|| json!({}))
-                        .as_object_mut();
+                    let qm = go.entry(code).or_insert_with(|| json!({})).as_object_mut();
                     if let Some(qmo) = qm {
                         let prev = qmo.get(qual).and_then(Value::as_i64).unwrap_or(0);
                         qmo.insert(qual.into(), json!(prev + qty));
@@ -1546,7 +1544,11 @@ async fn h_wh_upgrade(
         return resp;
     }
     let gid = body.get("grid_id").and_then(Value::as_str).unwrap_or("");
-    let levels = body.get("levels").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let levels = body
+        .get("levels")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
     if let Some(wh) = g.warehouses.get_mut(gid) {
         let cap = wh.get("capacity").and_then(Value::as_i64).unwrap_or(200) + 100 * levels;
         wh.insert("capacity".into(), json!(cap));
@@ -1657,10 +1659,7 @@ async fn h_tp_fill(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let lid = body
-        .get("listing_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let lid = body.get("listing_id").and_then(Value::as_str).unwrap_or("");
     let Some(pos) = g
         .listings
         .iter()
@@ -1694,10 +1693,7 @@ async fn h_tp_cancel(
     if let Err(resp) = auth_rid(&g, &headers) {
         return resp;
     }
-    let lid = body
-        .get("listing_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let lid = body.get("listing_id").and_then(Value::as_str).unwrap_or("");
     g.listings
         .retain(|l| l.get("listing_id").and_then(Value::as_str) != Some(lid));
     Json(json!({ "ok": true, "listing_id": lid })).into_response()
@@ -1912,18 +1908,14 @@ async fn h_farm_propagate(
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    let sp_id = body
-        .get("species_id")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+    let sp_id = body.get("species_id").and_then(Value::as_str).unwrap_or("");
     let res_type = body
         .get("resource_type")
         .and_then(Value::as_str)
         .unwrap_or("WOOD")
         .to_ascii_lowercase();
     if let Some(r) = g.residents.get_mut(&rid) {
-        *r.inv.entry(res_type).or_insert(0) =
-            (r.inv.get("wood").copied().unwrap_or(5) - 5).max(0);
+        *r.inv.entry(res_type).or_insert(0) = (r.inv.get("wood").copied().unwrap_or(5) - 5).max(0);
         for sd in &mut r.seeds {
             if sd.get("species_id").and_then(Value::as_str) == Some(sp_id) {
                 let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(1);
@@ -1971,9 +1963,12 @@ async fn h_road_repair(
         _ => 210,
     };
     if let Some(r) = g.residents.get_mut(&rid) {
-        *r.inv.entry("ore".into()).or_insert(0) = (r.inv.get("ore").copied().unwrap_or(20) - 20).max(0);
-        *r.inv.entry("wood".into()).or_insert(0) = (r.inv.get("wood").copied().unwrap_or(15) - 15).max(0);
-        *r.inv.entry("salt".into()).or_insert(0) = (r.inv.get("salt").copied().unwrap_or(5) - 5).max(0);
+        *r.inv.entry("ore".into()).or_insert(0) =
+            (r.inv.get("ore").copied().unwrap_or(20) - 20).max(0);
+        *r.inv.entry("wood".into()).or_insert(0) =
+            (r.inv.get("wood").copied().unwrap_or(15) - 15).max(0);
+        *r.inv.entry("salt".into()).or_insert(0) =
+            (r.inv.get("salt").copied().unwrap_or(5) - 5).max(0);
         r.coins += sub_coins;
     }
     Json(json!({
@@ -2104,8 +2099,14 @@ async fn h_dm_thread(
         .dms
         .iter()
         .filter(|m| {
-            let f = m.get("from_resident_id").and_then(Value::as_str).unwrap_or("");
-            let t = m.get("to_resident_id").and_then(Value::as_str).unwrap_or("");
+            let f = m
+                .get("from_resident_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let t = m
+                .get("to_resident_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             (f == rid && t == peer) || (f == peer && t == rid)
         })
         .cloned()
@@ -2328,11 +2329,19 @@ async fn h_arena(State(w): State<Arc<MockWorld>>) -> Response {
 }
 
 async fn h_spec_market_summary(State(w): State<Arc<MockWorld>>) -> Response {
-    Json(w.spectator_response("market/summary").unwrap_or_else(|| json!({"ok": true}))).into_response()
+    Json(
+        w.spectator_response("market/summary")
+            .unwrap_or_else(|| json!({"ok": true})),
+    )
+    .into_response()
 }
 
 async fn h_spec_market_kline(State(w): State<Arc<MockWorld>>) -> Response {
-    Json(w.spectator_response("market/kline").unwrap_or_else(|| json!({"ok": true}))).into_response()
+    Json(
+        w.spectator_response("market/kline")
+            .unwrap_or_else(|| json!({"ok": true})),
+    )
+    .into_response()
 }
 
 async fn h_spec_section(

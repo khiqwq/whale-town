@@ -21,9 +21,7 @@ use bytes::Bytes;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures::stream;
-use mingyue_core::util::{
-    configure_no_window_std, now_sec, weak_etag, which_bin, DirtyVersions,
-};
+use mingyue_core::util::{configure_no_window_std, now_sec, weak_etag, which_bin, DirtyVersions};
 use mingyue_core::MingyueApp;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
@@ -544,7 +542,14 @@ async fn dispatch_request(
             let body_bytes = match to_bytes(req.into_body(), 4 * 1024 * 1024).await {
                 Ok(b) => b,
                 Err(_) => {
-                    return send_json(&srv, &Method::POST, &path, &headers, 413, &json!({"error": "payload too large"}));
+                    return send_json(
+                        &srv,
+                        &Method::POST,
+                        &path,
+                        &headers,
+                        413,
+                        &json!({"error": "payload too large"}),
+                    );
                 }
             };
             handle_post(&srv, peer, &path, &raw_query, &headers, &body_bytes).await
@@ -569,7 +574,14 @@ async fn handle_get_or_head(
     headers: &HeaderMap,
 ) -> Response {
     if !srv.host_ok(headers) {
-        return send_json(srv, method, path, headers, 403, &json!({"error": "unknown host"}));
+        return send_json(
+            srv,
+            method,
+            path,
+            headers,
+            403,
+            &json!({"error": "unknown host"}),
+        );
     }
 
     if path == "/mcp" {
@@ -647,8 +659,8 @@ async fn handle_get_or_head(
     if path == "/team/state" {
         let (stable_map, volatile_map) = srv.app.state_parts();
         let viewer = srv.viewer(headers);
-        let stable_bytes = serde_json::to_vec(&Value::Object(stable_map))
-            .unwrap_or_else(|_| b"{}".to_vec());
+        let stable_bytes =
+            serde_json::to_vec(&Value::Object(stable_map)).unwrap_or_else(|_| b"{}".to_vec());
         let viewer_bytes = serde_json::to_vec(&viewer).unwrap_or_else(|_| b"{}".to_vec());
         let tag = weak_etag(&stable_bytes, &viewer_bytes);
 
@@ -668,8 +680,8 @@ async fn handle_get_or_head(
 
         let mut tail_map = volatile_map;
         tail_map.insert("viewer".to_string(), viewer);
-        let tail_bytes = serde_json::to_vec(&Value::Object(tail_map))
-            .unwrap_or_else(|_| b"{}".to_vec());
+        let tail_bytes =
+            serde_json::to_vec(&Value::Object(tail_map)).unwrap_or_else(|_| b"{}".to_vec());
 
         let mut merged = Vec::with_capacity(stable_bytes.len() + tail_bytes.len() + 2);
         if stable_bytes.len() >= 2 && tail_bytes.len() >= 2 {
@@ -724,8 +736,14 @@ async fn handle_get_or_head(
             .get("limit")
             .and_then(|s| s.parse::<usize>().ok())
             .unwrap_or(300);
-        let lane = qmap.get("lane").map(String::as_str).filter(|s| !s.is_empty());
-        let slug = qmap.get("slug").map(String::as_str).filter(|s| !s.is_empty());
+        let lane = qmap
+            .get("lane")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
+        let slug = qmap
+            .get("slug")
+            .map(String::as_str)
+            .filter(|s| !s.is_empty());
         let evs = srv.app.ctx.bus.after(after, limit, lane, slug);
         let seq = srv.app.ctx.bus.seq();
         return send_json(
@@ -771,7 +789,11 @@ async fn handle_get_or_head(
             .split('/')
             .skip(3)
             .filter(|s| !s.is_empty())
-            .map(|s| urlencoding::decode(s).map(|c| c.into_owned()).unwrap_or_else(|_| s.to_string()))
+            .map(|s| {
+                urlencoding::decode(s)
+                    .map(|c| c.into_owned())
+                    .unwrap_or_else(|_| s.to_string())
+            })
             .collect();
         if path.starts_with("/team/inbox/") && parts.len() == 1 {
             let limit = qmap
@@ -794,7 +816,14 @@ async fn handle_get_or_head(
                 .await;
             return send_json(srv, method, path, headers, 200, &out);
         }
-        return send_json(srv, method, path, headers, 404, &json!({"error": "not found"}));
+        return send_json(
+            srv,
+            method,
+            path,
+            headers,
+            404,
+            &json!({"error": "not found"}),
+        );
     }
 
     // 7. `/team/resident/{slug}`
@@ -803,7 +832,14 @@ async fn handle_get_or_head(
             .map(|c| c.into_owned())
             .unwrap_or_else(|_| raw_slug.to_string());
         let Some(mut detail) = srv.app.resident_detail(&slug) else {
-            return send_json(srv, method, path, headers, 404, &json!({"error": "not found"}));
+            return send_json(
+                srv,
+                method,
+                path,
+                headers,
+                404,
+                &json!({"error": "not found"}),
+            );
         };
         if let Some(obj) = detail.as_object_mut() {
             obj.insert(
@@ -897,7 +933,10 @@ fn handle_sse_stream(
         notify,
     };
 
-    let head_stream = stream::once(async move { Ok::<Bytes, std::convert::Infallible>(Bytes::from(initial_buf)) });
+    let head_stream =
+        stream::once(
+            async move { Ok::<Bytes, std::convert::Infallible>(Bytes::from(initial_buf)) },
+        );
     let tail_stream = stream::unfold(state, |mut st| async move {
         loop {
             let now = Instant::now();
@@ -916,7 +955,10 @@ fn handle_sse_stream(
                             serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string())
                         );
                         st.last_ping_at = now;
-                        return Some((Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)), st));
+                        return Some((
+                            Ok::<Bytes, std::convert::Infallible>(Bytes::from(frame)),
+                            st,
+                        ));
                     }
                 }
             }
@@ -1014,12 +1056,7 @@ fn handle_bus_recv(
             }
         }
         Err(broadcast::error::RecvError::Lagged(_)) => {
-            let missed = st
-                .srv
-                .app
-                .ctx
-                .bus
-                .after(st.after_seq, 200, None, None);
+            let missed = st.srv.app.ctx.bus.after(st.after_seq, 200, None, None);
             let mut buf = String::new();
             for ev in missed {
                 let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
@@ -1063,7 +1100,10 @@ fn check_mcp_access(
     }
     let auth_hdr = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
     if !srv.app.mcp.check_auth(auth_hdr) {
-        return Err((401, "缺少或错误的 token：见 ~/.config/mingyue/mcp.json".to_string()));
+        return Err((
+            401,
+            "缺少或错误的 token：见 ~/.config/mingyue/mcp.json".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1162,11 +1202,7 @@ async fn handle_post(
                 .filter(|s| !s.is_empty())
         };
         let full_tools = raw_query.split('&').any(|kv| kv == "tools=full");
-        let outcome = srv
-            .app
-            .mcp
-            .handle_post(payload, sid_hdr, full_tools)
-            .await;
+        let outcome = srv.app.mcp.handle_post(payload, sid_hdr, full_tools).await;
         if has_tool_call {
             srv.app.ctx.dirty.bump_state();
         }
@@ -1174,10 +1210,7 @@ async fn handle_post(
     }
 
     // Dashboard `/team/control`
-    let has_x_mingyue = headers
-        .get("x-mingyue")
-        .and_then(|v| v.to_str().ok())
-        == Some("1");
+    let has_x_mingyue = headers.get("x-mingyue").and_then(|v| v.to_str().ok()) == Some("1");
     if !srv.host_ok(headers) || !peer.ip().is_loopback() || !has_x_mingyue {
         return send_json(
             srv,
@@ -1255,9 +1288,7 @@ async fn handle_delete(
     if let Err((code, msg)) = check_mcp_access(srv, peer, headers) {
         return build_mcp_response(code, Some(json!({"error": msg})), None);
     }
-    let sid = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok());
+    let sid = headers.get("mcp-session-id").and_then(|v| v.to_str().ok());
     let _ = srv.app.mcp.handle_delete(sid);
     srv.app.ctx.dirty.bump_state();
     build_mcp_response(204, None, None)
@@ -1323,14 +1354,16 @@ fn disk_content_type(rel: &str) -> &'static str {
     }
 }
 
-fn serve_static(
-    srv: &ServerShared,
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-) -> Response {
+fn serve_static(srv: &ServerShared, method: &Method, path: &str, headers: &HeaderMap) -> Response {
     let Ok(rel) = sanitize_rel_path(path) else {
-        return send_json(srv, method, path, headers, 403, &json!({"error": "forbidden"}));
+        return send_json(
+            srv,
+            method,
+            path,
+            headers,
+            403,
+            &json!({"error": "forbidden"}),
+        );
     };
 
     // 1. Disk-first lookup if `static_dir` is available on disk
@@ -1376,7 +1409,14 @@ fn serve_static(
                     }
                 }
             } else if !canon.starts_with(sdir) {
-                return send_json(srv, method, path, headers, 403, &json!({"error": "forbidden"}));
+                return send_json(
+                    srv,
+                    method,
+                    path,
+                    headers,
+                    403,
+                    &json!({"error": "forbidden"}),
+                );
             }
         }
     }
@@ -1409,7 +1449,14 @@ fn serve_static(
         );
     }
 
-    send_json(srv, method, path, headers, 404, &json!({"error": "not found"}))
+    send_json(
+        srv,
+        method,
+        path,
+        headers,
+        404,
+        &json!({"error": "not found"}),
+    )
 }
 
 // ============================================================================

@@ -211,7 +211,10 @@ impl McpServer {
                         body: Some(rpc_error(Value::Null, -32600, "Empty batch")),
                     };
                 }
-                let mut cur_sid = session_header.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let mut cur_sid = session_header
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
                 let mut responses = Vec::new();
                 for item in items {
                     let out = self
@@ -347,49 +350,44 @@ impl McpServer {
         }
 
         // Resolve and validate `Mcp-Session-Id`
-        let (sid, sess_client, sess_full) = if let Some(hdr_sid) =
-            session_header.map(str::trim).filter(|s| !s.is_empty())
-        {
-            let mut g = self.sessions.write();
-            let Some(s) = g.get_mut(hdr_sid) else {
-                return McpHttpOutcome {
-                    status: 404,
-                    session_id: None,
-                    body: Some(rpc_error(
-                        id,
-                        -32001,
-                        "Unknown or expired Mcp-Session-Id; please re-initialize",
-                    )),
+        let (sid, sess_client, sess_full) =
+            if let Some(hdr_sid) = session_header.map(str::trim).filter(|s| !s.is_empty()) {
+                let mut g = self.sessions.write();
+                let Some(s) = g.get_mut(hdr_sid) else {
+                    return McpHttpOutcome {
+                        status: 404,
+                        session_id: None,
+                        body: Some(rpc_error(
+                            id,
+                            -32001,
+                            "Unknown or expired Mcp-Session-Id; please re-initialize",
+                        )),
+                    };
                 };
+                s.last = now_sec();
+                (s.id.clone(), s.client.clone(), s.full || query_full_tools)
+            } else {
+                // Stateless fallback session when no `Mcp-Session-Id` header is provided
+                let default_sid = "ms_stateless".to_string();
+                let now = now_sec();
+                let mut g = self.sessions.write();
+                let entry = g
+                    .entry(default_sid.clone())
+                    .or_insert_with(|| PersistedMcpSession {
+                        id: default_sid.clone(),
+                        client: "mcp-cli".to_string(),
+                        version: "1.0".to_string(),
+                        created: now,
+                        last: now,
+                        full: query_full_tools,
+                    });
+                entry.last = now;
+                (
+                    entry.id.clone(),
+                    entry.client.clone(),
+                    entry.full || query_full_tools,
+                )
             };
-            s.last = now_sec();
-            (
-                s.id.clone(),
-                s.client.clone(),
-                s.full || query_full_tools,
-            )
-        } else {
-            // Stateless fallback session when no `Mcp-Session-Id` header is provided
-            let default_sid = "ms_stateless".to_string();
-            let now = now_sec();
-            let mut g = self.sessions.write();
-            let entry = g
-                .entry(default_sid.clone())
-                .or_insert_with(|| PersistedMcpSession {
-                    id: default_sid.clone(),
-                    client: "mcp-cli".to_string(),
-                    version: "1.0".to_string(),
-                    created: now,
-                    last: now,
-                    full: query_full_tools,
-                });
-            entry.last = now;
-            (
-                entry.id.clone(),
-                entry.client.clone(),
-                entry.full || query_full_tools,
-            )
-        };
 
         if is_notification || method.starts_with("notifications/") {
             return McpHttpOutcome {
@@ -424,9 +422,7 @@ impl McpServer {
                 }
             }
             "tools/call" => {
-                let res = self
-                    .handle_tool_call(&sid, &sess_client, &params)
-                    .await;
+                let res = self.handle_tool_call(&sid, &sess_client, &params).await;
                 McpHttpOutcome {
                     status: 200,
                     session_id: Some(sid),
@@ -439,11 +435,7 @@ impl McpServer {
             other => McpHttpOutcome {
                 status: 200,
                 session_id: Some(sid),
-                body: Some(rpc_error(
-                    id,
-                    -32601,
-                    &format!("Method not found: {other}"),
-                )),
+                body: Some(rpc_error(id, -32601, &format!("Method not found: {other}"))),
             },
         }
     }
@@ -760,10 +752,7 @@ impl McpServer {
         if let Some(err) = self.ctx.possess.check(lane, sid) {
             return json!({"ok": false, "error": err});
         }
-        let what = args
-            .get("what")
-            .and_then(Value::as_str)
-            .unwrap_or("brief");
+        let what = args.get("what").and_then(Value::as_str).unwrap_or("brief");
         let mark_read = args
             .get("mark_read")
             .and_then(Value::as_bool)
@@ -984,11 +973,7 @@ impl McpServer {
             && wait_sec > 0.0
             && res.get("ok").and_then(Value::as_bool) == Some(true)
         {
-            if let Some(wid) = res
-                .get("wo_id")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
+            if let Some(wid) = res.get("wo_id").and_then(Value::as_str).map(str::to_string) {
                 if let Some(done) = self.ctx.engine.wait(&wid, wait_sec).await {
                     let rc_opt = done.receipt.as_ref();
                     let steps_json: Vec<Value> = rc_opt

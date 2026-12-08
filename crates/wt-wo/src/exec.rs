@@ -153,7 +153,8 @@ impl WoExecutor {
             Ok(b) => b,
             Err(e) => {
                 let detail = format!("工单无法读取：{e}");
-                let line = format_summary_line(&stem, "REJECT", &detail, None, &self.config.repo_root);
+                let line =
+                    format_summary_line(&stem, "REJECT", &detail, None, &self.config.repo_root);
                 return WoRunResult {
                     wo_id: stem,
                     verdict: Verdict::Reject,
@@ -171,7 +172,8 @@ impl WoExecutor {
             Ok(v) => v,
             Err(e) => {
                 let detail = format!("工单无法解析：{e}");
-                let line = format_summary_line(&stem, "REJECT", &detail, None, &self.config.repo_root);
+                let line =
+                    format_summary_line(&stem, "REJECT", &detail, None, &self.config.repo_root);
                 return WoRunResult {
                     wo_id: stem,
                     verdict: Verdict::Reject,
@@ -184,8 +186,15 @@ impl WoExecutor {
         };
 
         let sha = sha256_hex(&raw_bytes);
-        self.execute_inner(wo_val, Some(path), sha, dry_run, executor_authorized, on_event)
-            .await
+        self.execute_inner(
+            wo_val,
+            Some(path),
+            sha,
+            dry_run,
+            executor_authorized,
+            on_event,
+        )
+        .await
     }
 
     /// Execute a typed [`WorkOrder`] in memory.
@@ -220,8 +229,15 @@ impl WoExecutor {
     ) -> WoRunResult {
         let canonical_bytes = serde_json::to_vec(wo).unwrap_or_default();
         let sha = sha256_hex(&canonical_bytes);
-        self.execute_inner(wo.clone(), None, sha, dry_run, executor_authorized, on_event)
-            .await
+        self.execute_inner(
+            wo.clone(),
+            None,
+            sha,
+            dry_run,
+            executor_authorized,
+            on_event,
+        )
+        .await
     }
 
     async fn execute_inner(
@@ -541,10 +557,7 @@ impl WoExecutor {
                     let msg = rec.error_message.clone().unwrap_or_default();
                     rc.steps.push(rec);
                     if !ok && !BENIGN_WAKE_CODES.contains(&code.to_ascii_uppercase().as_str()) {
-                        return (
-                            Verdict::FailExec(code),
-                            format!("第 1 步 wake：{msg}"),
-                        );
+                        return (Verdict::FailExec(code), format!("第 1 步 wake：{msg}"));
                     }
                 }
             }
@@ -566,18 +579,12 @@ impl WoExecutor {
                 } else {
                     Verdict::FailPre
                 };
-                return (
-                    v,
-                    format!("执行前快照失败 {}：{}", err.code, err.message),
-                );
+                return (v, format!("执行前快照失败 {}：{}", err.code, err.message));
             }
         };
 
         // Simulate `wake` during `--dry-run` if resident is currently sleeping
-        if dry_run
-            && lint.steps.first().map_or(false, |s| s.verb == "wake")
-            && before.me.sleeping
-        {
+        if dry_run && lint.steps.first().map_or(false, |s| s.verb == "wake") && before.me.sleeping {
             let now = now_epoch_f64();
             if let Some(unlock_at) = before.me.sleep_unlock_at {
                 if unlock_at > now {
@@ -625,10 +632,7 @@ impl WoExecutor {
             .iter()
             .map(|a| evaluate_assertion(a, &before, None))
             .collect();
-        let bad_pre: Vec<_> = pre_outcomes
-            .iter()
-            .filter(|p| p.ok != Some(true))
-            .collect();
+        let bad_pre: Vec<_> = pre_outcomes.iter().filter(|p| p.ok != Some(true)).collect();
         rc.pre = Some(pre_outcomes.clone());
 
         // Use this executor's guard registry merged with any newly registered global guards
@@ -738,7 +742,8 @@ impl WoExecutor {
 
             // Persist exam question to `state/exams/<wo_id>.q.json`
             if s.spec.exam {
-                if let Some(exam_rel) = self.save_exam_question(&wo_id, lint.acct.as_deref(), s, &rec)
+                if let Some(exam_rel) =
+                    self.save_exam_question(&wo_id, lint.acct.as_deref(), s, &rec)
                 {
                     rec.exam_file = Some(exam_rel);
                 }
@@ -800,9 +805,7 @@ impl WoExecutor {
             }
         };
 
-        rc.snapshot_after = after_opt
-            .as_ref()
-            .map(|a| a.to_receipt_json(&ref_grids));
+        rc.snapshot_after = after_opt.as_ref().map(|a| a.to_receipt_json(&ref_grids));
 
         if let Some(after) = &after_opt {
             let post_outcomes: Vec<_> = lint
@@ -845,18 +848,12 @@ impl WoExecutor {
             let mut over_budget = Vec::new();
             if let Some(c_used) = usage.coins {
                 if c_used > lint.budget.coins {
-                    over_budget.push(format!(
-                        "coins 用了 {c_used} > 预算 {}",
-                        lint.budget.coins
-                    ));
+                    over_budget.push(format!("coins 用了 {c_used} > 预算 {}", lint.budget.coins));
                 }
             }
             if let Some(t_used) = usage.toll {
                 if t_used > lint.budget.toll {
-                    over_budget.push(format!(
-                        "toll 用了 {t_used} > 预算 {}",
-                        lint.budget.toll
-                    ));
+                    over_budget.push(format!("toll 用了 {t_used} > 预算 {}", lint.budget.toll));
                 }
             }
 
@@ -1066,7 +1063,12 @@ impl WoExecutor {
                 refused: Some(fails.clone()),
                 error_code: None,
             });
-            self.emit_alert("SLEEP_REFUSED", &rc.wo_id, lint.acct.as_deref(), &json!(fails));
+            self.emit_alert(
+                "SLEEP_REFUSED",
+                &rc.wo_id,
+                lint.acct.as_deref(),
+                &json!(fails),
+            );
             return;
         }
 
@@ -1245,10 +1247,8 @@ impl WoExecutor {
                         ) {
                             roads.insert(tgt.to_string(), toll);
                             if let Some(cb) = &cur_blk {
-                                snap.road_tolls
-                                    .insert((cb.clone(), tgt.to_string()), toll);
-                                snap.road_tolls
-                                    .insert((tgt.to_string(), cb.clone()), toll);
+                                snap.road_tolls.insert((cb.clone(), tgt.to_string()), toll);
+                                snap.road_tolls.insert((tgt.to_string(), cb.clone()), toll);
                             }
                         }
                     }
@@ -1358,10 +1358,11 @@ impl WoExecutor {
             .client
             .get_json("/me/ledger", token, Some(&[("limit", "50")]))
             .await?;
-        let items: Vec<Value> = extract_list_items_with_keys(&resp, &["items", "entries", "ledger"])
-            .into_iter()
-            .filter(Value::is_object)
-            .collect();
+        let items: Vec<Value> =
+            extract_list_items_with_keys(&resp, &["items", "entries", "ledger"])
+                .into_iter()
+                .filter(Value::is_object)
+                .collect();
         let top = items
             .iter()
             .map(|e| as_i64_or_zero(e.get("ledger_id")))
@@ -1478,11 +1479,7 @@ fn opt_delta(before: Option<i64>, after: Option<i64>) -> Option<i64> {
 }
 
 fn compute_budget_used(rc: &WoReceipt) -> BudgetUsed {
-    let moves = rc
-        .steps
-        .iter()
-        .filter(|r| r.verb == "move" && r.ok)
-        .count();
+    let moves = rc.steps.iter().filter(|r| r.verb == "move" && r.ok).count();
     let Some(ledger) = &rc.ledger_new else {
         return BudgetUsed {
             coins: None,
@@ -1553,7 +1550,9 @@ fn response_has_more(resp: &Value) -> bool {
             return hm;
         }
     }
-    obj.get("has_more").and_then(Value::as_bool).unwrap_or(false)
+    obj.get("has_more")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn ingest_blocks_cache_tolls(cache: &Value, out: &mut BTreeMap<(String, String), i64>) {

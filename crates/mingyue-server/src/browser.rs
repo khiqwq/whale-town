@@ -68,11 +68,7 @@ fn find_app_mode_browser() -> Option<PathBuf> {
                         .join("Application")
                         .join("chrome.exe"),
                 );
-                candidates.push(
-                    b.join("Chromium")
-                        .join("Application")
-                        .join("chrome.exe"),
-                );
+                candidates.push(b.join("Chromium").join("Application").join("chrome.exe"));
             }
         }
         for c in candidates {

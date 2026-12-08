@@ -215,14 +215,8 @@ impl HubContext {
         let lane = slug
             .and_then(|s| self.roster.get_resident(s))
             .map(|r| r.lane);
-        self.bus.emit(
-            "alert",
-            text,
-            lane.as_deref(),
-            Some("routine"),
-            slug,
-            data,
-        );
+        self.bus
+            .emit("alert", text, lane.as_deref(), Some("routine"), slug, data);
         if let Some(ref l) = lane {
             let clip: String = text.chars().take(120).collect();
             self.team.fire("alert", Some(l), &clip, 20.0, slug);
@@ -237,7 +231,11 @@ impl HubContext {
             let mut sl = self.seen_listings.lock();
             if sl.len() > 2000 {
                 let mut entries: Vec<_> = sl.drain().collect();
-                entries.sort_by(|a, b| a.1 .0.partial_cmp(&b.1 .0).unwrap_or(std::cmp::Ordering::Equal));
+                entries.sort_by(|a, b| {
+                    a.1 .0
+                        .partial_cmp(&b.1 .0)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
                 let start = entries.len().saturating_sub(1000);
                 for (k, v) in entries.into_iter().skip(start) {
                     sl.insert(k, v);
@@ -254,8 +252,11 @@ impl HubContext {
         {
             let mut mi = self.world.merchant_items.write();
             if mi.len() > 2000 {
-                let kept: HashMap<String, String> =
-                    mi.iter().take(1000).map(|(k, v)| (k.clone(), v.clone())).collect();
+                let kept: HashMap<String, String> = mi
+                    .iter()
+                    .take(1000)
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
                 *mi = kept;
             }
         }
@@ -339,12 +340,12 @@ impl HubContext {
                 {
                     let msg = format!("{} {}", exc.code, exc.message);
                     self.world.record_upstream_fail(&msg);
-                    let next_st = if matches!(prev_status.as_str(), "awake" | "sleeping" | "starved")
-                    {
-                        &prev_status
-                    } else {
-                        "error"
-                    };
+                    let next_st =
+                        if matches!(prev_status.as_str(), "awake" | "sleeping" | "starved") {
+                            &prev_status
+                        } else {
+                            "error"
+                        };
                     let clip: String = msg.chars().take(160).collect();
                     self.roster.mark(slug, next_st, Some(clip));
                 } else {
@@ -485,8 +486,13 @@ impl HubContext {
             Some(slug),
             hint.cloned(),
         );
-        self.team
-            .fire("dm", Some(&r.lane), &format!("{slug}：{text_120}"), 5.0, Some(slug));
+        self.team.fire(
+            "dm",
+            Some(&r.lane),
+            &format!("{slug}：{text_120}"),
+            5.0,
+            Some(slug),
+        );
 
         let has_award = hobj
             .get("pending_merchant_awards")
@@ -517,7 +523,10 @@ impl HubContext {
             ("peek", if peek { "true" } else { "false" }),
             ("limit", "20"),
         ];
-        let resp = match self.client.get_json("/notices", &cred.permanent_token, Some(&query)).await
+        let resp = match self
+            .client
+            .get_json("/notices", &cred.permanent_token, Some(&query))
+            .await
         {
             Ok(r) => r,
             Err(exc) => {
@@ -551,8 +560,16 @@ impl HubContext {
                 continue;
             }
             self.world.notices.write().push(n.clone());
-            let ver = no.get("version").and_then(Value::as_str).unwrap_or("").to_string();
-            let title = no.get("title").and_then(Value::as_str).unwrap_or("公告").to_string();
+            let ver = no
+                .get("version")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let title = no
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("公告")
+                .to_string();
             let body: String = no
                 .get("content")
                 .or_else(|| no.get("body"))
@@ -764,7 +781,9 @@ impl HubContext {
                 it.get("grid")
                     .and_then(Value::as_str)
                     .and_then(grid_block)
-                    .map_or(r.block.as_deref() == Some(block), |gb| gb.to_string() == block)
+                    .map_or(r.block.as_deref() == Some(block), |gb| {
+                        gb.to_string() == block
+                    })
             });
             if has_listed_here {
                 roster_listed_slugs.insert(r.slug.clone());
@@ -1017,7 +1036,10 @@ impl HubContext {
 
         // Guard against race where `slug` moved to another block between `scan_block` and `/trade-post/listings`!
         let inferred_block = compacted.iter().find_map(|x| {
-            let gid = x.get("grid").or_else(|| x.get("post_grid_id")).and_then(Value::as_str)?;
+            let gid = x
+                .get("grid")
+                .or_else(|| x.get("post_grid_id"))
+                .and_then(Value::as_str)?;
             let rest = gid.strip_prefix("A:")?;
             let (blk_part, _) = rest.split_once(':')?;
             Some(blk_part.to_string())
@@ -1081,7 +1103,11 @@ impl HubContext {
             }
         }
 
-        let compacted_m: Vec<Value> = merchants_raw.iter().take(40).map(compact_merchant).collect();
+        let compacted_m: Vec<Value> = merchants_raw
+            .iter()
+            .take(40)
+            .map(compact_merchant)
+            .collect();
         self.world.market.write().insert(
             effective_block.to_string(),
             json!({
@@ -1124,11 +1150,15 @@ impl HubContext {
             let new_buys: Vec<&Value> = fresh_listings
                 .iter()
                 .filter(|x| {
-                    x.get("side")
-                        .and_then(Value::as_str)
-                        .map_or(false, |s| if autarky { s == "BUY_GOODS" } else { s.starts_with("BUY") })
-                        && x.get("reserved_for_resident_id")
-                            .map_or(true, Value::is_null)
+                    x.get("side").and_then(Value::as_str).map_or(false, |s| {
+                        if autarky {
+                            s == "BUY_GOODS"
+                        } else {
+                            s.starts_with("BUY")
+                        }
+                    }) && x
+                        .get("reserved_for_resident_id")
+                        .map_or(true, Value::is_null)
                 })
                 .collect();
             if !new_buys.is_empty() && !first_look {
@@ -1148,7 +1178,8 @@ impl HubContext {
                     })
                     .collect::<Vec<_>>()
                     .join("；");
-                let compact_buys: Vec<Value> = new_buys.iter().map(|x| compact_listing(x)).collect();
+                let compact_buys: Vec<Value> =
+                    new_buys.iter().map(|x| compact_listing(x)).collect();
                 self.bus.emit(
                     "routine",
                     format!("📈 {block} 新出现非定向求购：{txt}"),
@@ -1236,10 +1267,7 @@ impl HubContext {
         };
         let now = now_sec();
         for x in fresh {
-            let mut row = compact_listing(x)
-                .as_object()
-                .cloned()
-                .unwrap_or_default();
+            let mut row = compact_listing(x).as_object().cloned().unwrap_or_default();
             row.insert("at".into(), json!(now));
             row.insert("block".into(), json!(block));
             if let Ok(line) = serde_json::to_string(&Value::Object(row)) {
@@ -1379,7 +1407,8 @@ impl HubContext {
             None,
             Some(json!({"posts": compact_posts})),
         );
-        self.team.fire_all("forum", &format!("论坛新帖：{txt}"), 15.0);
+        self.team
+            .fire_all("forum", &format!("论坛新帖：{txt}"), 15.0);
     }
 
     /// Auto-fulfill `AWARDED` merchant orders at urgent `prio=0` within 120s countdown.
@@ -1600,7 +1629,10 @@ impl HubContext {
             if sub.get("ok").and_then(Value::as_bool) == Some(true) {
                 self.bus.emit(
                     "routine",
-                    format!("💰 行商中标自动履约：{}@{blk} 提交交付 {oid}（{icode}×{qty}）", r.slug),
+                    format!(
+                        "💰 行商中标自动履约：{}@{blk} 提交交付 {oid}（{icode}×{qty}）",
+                        r.slug
+                    ),
                     Some(&r.lane),
                     Some("routine:自动履约"),
                     Some(&r.slug),
@@ -1629,10 +1661,7 @@ impl HubContext {
             return json!({"ok": false, "error": format!("{acct} 不归本线管")});
         }
         let eff_lane = r.lane;
-        let src_blk = args
-            .get("src")
-            .and_then(Value::as_str)
-            .and_then(grid_block);
+        let src_blk = args.get("src").and_then(Value::as_str).and_then(grid_block);
         let pre = match src_blk {
             Some(blk) => vec![json!(format!("me.block == \"{blk}\""))],
             None => Vec::new(),
@@ -1807,8 +1836,14 @@ impl HubContext {
                 .to_ascii_uppercase();
             let has_next = matches!(status_up.as_str(), "NEXT_STEP" | "IN_PROGRESS")
                 || resp_obj.contains_key("next_question")
-                || (!resp_obj.get("unlocked").and_then(Value::as_bool).unwrap_or(false)
-                    && !resp_obj.get("passed").and_then(Value::as_bool).unwrap_or(false)
+                || (!resp_obj
+                    .get("unlocked")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    && !resp_obj
+                        .get("passed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
                     && !resp_obj.contains_key("permit")
                     && !resp_obj.contains_key("gather_permit")
                     && !matches!(status_up.as_str(), "COMPLETED" | "PASSED" | "UNLOCKED" | "")
@@ -1876,7 +1911,11 @@ pub fn extract_list(val: &Value, keys: &[&str]) -> Vec<Value> {
 }
 
 pub fn compact_listing(x: &Value) -> Value {
-    let qty = x.get("quantity").and_then(Value::as_i64).unwrap_or(1).max(1);
+    let qty = x
+        .get("quantity")
+        .and_then(Value::as_i64)
+        .unwrap_or(1)
+        .max(1);
     let price = x.get("price_coins").and_then(Value::as_f64);
     let unit = price.map(|p| ((p / (qty as f64)) * 10.0).round() / 10.0);
     let tgt = x.get("target_grid_id").filter(|v| !v.is_null());
@@ -1909,9 +1948,7 @@ pub fn compact_listing(x: &Value) -> Value {
             obj.insert("durability".into(), d.clone());
             obj.insert(
                 "max_durability".into(),
-                x.get("item_max_durability")
-                    .cloned()
-                    .unwrap_or(Value::Null),
+                x.get("item_max_durability").cloned().unwrap_or(Value::Null),
             );
         }
     }
@@ -1931,14 +1968,32 @@ pub fn compact_merchant(m: &Value) -> Value {
     });
     if let Some(obj) = out.as_object_mut() {
         for (dst_k, src_keys) in [
-            ("unit_price", &["unit_price", "ceiling_price", "max_unit_price", "base_price", "price"][..]),
+            (
+                "unit_price",
+                &[
+                    "unit_price",
+                    "ceiling_price",
+                    "max_unit_price",
+                    "base_price",
+                    "price",
+                ][..],
+            ),
             ("ceiling_price", &["ceiling_price", "max_unit_price"][..]),
-            ("winning_price", &["winning_price", "deal_price", "awarded_price"][..]),
+            (
+                "winning_price",
+                &["winning_price", "deal_price", "awarded_price"][..],
+            ),
             ("winner_id", &["winner_id", "winner_resident_id"][..]),
             ("min_quality", &["min_quality", "quality_tier"][..]),
-            ("fulfill_left_sec", &["fulfill_remaining_sec", "delivery_remaining_sec"][..]),
+            (
+                "fulfill_left_sec",
+                &["fulfill_remaining_sec", "delivery_remaining_sec"][..],
+            ),
         ] {
-            if let Some(val) = src_keys.iter().find_map(|k| m.get(*k).filter(|v| !v.is_null())) {
+            if let Some(val) = src_keys
+                .iter()
+                .find_map(|k| m.get(*k).filter(|v| !v.is_null()))
+            {
                 obj.insert(dst_k.to_string(), val.clone());
             }
         }

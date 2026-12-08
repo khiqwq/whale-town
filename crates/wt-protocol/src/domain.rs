@@ -605,7 +605,11 @@ impl BlockCoord {
         let c = Self::center(grid_dim);
         let dx = self.x.abs_diff(c.x);
         let dy = self.y.abs_diff(c.y);
-        if dx > dy { dx } else { dy }
+        if dx > dy {
+            dx
+        } else {
+            dy
+        }
     }
 
     /// Orthogonal neighbors within `[0, grid_dim)`.
@@ -651,7 +655,9 @@ pub fn road_subsidy_per_point(a: BlockCoord, b: BlockCoord, grid_dim: u8) -> u32
     if a == center || b == center {
         return 350;
     }
-    let ring = a.ring_from_center(grid_dim).max(b.ring_from_center(grid_dim));
+    let ring = a
+        .ring_from_center(grid_dim)
+        .max(b.ring_from_center(grid_dim));
     match ring {
         0 | 1 => 210,
         2 => 105,
@@ -1038,14 +1044,29 @@ mod tests {
         );
 
         // v1.5.1 batch mining crowding exemption (0% inner / 15% mid / 30% outer)
-        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(3, 3), 7), 0);
-        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(2, 2), 7), 0);
-        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(1, 2), 7), 15);
-        assert_eq!(batch_mining_crowding_exemption_pct(BlockCoord::new(6, 4), 7), 30);
+        assert_eq!(
+            batch_mining_crowding_exemption_pct(BlockCoord::new(3, 3), 7),
+            0
+        );
+        assert_eq!(
+            batch_mining_crowding_exemption_pct(BlockCoord::new(2, 2), 7),
+            0
+        );
+        assert_eq!(
+            batch_mining_crowding_exemption_pct(BlockCoord::new(1, 2), 7),
+            15
+        );
+        assert_eq!(
+            batch_mining_crowding_exemption_pct(BlockCoord::new(6, 4), 7),
+            30
+        );
 
         // v1.5.1 VOYAGE_KIT = 20 WOOD + 15 ORE + 15 SALT + 4 RUBBER (0 FRUIT) & T1 Boss 2 enemies
         let vk = lookup_expedition_recipe("VOYAGE_KIT").unwrap();
-        assert_eq!((vk.wood, vk.ore, vk.salt, vk.rubber, vk.fruit), (20, 15, 15, 4, 0));
+        assert_eq!(
+            (vk.wood, vk.ore, vk.salt, vk.rubber, vk.fruit),
+            (20, 15, 15, 4, 0)
+        );
         let t1 = lookup_expedition_tier(1).unwrap();
         assert_eq!(t1.boss_enemy_count, 2);
         assert_eq!(t1.total_nodes, 6);

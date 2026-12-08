@@ -13,7 +13,9 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 
 pub use browser::{open_dashboard_window, probe_existing_instance};
-pub use server::{decode_rfc2047, embedded_asset_count, MingyueServer, ServerConfig, EMBEDDED_DASHBOARD};
+pub use server::{
+    decode_rfc2047, embedded_asset_count, MingyueServer, ServerConfig, EMBEDDED_DASHBOARD,
+};
 
 #[derive(Debug, Clone)]
 pub struct ServeLaunchOptions {
@@ -51,8 +53,10 @@ impl Default for ServeLaunchOptions {
 /// Start `MingyueApp` + `MingyueServer`, optionally open the dashboard browser/app window,
 /// and wait cleanly until `Ctrl+C` (or browser `server_shutdown`).
 pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), String> {
-    let data_root =
-        mingyue_core::util::resolve_writable_data_dir(opts.repo_root.clone(), opts.data_dir.clone());
+    let data_root = mingyue_core::util::resolve_writable_data_dir(
+        opts.repo_root.clone(),
+        opts.data_dir.clone(),
+    );
     let cfg = load_config(
         &data_root.join("mingyue.json"),
         &data_root.join("mingyue.secrets.json"),
@@ -153,7 +157,11 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         println!(
             "运行模式: {}{}",
             server.app().ctx.engine.mode(),
-            if opts.demo { " (离线演示沙盒)" } else { "" }
+            if opts.demo {
+                " (离线演示沙盒)"
+            } else {
+                ""
+            }
         );
     }
 

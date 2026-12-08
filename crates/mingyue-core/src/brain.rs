@@ -59,11 +59,7 @@ pub struct Brains {
 }
 
 impl Brains {
-    pub fn new(
-        ctx: Arc<HubContext>,
-        tools: Arc<ToolRegistry>,
-        no_llm: bool,
-    ) -> Arc<Self> {
+    pub fn new(ctx: Arc<HubContext>, tools: Arc<ToolRegistry>, no_llm: bool) -> Arc<Self> {
         let brain_file = ctx.state_dir.join("brain.json");
         let saved = read_json_file(&brain_file).unwrap_or_else(|| json!({}));
         let parallel_thinkers = saved
@@ -388,7 +384,10 @@ impl Brains {
                 entry.next_run = due;
             }
             let r_trim = reason.trim();
-            if !r_trim.is_empty() && entry.wake_reasons.len() < 12 && !entry.wake_reasons.iter().any(|x| x == r_trim) {
+            if !r_trim.is_empty()
+                && entry.wake_reasons.len() < 12
+                && !entry.wake_reasons.iter().any(|x| x == r_trim)
+            {
                 entry.wake_reasons.push(r_trim.to_string());
             }
         }
@@ -719,14 +718,23 @@ impl Brains {
                             st.insert("status".into(), json!("idle"));
                         }
                         st.insert("last_run".into(), json!(finish_ts));
-                        st.insert("next_run".into(), if next_run.is_finite() { json!(next_run) } else { Value::Null });
+                        st.insert(
+                            "next_run".into(),
+                            if next_run.is_finite() {
+                                json!(next_run)
+                            } else {
+                                Value::Null
+                            },
+                        );
                         st.insert("last_thought".into(), json!(clipped));
                         st.insert("runs".into(), json!(runs));
                     }
                 }
                 if !clipped.is_empty() {
-                    if let Some((old_sum, lines)) =
-                        self.ctx.memory.push_conclusion_check_compress(lane, &clipped)
+                    if let Some((old_sum, lines)) = self
+                        .ctx
+                        .memory
+                        .push_conclusion_check_compress(lane, &clipped)
                     {
                         let compressed = if let Some(llm) = self.llm_for(lane) {
                             compress_journal_with_llm(&llm, &lname, &old_sum, &lines).await
@@ -757,7 +765,14 @@ impl Brains {
                         st.insert("status".into(), json!("error"));
                     }
                     st.insert("last_run".into(), json!(finish_ts));
-                    st.insert("next_run".into(), if next_run.is_finite() { json!(next_run) } else { Value::Null });
+                    st.insert(
+                        "next_run".into(),
+                        if next_run.is_finite() {
+                            json!(next_run)
+                        } else {
+                            Value::Null
+                        },
+                    );
                     st.insert("last_thought".into(), json!(format!("错误：{err_clip}")));
                     st.insert("errors".into(), json!(errs));
                 }
@@ -833,7 +848,13 @@ impl Brains {
             };
 
             let (mut assistant_msg, call_usage) = llm
-                .chat(&messages, pass_tools, choice_mode, effort, Some(&session_tag))
+                .chat(
+                    &messages,
+                    pass_tools,
+                    choice_mode,
+                    effort,
+                    Some(&session_tag),
+                )
                 .await
                 .map_err(|e| e.0)?;
 
@@ -910,8 +931,7 @@ impl Brains {
                     let slice = &parsed_calls[i..j];
                     if slice.len() >= 2 {
                         let futs = slice.iter().map(|(_, name, args, _)| {
-                            self.tools
-                                .call(&self.ctx, lane, name, args.clone(), &actor)
+                            self.tools.call(&self.ctx, lane, name, args.clone(), &actor)
                         });
                         let outputs = join_all(futs).await;
                         for ((call_id, _, _, _), out) in slice.iter().zip(outputs) {
@@ -968,12 +988,7 @@ impl Brains {
     }
 
     /// Deterministic offline `DemoScript` when running `mingyue --demo` without an LLM key.
-    async fn run_demo_script_turn(
-        &self,
-        lane: &str,
-        lname: &str,
-        wake_reason: &str,
-    ) -> String {
+    async fn run_demo_script_turn(&self, lane: &str, lname: &str, wake_reason: &str) -> String {
         let turn = {
             let mut g = self.inner.write();
             let c = g.demo_turn_counts.entry(lane.to_string()).or_insert(0);
@@ -1045,7 +1060,9 @@ impl Brains {
                         )
                         .await;
                 }
-                format!("演示「{lname}」第 {turn} 轮例行值守与意图更新完成（原因：{wake_reason}）。")
+                format!(
+                    "演示「{lname}」第 {turn} 轮例行值守与意图更新完成（原因：{wake_reason}）。"
+                )
             }
             _ => format!("演示「{lname}」巡检正常（原因：{wake_reason}）。"),
         };
@@ -1072,11 +1089,7 @@ impl Brains {
             .and_then(Value::as_u64)
             .unwrap_or(8);
         let g = self.inner.read();
-        let cycles_last_hour = g
-            .cycle_log
-            .iter()
-            .filter(|&&ts| now - ts <= 3600.0)
-            .count();
+        let cycles_last_hour = g.cycle_log.iter().filter(|&&ts| now - ts <= 3600.0).count();
 
         let (via, model, base_url, configured, magpie_opts, magpie_def_eff) =
             if let Some(ref mg) = g.magpie_cfg {

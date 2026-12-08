@@ -2,8 +2,8 @@
 
 use crate::creds::CredentialStore;
 use crate::domain::{
-    is_base_resource, is_valid_resident_id, BlockCoord, ParsedGridId, QualityTier,
-    BASE_RESOURCES, DEFAULT_GRID_DIM,
+    is_base_resource, is_valid_resident_id, BlockCoord, ParsedGridId, QualityTier, BASE_RESOURCES,
+    DEFAULT_GRID_DIM,
 };
 use parking_lot::RwLock;
 use regex::Regex;
@@ -532,12 +532,7 @@ fn regexes() -> &'static RegexBank {
     })
 }
 
-const EXPEDITION_CONSUMABLES: [&str; 4] = [
-    "VOYAGE_KIT",
-    "WHALE_LURE",
-    "GOLDEN_LURE",
-    "SALT_MINT",
-];
+const EXPEDITION_CONSUMABLES: [&str; 4] = ["VOYAGE_KIT", "WHALE_LURE", "GOLDEN_LURE", "SALT_MINT"];
 
 fn validate_param_value<R: ResidentResolver>(
     verb_name: &str,
@@ -552,24 +547,20 @@ fn validate_param_value<R: ResidentResolver>(
     let rx = regexes();
 
     match kind {
-        ParamType::IntPos => {
-            match val.as_i64() {
-                Some(n) if n > 0 => json!(n),
-                _ => {
-                    errors.push(format!("{where_tag} 必须是正整数，收到 {val}"));
-                    val.clone()
-                }
+        ParamType::IntPos => match val.as_i64() {
+            Some(n) if n > 0 => json!(n),
+            _ => {
+                errors.push(format!("{where_tag} 必须是正整数，收到 {val}"));
+                val.clone()
             }
-        }
-        ParamType::IntNonNeg => {
-            match val.as_i64() {
-                Some(n) if n >= 0 => json!(n),
-                _ => {
-                    errors.push(format!("{where_tag} 必须是非负整数，收到 {val}"));
-                    val.clone()
-                }
+        },
+        ParamType::IntNonNeg => match val.as_i64() {
+            Some(n) if n >= 0 => json!(n),
+            _ => {
+                errors.push(format!("{where_tag} 必须是非负整数，收到 {val}"));
+                val.clone()
             }
-        }
+        },
         ParamType::IntRange { min, max } => match val.as_i64() {
             Some(n) if n >= *min && n <= *max => json!(n),
             _ => {
@@ -756,7 +747,9 @@ fn validate_param_value<R: ResidentResolver>(
                     }
                 }
             }
-            errors.push(format!("{where_tag} 必须是 res_xxx 或我方已知 slug，收到 {val}"));
+            errors.push(format!(
+                "{where_tag} 必须是 res_xxx 或我方已知 slug，收到 {val}"
+            ));
             val.clone()
         }
         ParamType::Grid => {
@@ -780,7 +773,9 @@ fn validate_param_value<R: ResidentResolver>(
                 }
                 return val.clone();
             }
-            errors.push(format!("{where_tag} 必须是形如 \"3,3\" 的区块坐标，收到 {val}"));
+            errors.push(format!(
+                "{where_tag} 必须是形如 \"3,3\" 的区块坐标，收到 {val}"
+            ));
             val.clone()
         }
         ParamType::Species => {
@@ -844,9 +839,9 @@ fn validate_param_value<R: ResidentResolver>(
                         BlockCoord::parse_with_dim(b, grid_dim),
                     ) {
                         (Ok(ca), Ok(cb)) if ca.is_adjacent(cb) => return json!(s),
-                        (Ok(ca), Ok(cb)) => errors.push(format!(
-                            "{where_tag} 道路两端 {ca} 与 {cb} 必须正交相邻"
-                        )),
+                        (Ok(ca), Ok(cb)) => {
+                            errors.push(format!("{where_tag} 道路两端 {ca} 与 {cb} 必须正交相邻"))
+                        }
                         _ => errors.push(format!("{where_tag} 道路坐标超出地图范围: {s:?}")),
                     }
                     return val.clone();
@@ -1045,10 +1040,7 @@ where
                     OneOfMode::Any => g.params.join("/"),
                 })
                 .collect();
-            errors.push(format!(
-                "载荷必须且只能是以下一种：{}",
-                desc.join(" | ")
-            ));
+            errors.push(format!("载荷必须且只能是以下一种：{}", desc.join(" | ")));
         }
     }
 
@@ -1190,7 +1182,10 @@ fn hook_plot_or_xy(
         return Err(VerbBuildError::single(
             &spec.name,
             step_n,
-            format!("{} 必须传 plot (plt_...) 或同时传 gx 与 gy (0..=14)", spec.name),
+            format!(
+                "{} 必须传 plot (plt_...) 或同时传 gx 与 gy (0..=14)",
+                spec.name
+            ),
         ));
     }
     if has_gx ^ has_gy {
@@ -1237,7 +1232,10 @@ fn hook_grant(
     _wo_id: &str,
     step_n: usize,
 ) -> Result<(), VerbBuildError> {
-    let act = canonical.get("action").and_then(Value::as_str).unwrap_or("");
+    let act = canonical
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if act == "set_public" {
         if !canonical.contains_key("public_access") {
             return Err(VerbBuildError::single(
@@ -1299,7 +1297,8 @@ fn hook_list(
                     format!("{side} 必须同时传 goods 与 qty"),
                 ));
             }
-            body.entry("goods_quality").or_insert_with(|| json!("NORMAL"));
+            body.entry("goods_quality")
+                .or_insert_with(|| json!("NORMAL"));
         }
         "SELL_ITEM" => {
             if !canonical.contains_key("item") {
@@ -1414,7 +1413,11 @@ fn hook_art_create(
     if !mats.is_empty() {
         body.insert("materials".into(), Value::Object(mats));
     }
-    if let Some(arr) = body.get("cargo_materials").and_then(Value::as_array).cloned() {
+    if let Some(arr) = body
+        .get("cargo_materials")
+        .and_then(Value::as_array)
+        .cloned()
+    {
         let mut norm_cm = Vec::with_capacity(arr.len());
         for cm in arr {
             let Some(obj) = cm.as_object() else {
@@ -1438,7 +1441,13 @@ fn hook_art_create(
             for (k, v) in obj {
                 if !matches!(
                     k.as_str(),
-                    "code" | "quality" | "tier" | "qty" | "goods_code" | "quality_tier" | "quantity"
+                    "code"
+                        | "quality"
+                        | "tier"
+                        | "qty"
+                        | "goods_code"
+                        | "quality_tier"
+                        | "quantity"
                 ) {
                     item.insert(k.clone(), v.clone());
                 }
@@ -2819,9 +2828,8 @@ mod tests {
 
         // Verify custom verb registration takes just a few lines!
         reg.register(
-            VerbSpec::post("custom_ping", "/custom/ping", "test custom verb").params(vec![
-                ParamSpec::req("msg", "message", ParamType::text()),
-            ]),
+            VerbSpec::post("custom_ping", "/custom/ping", "test custom verb")
+                .params(vec![ParamSpec::req("msg", "message", ParamType::text())]),
         );
         assert_eq!(reg.len(), 75);
         let spec = reg.get("custom_ping").unwrap();
@@ -2885,7 +2893,10 @@ mod tests {
             build_http_request(&craft, &json!({"recipe": "large_backpack"}), "WO-9", 2, ())
                 .unwrap();
         assert_eq!(path, "/craft");
-        assert_eq!(body, json!({"recipe_id": "large_backpack", "seed": "WO-9-s2"}));
+        assert_eq!(
+            body,
+            json!({"recipe_id": "large_backpack", "seed": "WO-9-s2"})
+        );
 
         // Rejects removed `target` field
         let err_tgt = build_http_request(
@@ -2900,8 +2911,8 @@ mod tests {
 
         // Gives actionable hint when passing VOYAGE_KIT / WHALE_LURE / GOLDEN_LURE / SALT_MINT
         for item in ["VOYAGE_KIT", "whale_lure", "GOLDEN_LURE", "SALT_MINT"] {
-            let err_exp = build_http_request(&craft, &json!({"recipe": item}), "WO-9", 2, ())
-                .unwrap_err();
+            let err_exp =
+                build_http_request(&craft, &json!({"recipe": item}), "WO-9", 2, ()).unwrap_err();
             assert!(
                 err_exp.to_string().contains("expedition_craft"),
                 "missing hint for {item}: {err_exp}"
@@ -2920,9 +2931,14 @@ mod tests {
                 .unwrap();
         assert_eq!(eq_item, json!({"item_id": "itm_abcdef12"}));
 
-        let (_, _, eq_outfit) =
-            build_http_request(&equip, &json!({"outfit": "out_abcdef12"}), "WO-1", 1, &store)
-                .unwrap();
+        let (_, _, eq_outfit) = build_http_request(
+            &equip,
+            &json!({"outfit": "out_abcdef12"}),
+            "WO-1",
+            1,
+            &store,
+        )
+        .unwrap();
         assert_eq!(eq_outfit, json!({"outfit_id": "out_abcdef12"}));
 
         // Even passing out_... via `item` auto-maps to `outfit_id`!

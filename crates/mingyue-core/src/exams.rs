@@ -115,7 +115,10 @@ pub async fn llm_answer(llm: Option<&LlmClient>, prompt: &str, kind: &str) -> Op
             "content": format!("题型：{kind_cn}\n题目：{annotated}")
         }),
     ];
-    let (msg, _) = client.chat(&msgs, &[], None, None, Some("考务台")).await.ok()?;
+    let (msg, _) = client
+        .chat(&msgs, &[], None, None, Some("考务台"))
+        .await
+        .ok()?;
     let raw = msg.get("content").and_then(Value::as_str)?.trim();
     let stripped = ans_prefix_re().replace(raw, "");
     let cleaned = stripped.trim().trim_matches('。').trim();
@@ -132,11 +135,7 @@ pub struct SolvedExam {
     pub by: Option<&'static str>,
 }
 
-pub async fn solve_exam_prompt(
-    prompt: &str,
-    kind: &str,
-    llm: Option<&LlmClient>,
-) -> SolvedExam {
+pub async fn solve_exam_prompt(prompt: &str, kind: &str, llm: Option<&LlmClient>) -> SolvedExam {
     if let Some(ans) = local_answer(prompt) {
         return SolvedExam {
             answer: Some(ans),

@@ -58,7 +58,11 @@ pub fn magpie_slug(lid: &str) -> String {
         let mut hasher = Sha256::new();
         hasher.update(lid.as_bytes());
         let short_hex = hex::encode(&hasher.finalize()[..3]);
-        let prefix = if clipped.is_empty() { "agent" } else { &clipped };
+        let prefix = if clipped.is_empty() {
+            "agent"
+        } else {
+            &clipped
+        };
         format!("{prefix}-{short_hex}")
     } else {
         clipped
@@ -69,7 +73,10 @@ pub fn plugins_file() -> PathBuf {
     if let Some(v) = std::env::var_os("MINGYUE_MAGPIE_PLUGINS").filter(|s| !s.is_empty()) {
         return PathBuf::from(v);
     }
-    home_dir().join(".config").join("magpie").join("plugins.json")
+    home_dir()
+        .join(".config")
+        .join("magpie")
+        .join("plugins.json")
 }
 
 pub fn magpie_bin() -> Option<PathBuf> {
@@ -153,8 +160,10 @@ pub fn model_options(
         }
     }
 
-    let ordered_picks: Vec<&MagpieModelInfo> =
-        pick_order.iter().filter_map(|k| pick.get(k).copied()).collect();
+    let ordered_picks: Vec<&MagpieModelInfo> = pick_order
+        .iter()
+        .filter_map(|k| pick.get(k).copied())
+        .collect();
     let group: Vec<&MagpieModelInfo> = ordered_picks
         .iter()
         .copied()
@@ -190,10 +199,7 @@ pub fn model_options(
             continue;
         }
         if out.len() >= limit {
-            if let Some(pos) = out
-                .iter()
-                .rposition(|x| !keep.iter().any(|k| k.id == x.id))
-            {
+            if let Some(pos) = out.iter().rposition(|x| !keep.iter().any(|k| k.id == x.id)) {
                 out.remove(pos);
             } else {
                 continue;
@@ -313,10 +319,7 @@ pub fn check_settings(settings: &[Value]) -> Option<String> {
             return Some(format!("{k} 没有 label"));
         }
         for o in &paths {
-            if p == o
-                || p.starts_with(&format!("{o}."))
-                || o.starts_with(&format!("{p}."))
-            {
+            if p == o || p.starts_with(&format!("{o}.")) || o.starts_with(&format!("{p}.")) {
                 return Some(format!("{k} 的 path {p:?} 和 {o:?} 撞了"));
             }
         }
@@ -457,13 +460,7 @@ pub fn sync_magpie_settings(
                 &out.stdout
             };
             let txt = String::from_utf8_lossy(raw);
-            let tail: String = txt
-                .lines()
-                .last()
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect();
+            let tail: String = txt.lines().last().unwrap_or("").chars().take(200).collect();
             json!({
                 "written": written,
                 "reloaded": false,

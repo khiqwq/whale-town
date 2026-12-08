@@ -241,9 +241,7 @@ impl GuardRule for SeedAndFarmGuard {
                     if let Some(sp) = s.args.get("species").and_then(Value::as_str) {
                         match &ctx.snap.seeds {
                             None => {
-                                ctx.push_failure(format!(
-                                    "{tag}：没取到种子表，无法做防灭绝检查"
-                                ));
+                                ctx.push_failure(format!("{tag}：没取到种子表，无法做防灭绝检查"));
                             }
                             Some(seeds_map) => {
                                 let entry = seeds_map
@@ -253,8 +251,8 @@ impl GuardRule for SeedAndFarmGuard {
                                 if matches!(entry.crop.as_deref(), Some("RUBBER_TREE" | "RUBBER")) {
                                     is_rubber_species = true;
                                 }
-                                let have = entry.quantity
-                                    + seed_delta.get(sp).copied().unwrap_or(0);
+                                let have =
+                                    entry.quantity + seed_delta.get(sp).copied().unwrap_or(0);
                                 let can_prop = match entry.remaining_uses {
                                     None => !entry.gone,
                                     Some(u) => u > 0,
@@ -344,8 +342,7 @@ impl GuardRule for LandSaleGuard {
             let tag = step_tag(s);
             let sim_blk = ctx.block_before_core_step(idx).map(str::to_string);
 
-            if s.verb == "list" && s.args.get("side").and_then(Value::as_str) == Some("SELL_GRID")
-            {
+            if s.verb == "list" && s.args.get("side").and_then(Value::as_str) == Some("SELL_GRID") {
                 let Some(gid) = s.args.get("target").and_then(Value::as_str) else {
                     ctx.push_failure(format!("{tag}：SELL_GRID 要写 target（要卖的地块）"));
                     continue;
@@ -588,25 +585,19 @@ impl GuardRule for TradeAndMerchantGuard {
                 }
                 if let Some(rf) = li.reserved_for.as_deref().filter(|s| !s.is_empty()) {
                     if Some(rf) != rid {
-                        ctx.push_failure(format!(
-                            "{tag}：定向挂单（只给 {rf}），我方不能成交"
-                        ));
+                        ctx.push_failure(format!("{tag}：定向挂单（只给 {rf}），我方不能成交"));
                     }
                 }
                 let side = li.side.as_deref().unwrap_or("");
                 if let Some(exp_side) = s.args.get("expect_side").and_then(Value::as_str) {
                     if side != exp_side {
-                        ctx.push_failure(format!(
-                            "{tag}：挂单方向是 {side}，工单预期 {exp_side}"
-                        ));
+                        ctx.push_failure(format!("{tag}：挂单方向是 {side}，工单预期 {exp_side}"));
                     }
                 }
                 if side.starts_with("SELL") {
                     match as_opt_i64(s.args.get("max_price")) {
                         None => {
-                            ctx.push_failure(format!(
-                                "{tag}：买入（{side} 挂单）必须给 max_price"
-                            ));
+                            ctx.push_failure(format!("{tag}：买入（{side} 挂单）必须给 max_price"));
                         }
                         Some(max_p) => match li.price_coins {
                             Some(p) if p <= max_p => {}
@@ -654,10 +645,7 @@ impl GuardRule for TradeAndMerchantGuard {
                     }
                 }
                 if !matches!(mo.status.as_str(), "" | "BIDDING") {
-                    ctx.push_failure(format!(
-                        "{tag}：商人单状态 {}，不在竞价期",
-                        mo.status
-                    ));
+                    ctx.push_failure(format!("{tag}：商人单状态 {}，不在竞价期", mo.status));
                 }
             }
         }
@@ -783,7 +771,9 @@ impl GuardRule for MoveTollHungerGuard {
                             .get("tier")
                             .and_then(Value::as_str)
                             .unwrap_or("NORMAL");
-                        let quality = tier_str.parse::<QualityTier>().unwrap_or(QualityTier::Normal);
+                        let quality = tier_str
+                            .parse::<QualityTier>()
+                            .unwrap_or(QualityTier::Normal);
                         let qty = as_opt_i64(s.args.get("qty")).unwrap_or(1).max(1) as u32;
 
                         if let Some((next_h, next_recent)) =
@@ -806,9 +796,7 @@ impl GuardRule for MoveTollHungerGuard {
                     if move_idx == 1 {
                         match &ctx.snap.adjacent_roads {
                             None => {
-                                ctx.push_failure(format!(
-                                    "{tag}：没取到当前区块的 adjacent_roads"
-                                ));
+                                ctx.push_failure(format!("{tag}：没取到当前区块的 adjacent_roads"));
                             }
                             Some(roads) => match roads.get(to_blk) {
                                 None => {
@@ -840,9 +828,7 @@ impl GuardRule for MoveTollHungerGuard {
                             BlockCoord::parse_with_dim(to_blk, grid_dim),
                         ) {
                             if !c1.is_adjacent(c2) {
-                                ctx.push_failure(format!(
-                                    "{tag}：{from_blk} 与 {to_blk} 不相邻"
-                                ));
+                                ctx.push_failure(format!("{tag}：{from_blk} 与 {to_blk} 不相邻"));
                             }
                         }
                         if let Some(&t) = ctx
@@ -887,8 +873,8 @@ impl GuardRule for MoveTollHungerGuard {
                             sim_hunger = Some(h - MOVE_HUNGER_COST);
                         }
                         other => {
-                            let h_desc = other
-                                .map_or_else(|| "未知".to_string(), |v| v.to_string());
+                            let h_desc =
+                                other.map_or_else(|| "未知".to_string(), |v| v.to_string());
                             ctx.push_failure(format!(
                                 "{tag}：移动后饱食 {h_desc} - {MOVE_HUNGER_COST} 会低于 {MIN_SAFE_HUNGER_AFTER_MOVES}"
                             ));
@@ -1052,11 +1038,7 @@ impl GuardRule for CoinBudgetGuard {
                 }
                 "arena_challenge" => {
                     let wager = as_i64_or_zero(s.args.get("wager")).max(0);
-                    let duel_type = s
-                        .args
-                        .get("type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("SPAR");
+                    let duel_type = s.args.get("type").and_then(Value::as_str).unwrap_or("SPAR");
                     if duel_type.eq_ignore_ascii_case("WAGER") || wager > 0 {
                         spend += wager;
                     }

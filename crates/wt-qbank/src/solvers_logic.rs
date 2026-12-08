@@ -135,25 +135,127 @@ const NEUTRAL_PHRASES: &[&str] = &[
 ];
 
 const POS_WORDS: &[&str] = &[
-    "净赚", "净收", "大赚", "多赚", "盈利", "获利", "丰收", "满产", "摘满", "溢价",
-    "畅销", "大卖", "红火", "清光", "秒走", "秒拍", "签约", "签下长约", "达成联营",
-    "达成", "成交", "敲定", "回款", "结清", "到账", "入账", "售罄", "分红", "返利",
-    "补贴", "减免", "免税", "省下", "省去", "降费", "暴涨", "大涨", "看涨", "蹭蹭涨",
-    "翻了一倍", "翻了好几番", "载重翻倍", "速度翻倍", "顺利交付", "顺利完成", "顺利",
-    "痛快收下", "痛快拍板", "周转顺畅", "高价卖", "高价大单", "高额采买", "好价钱",
+    "净赚",
+    "净收",
+    "大赚",
+    "多赚",
+    "盈利",
+    "获利",
+    "丰收",
+    "满产",
+    "摘满",
+    "溢价",
+    "畅销",
+    "大卖",
+    "红火",
+    "清光",
+    "秒走",
+    "秒拍",
+    "签约",
+    "签下长约",
+    "达成联营",
+    "达成",
+    "成交",
+    "敲定",
+    "回款",
+    "结清",
+    "到账",
+    "入账",
+    "售罄",
+    "分红",
+    "返利",
+    "补贴",
+    "减免",
+    "免税",
+    "省下",
+    "省去",
+    "降费",
+    "暴涨",
+    "大涨",
+    "看涨",
+    "蹭蹭涨",
+    "翻了一倍",
+    "翻了好几番",
+    "载重翻倍",
+    "速度翻倍",
+    "顺利交付",
+    "顺利完成",
+    "顺利",
+    "痛快收下",
+    "痛快拍板",
+    "周转顺畅",
+    "高价卖",
+    "高价大单",
+    "高额采买",
+    "好价钱",
     "赚",
 ];
 
 const NEG_WORDS: &[&str] = &[
-    "亏损", "亏本", "受损", "损失", "报废", "毁约", "违约", "解约", "告吹", "吹了",
-    "撤单", "撤回", "退回", "退货", "退款", "拒收", "回绝", "拒绝", "作废", "作罢",
-    "搁置", "取消", "罚款", "被罚", "被扣", "扣押", "塌方", "封航", "封路", "暗礁",
-    "失火", "炸裂", "漏水", "淋雨", "受潮", "板结", "发霉", "霉变", "腐烂", "烂在",
-    "蔫了", "发苦", "虫害", "减产", "罢工", "断了轴", "破损", "瑕疵", "暴跌", "骤跌",
-    "腰斩", "滞销", "压价", "冷清", "摇头", "砸在手里", "砸手里", "赔", "亏",
+    "亏损",
+    "亏本",
+    "受损",
+    "损失",
+    "报废",
+    "毁约",
+    "违约",
+    "解约",
+    "告吹",
+    "吹了",
+    "撤单",
+    "撤回",
+    "退回",
+    "退货",
+    "退款",
+    "拒收",
+    "回绝",
+    "拒绝",
+    "作废",
+    "作罢",
+    "搁置",
+    "取消",
+    "罚款",
+    "被罚",
+    "被扣",
+    "扣押",
+    "塌方",
+    "封航",
+    "封路",
+    "暗礁",
+    "失火",
+    "炸裂",
+    "漏水",
+    "淋雨",
+    "受潮",
+    "板结",
+    "发霉",
+    "霉变",
+    "腐烂",
+    "烂在",
+    "蔫了",
+    "发苦",
+    "虫害",
+    "减产",
+    "罢工",
+    "断了轴",
+    "破损",
+    "瑕疵",
+    "暴跌",
+    "骤跌",
+    "腰斩",
+    "滞销",
+    "压价",
+    "冷清",
+    "摇头",
+    "砸在手里",
+    "砸手里",
+    "赔",
+    "亏",
 ];
 
-const NEGATION_PREFIXES: &[&str] = &["并未", "没有", "未曾", "毫无", "并非", "未", "没", "不", "零", "无"];
+const NEGATION_PREFIXES: &[&str] = &[
+    "并未", "没有", "未曾", "毫无", "并非", "未", "没", "不", "零", "无",
+];
 
 fn has_negation_before(text: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
@@ -237,7 +339,10 @@ fn classify_log_line(line: &str) -> LogPolarity {
 
 pub fn solve_logs(prompt: &str) -> Option<String> {
     let body = strip_exam_header(prompt);
-    if !(body.contains("日志") || body.contains("流水") || body.contains("账本") || body.contains("条目"))
+    if !(body.contains("日志")
+        || body.contains("流水")
+        || body.contains("账本")
+        || body.contains("条目"))
     {
         return None;
     }
@@ -294,12 +399,14 @@ pub fn solve_logs(prompt: &str) -> Option<String> {
         LenFilter::Even
     } else if len_scope.contains("奇数") {
         LenFilter::Odd
-    } else if let Some(c) =
-        Regex::new(r"(?:大于或等于|不少于|至少)\s*(\d+)\s*个?字?").unwrap().captures(len_scope)
+    } else if let Some(c) = Regex::new(r"(?:大于或等于|不少于|至少)\s*(\d+)\s*个?字?")
+        .unwrap()
+        .captures(len_scope)
     {
         LenFilter::Ge(c.get(1)?.as_str().parse().ok()?)
-    } else if let Some(c) =
-        Regex::new(r"(?:小于或等于|不超过|至多)\s*(\d+)\s*个?字?").unwrap().captures(len_scope)
+    } else if let Some(c) = Regex::new(r"(?:小于或等于|不超过|至多)\s*(\d+)\s*个?字?")
+        .unwrap()
+        .captures(len_scope)
     {
         LenFilter::Le(c.get(1)?.as_str().parse().ok()?)
     } else if let Some(c) = Regex::new(r"(?:严格)?大于\s*(\d+)\s*个?字?")
@@ -365,10 +472,10 @@ pub fn solve_logs(prompt: &str) -> Option<String> {
         .find(&body)
         .map_or(body.as_str(), |m| m.as_str());
 
-    let want_neg = sem_scope.contains("负面")
-        || (sem_scope.contains("亏损") && !sem_scope.contains("正面"));
-    let want_pos = sem_scope.contains("正面")
-        || (sem_scope.contains("盈利") && !sem_scope.contains("负面"));
+    let want_neg =
+        sem_scope.contains("负面") || (sem_scope.contains("亏损") && !sem_scope.contains("正面"));
+    let want_pos =
+        sem_scope.contains("正面") || (sem_scope.contains("盈利") && !sem_scope.contains("负面"));
     if !want_neg && !want_pos {
         return None;
     }
@@ -398,8 +505,7 @@ pub fn solve_logs(prompt: &str) -> Option<String> {
     let ask_clause = body
         .rsplit_once(['。', '\n'])
         .map_or(body.as_str(), |(_, tail)| tail);
-    if (ask_clause.contains("几条") || ask_clause.contains("多少条"))
-        && !body.contains("条目编号")
+    if (ask_clause.contains("几条") || ask_clause.contains("多少条")) && !body.contains("条目编号")
     {
         return Some(selected.len().to_string());
     }
@@ -498,8 +604,7 @@ fn solve_self_referential_conditional(body: &str) -> Option<String> {
 }
 
 fn solve_captain_truth(body: &str) -> Option<String> {
-    let line_re =
-        Regex::new(r#"(\d+)\s*号\s*「([^」]+)」\s*说[：:]\s*[“"]([^”"]+)[”"]"#).unwrap();
+    let line_re = Regex::new(r#"(\d+)\s*号\s*「([^」]+)」\s*说[：:]\s*[“"]([^”"]+)[”"]"#).unwrap();
     let mut ids: Vec<u64> = Vec::new();
     let mut names: Vec<String> = Vec::new();
     let mut stmts: Vec<String> = Vec::new();
@@ -522,7 +627,8 @@ fn solve_captain_truth(body: &str) -> Option<String> {
 
     // Optional global count constraint (`经查四人中恰有唯一一位诚实船长` / `恰好有 K 位诚实船长`)
     let mut exact_honest: Option<usize> = None;
-    if body.contains("恰有唯一一位诚实船长") || body.contains("只有一位诚实船长") {
+    if body.contains("恰有唯一一位诚实船长") || body.contains("只有一位诚实船长")
+    {
         exact_honest = Some(1);
     } else if let Some(c) =
         Regex::new(r"经查[^。\n]*?恰有\s*([一二两三四五六\d]+)\s*[位名]诚实船长")
@@ -563,7 +669,9 @@ fn solve_captain_truth(body: &str) -> Option<String> {
             return None;
         };
 
-        if stmt.contains("一真一假") || stmt.contains("不是同一类人") || stmt.contains("身份绝不相同")
+        if stmt.contains("一真一假")
+            || stmt.contains("不是同一类人")
+            || stmt.contains("身份绝不相同")
         {
             return Some(truth[a] != truth[b]);
         }
@@ -582,7 +690,8 @@ fn solve_captain_truth(body: &str) -> Option<String> {
         {
             return Some(!truth[a] || !truth[b]);
         }
-        if stmt.contains("没有一个是诚实船长") || stmt.contains("全都是说谎的卧底") {
+        if stmt.contains("没有一个是诚实船长") || stmt.contains("全都是说谎的卧底")
+        {
             return Some(!truth[a] && !truth[b]);
         }
         None
@@ -631,7 +740,8 @@ fn solve_captain_truth(body: &str) -> Option<String> {
         return (cands.len() == 1).then(|| cands.into_iter().next().unwrap());
     }
 
-    if body.contains("全部诚实船长的编号") || body.contains("输出") && body.contains("编号") {
+    if body.contains("全部诚实船长的编号") || body.contains("输出") && body.contains("编号")
+    {
         let mut cands = HashSet::new();
         for sol in &solutions {
             let mut sel: Vec<u64> = ids
@@ -644,12 +754,7 @@ fn solve_captain_truth(body: &str) -> Option<String> {
             if sel.is_empty() {
                 continue;
             }
-            cands.insert(
-                sel.iter()
-                    .map(u64::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            );
+            cands.insert(sel.iter().map(u64::to_string).collect::<Vec<_>>().join(","));
         }
         return (cands.len() == 1).then(|| cands.into_iter().next().unwrap());
     }
@@ -687,8 +792,12 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
             let (a, b, c) = sols[0];
             let ask = body
                 .rsplit_once(['。', '？', '?'])
-                .map_or(body, |(head, tail)| if tail.is_empty() { head } else { tail });
-            if ask.contains("谁说真话") || ask.contains("谁在说真话") || !ask.contains("多少") {
+                .map_or(
+                    body,
+                    |(head, tail)| if tail.is_empty() { head } else { tail },
+                );
+            if ask.contains("谁说真话") || ask.contains("谁在说真话") || !ask.contains("多少")
+            {
                 if a && !b && !c {
                     return Some("甲".to_string());
                 }
@@ -778,9 +887,13 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
         return None;
     }
 
-    let ask_clause = body
-        .rsplit_once(['。', '\n'])
-        .map_or(body, |(_, tail)| if tail.trim().is_empty() { body } else { tail });
+    let ask_clause = body.rsplit_once(['。', '\n']).map_or(body, |(_, tail)| {
+        if tail.trim().is_empty() {
+            body
+        } else {
+            tail
+        }
+    });
 
     // 1. Ask specific person's identity (`请问 N号 居民是骑士还是无赖`)
     let who_kind_re = Regex::new(
@@ -809,9 +922,11 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
     }
 
     // 2. Ask count of liars (`说谎者共有多少` / `无赖共有几` / `骗子共有多少`)
-    if Regex::new(r"(?:说谎者|无赖|骗子)(?:共有|有)(?:多少|几)|(?:多少|几)[名个位](?:说谎者|无赖|骗子)")
-        .unwrap()
-        .is_match(ask_clause)
+    if Regex::new(
+        r"(?:说谎者|无赖|骗子)(?:共有|有)(?:多少|几)|(?:多少|几)[名个位](?:说谎者|无赖|骗子)",
+    )
+    .unwrap()
+    .is_match(ask_clause)
     {
         let counts: HashSet<usize> = valid
             .iter()
@@ -821,9 +936,11 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
     }
 
     // 3. Ask count of truth-tellers (`共有多少名骑士` / `诚实者共有多少` / `几人说真话`)
-    if Regex::new(r"(?:骑士|诚实者)(?:共有|有)(?:多少|几)|(?:多少|几)[名个位人](?:骑士|诚实者|说真话)")
-        .unwrap()
-        .is_match(ask_clause)
+    if Regex::new(
+        r"(?:骑士|诚实者)(?:共有|有)(?:多少|几)|(?:多少|几)[名个位人](?:骑士|诚实者|说真话)",
+    )
+    .unwrap()
+    .is_match(ask_clause)
     {
         let counts: HashSet<usize> = valid
             .iter()
@@ -840,10 +957,7 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
             || ask_clause.contains("骗子");
         let mut cands = HashSet::new();
         for m in &valid {
-            let matched: Vec<&String> = names
-                .iter()
-                .filter(|nm| m[*nm] != want_liar)
-                .collect();
+            let matched: Vec<&String> = names.iter().filter(|nm| m[*nm] != want_liar).collect();
             if matched.len() == 1 {
                 cands.insert(matched[0].clone());
             } else {
@@ -856,11 +970,7 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
     None
 }
 
-fn eval_person_stmt(
-    speaker: &str,
-    raw_stmt: &str,
-    t: &HashMap<String, bool>,
-) -> Option<bool> {
+fn eval_person_stmt(speaker: &str, raw_stmt: &str, t: &HashMap<String, bool>) -> Option<bool> {
     let st = raw_stmt
         .trim()
         .trim_end_matches(['。', '；', ';', '！', '!'])
@@ -875,10 +985,7 @@ fn eval_person_stmt(
     };
 
     let is_liar_term = |w: &str| {
-        w.contains("无赖")
-            || w.contains("说谎")
-            || w.contains("骗子")
-            || w.contains("假话")
+        w.contains("无赖") || w.contains("说谎") || w.contains("骗子") || w.contains("假话")
     };
 
     // 1. Implication: `如果 A 是..., 那么 B 是...`
@@ -888,9 +995,17 @@ fn eval_person_stmt(
     .unwrap();
     if let Some(c) = imp_re.captures(&st) {
         let va = resolve_name(c.get(1)?.as_str())?;
-        let cond_a = if is_liar_term(c.get(2)?.as_str()) { !va } else { va };
+        let cond_a = if is_liar_term(c.get(2)?.as_str()) {
+            !va
+        } else {
+            va
+        };
         let vb = resolve_name(c.get(3)?.as_str())?;
-        let cond_b = if is_liar_term(c.get(4)?.as_str()) { !vb } else { vb };
+        let cond_b = if is_liar_term(c.get(4)?.as_str()) {
+            !vb
+        } else {
+            vb
+        };
         return Some(!cond_a || cond_b);
     }
 
@@ -960,7 +1075,11 @@ fn eval_person_stmt(
     if let Some(c) = single_re.captures(&st) {
         let v = resolve_name(c.get(1)?.as_str())?;
         let neg_copula = c.get(2)?.as_str().starts_with('不');
-        let base = if is_liar_term(c.get(3)?.as_str()) { !v } else { v };
+        let base = if is_liar_term(c.get(3)?.as_str()) {
+            !v
+        } else {
+            v
+        };
         return Some(if neg_copula { !base } else { base });
     }
 
@@ -1005,8 +1124,12 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
     )
     .unwrap();
     for c in imp_re.captures_iter(body) {
-        let Some(a) = idx_of(c.get(2)?.as_str()) else { continue };
-        let Some(b) = idx_of(c.get(5)?.as_str()) else { continue };
+        let Some(a) = idx_of(c.get(2)?.as_str()) else {
+            continue;
+        };
+        let Some(b) = idx_of(c.get(5)?.as_str()) else {
+            continue;
+        };
         let a_val = c.get(1).is_none() && c.get(3).map_or(true, |m| m.as_str() != "不是");
         let b_val = c.get(4).is_none() && c.get(6).is_none();
         rules.push(PropRule::Imp(a, a_val, b, b_val));
@@ -1018,18 +1141,25 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
     )
     .unwrap();
     for c in only_if_re.captures_iter(body) {
-        let Some(q) = idx_of(c.get(1)?.as_str()) else { continue };
-        let Some(p) = idx_of(c.get(3)?.as_str()) else { continue };
+        let Some(q) = idx_of(c.get(1)?.as_str()) else {
+            continue;
+        };
+        let Some(p) = idx_of(c.get(3)?.as_str()) else {
+            continue;
+        };
         let q_val = c.get(2).is_none();
         rules.push(PropRule::Imp(p, true, q, q_val));
     }
 
     // ③ 选 A 当且仅当 选 B
-    let iff_re =
-        Regex::new(r"选\s*([甲乙丙丁戊A-F])\s*当且仅当\s*选\s*([甲乙丙丁戊A-F])").unwrap();
+    let iff_re = Regex::new(r"选\s*([甲乙丙丁戊A-F])\s*当且仅当\s*选\s*([甲乙丙丁戊A-F])").unwrap();
     for c in iff_re.captures_iter(body) {
-        let Some(a) = idx_of(c.get(1)?.as_str()) else { continue };
-        let Some(b) = idx_of(c.get(2)?.as_str()) else { continue };
+        let Some(a) = idx_of(c.get(1)?.as_str()) else {
+            continue;
+        };
+        let Some(b) = idx_of(c.get(2)?.as_str()) else {
+            continue;
+        };
         rules.push(PropRule::Iff(a, b));
     }
 
@@ -1051,8 +1181,7 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
             fixed.insert(i, true);
         }
     }
-    let fact_crim_re =
-        Regex::new(r"确证\s*([甲乙丙丁戊A-F])\s*(不是)?\s*是?罪犯").unwrap();
+    let fact_crim_re = Regex::new(r"确证\s*([甲乙丙丁戊A-F])\s*(不是)?\s*是?罪犯").unwrap();
     for c in fact_crim_re.captures_iter(body) {
         if let Some(i) = idx_of(c.get(1)?.as_str()) {
             fixed.insert(i, c.get(2).is_none());
@@ -1097,7 +1226,8 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
             );
         }
     }
-    if body.contains("选中了几项") || body.contains("选了几项") || body.contains("共选中") {
+    if body.contains("选中了几项") || body.contains("选了几项") || body.contains("共选中")
+    {
         let counts: HashSet<usize> = sols
             .iter()
             .map(|s| s.iter().filter(|&&b| b).count())
@@ -1144,11 +1274,10 @@ pub fn solve_bin_packing(prompt: &str) -> Option<String> {
     }
 
     // 3. Multi-item 1D Bin Packing (`最少需要几趟/几箱/几辆/几艘`) or Bulk Total Weight Trips
-    let asks_min_bins = Regex::new(
-        r"(?:最少|至少)[^？?。\n]{0,12}?(?:多少|几)\s*(?:趟|箱|辆|艘|次|个箱子|个货箱)",
-    )
-    .unwrap()
-    .is_match(&body);
+    let asks_min_bins =
+        Regex::new(r"(?:最少|至少)[^？?。\n]{0,12}?(?:多少|几)\s*(?:趟|箱|辆|艘|次|个箱子|个货箱)")
+            .unwrap()
+            .is_match(&body);
     if !asks_min_bins {
         return None;
     }
@@ -1165,7 +1294,8 @@ pub fn solve_bin_packing(prompt: &str) -> Option<String> {
     }
 
     // Check explicit list of item weights (`重量分别为 4, 8, 1, 4, 2, 1` or `重分别为：...`)
-    let list_re = Regex::new(r"(?:重量|重|体积|大小)分别为[：:]?\s*([0-9,，、\s吨千克公斤单位]+)").unwrap();
+    let list_re =
+        Regex::new(r"(?:重量|重|体积|大小)分别为[：:]?\s*([0-9,，、\s吨千克公斤单位]+)").unwrap();
     if let Some(lc) = list_re.captures(&body) {
         let num_re = Regex::new(r"\d+").unwrap();
         let weights: Vec<u64> = num_re
@@ -1179,8 +1309,7 @@ pub fn solve_bin_packing(prompt: &str) -> Option<String> {
     }
 
     // Check bulk total cargo weight (`共 W 吨货物，每辆车最多装 C 吨，至少需要几辆/几趟`)
-    let tot_w_re =
-        Regex::new(r"(?:共有|共|一批|总重)\s*(\d+)\s*(?:吨|千克|公斤|单位)").unwrap();
+    let tot_w_re = Regex::new(r"(?:共有|共|一批|总重)\s*(\d+)\s*(?:吨|千克|公斤|单位)").unwrap();
     if let Some(tc) = tot_w_re.captures(&body) {
         let total_w = tc.get(1)?.as_str().parse::<u64>().ok()?;
         if total_w > 0 && !body.contains("分装时最后剩") {
@@ -1253,8 +1382,18 @@ pub fn min_bins_exact_or_ffd(weights: &[u64], cap: u64) -> usize {
 fn solve_ship_knapsack(body: &str) -> Option<String> {
     let cap_re = Regex::new(r"最大载重\s*(\d+)\s*单位").unwrap();
     let bud_re = Regex::new(r"采购本金上限\s*(\d+)\s*鲸币").unwrap();
-    let max_w = cap_re.captures(body)?.get(1)?.as_str().parse::<u64>().ok()?;
-    let max_c = bud_re.captures(body)?.get(1)?.as_str().parse::<u64>().ok()?;
+    let max_w = cap_re
+        .captures(body)?
+        .get(1)?
+        .as_str()
+        .parse::<u64>()
+        .ok()?;
+    let max_c = bud_re
+        .captures(body)?
+        .get(1)?
+        .as_str()
+        .parse::<u64>()
+        .ok()?;
 
     #[derive(Debug)]
     struct CargoSpec {
@@ -1291,13 +1430,13 @@ fn solve_ship_knapsack(body: &str) -> Option<String> {
     // 2. `若采购了「A」，则必须至少采购 1 箱「B」`
     // 3. `「A」与「B」合计不得超过 K 箱` / `至少采购 K 箱`
     let le_re = Regex::new(r"「([^」]+)」的?采购箱数不得超过「([^」]+)」").unwrap();
-    let sum_le_re =
-        Regex::new(r"「([^」]+)」[与和]「([^」]+)」[^。\n]{0,12}?(?:合计|总共)不得超过\s*(\d+)\s*箱")
-            .unwrap();
+    let sum_le_re = Regex::new(
+        r"「([^」]+)」[与和]「([^」]+)」[^。\n]{0,12}?(?:合计|总共)不得超过\s*(\d+)\s*箱",
+    )
+    .unwrap();
     let min_one_re =
         Regex::new(r"「([^」]+)」[^。\n]{0,12}?至少(?:必须)?采购\s*(\d+)\s*箱").unwrap();
-    let mutex_re =
-        Regex::new(r"「([^」]+)」[与和]「([^」]+)」不能同时装载").unwrap();
+    let mutex_re = Regex::new(r"「([^」]+)」[与和]「([^」]+)」不能同时装载").unwrap();
 
     let find_idx = |nm: &str| items.iter().position(|it| it.name == nm);
 
@@ -1601,14 +1740,10 @@ fn solve_taxloss_rollback(body: &str) -> Option<String> {
         .and_then(|c| c.get(1)?.as_str().parse::<u64>().ok());
 
     // 2. Quantity replacement directives (`并非 A 单位而是 B 单位` / `实际应为 B 单位` / `数量改为 B 单位`)
-    let repl_re1 = Regex::new(
-        r"第\s*(\d+)\s*步[^。\n]*?并非\s*\d+\s*单位\s*而是\s*(\d+)\s*单位",
-    )
-    .unwrap();
-    let repl_re2 = Regex::new(
-        r"第\s*(\d+)\s*步[^。\n]*?(?:实际应为|数量改为)\s*(\d+)\s*单位",
-    )
-    .unwrap();
+    let repl_re1 =
+        Regex::new(r"第\s*(\d+)\s*步[^。\n]*?并非\s*\d+\s*单位\s*而是\s*(\d+)\s*单位").unwrap();
+    let repl_re2 =
+        Regex::new(r"第\s*(\d+)\s*步[^。\n]*?(?:实际应为|数量改为)\s*(\d+)\s*单位").unwrap();
     let replace_step: Option<(u64, i64)> = repl_re1
         .captures(body)
         .or_else(|| repl_re2.captures(body))
@@ -1621,9 +1756,18 @@ fn solve_taxloss_rollback(body: &str) -> Option<String> {
     // Defensive safety guard: if any post-audit amendment keyword/bracket exists in body
     // and neither `void_step` nor `replace_step` parsed it, return `None` so LLM handles it!
     let has_amendment_marker = body.contains('【')
-        || ["更正", "修订", "回滚", "笔误", "作废", "错行", "撤销", "登记有误"]
-            .iter()
-            .any(|kw| body.contains(kw));
+        || [
+            "更正",
+            "修订",
+            "回滚",
+            "笔误",
+            "作废",
+            "错行",
+            "撤销",
+            "登记有误",
+        ]
+        .iter()
+        .any(|kw| body.contains(kw));
     if has_amendment_marker && void_step.is_none() && replace_step.is_none() {
         return None;
     }
@@ -1645,7 +1789,8 @@ fn solve_taxloss_rollback(body: &str) -> Option<String> {
 
     let add_num_re = Regex::new(r"\+?\s*(\d+)\s*单位").unwrap();
     let out_num_re = Regex::new(r"(?:出库|出仓|发运|调拨出)[^0-9\n]{0,8}?(\d+)\s*单位").unwrap();
-    let frac_re = Regex::new(r"([一二三四五六七八九十\d]+)分之([一二三四五六七八九十\d]+)").unwrap();
+    let frac_re =
+        Regex::new(r"([一二三四五六七八九十\d]+)分之([一二三四五六七八九十\d]+)").unwrap();
 
     let mut stock = init;
     let mut rate = rate0 / 100.0;
@@ -1656,12 +1801,20 @@ fn solve_taxloss_rollback(body: &str) -> Option<String> {
         let override_qty = replace_step
             .filter(|&(r_idx, _)| r_idx == idx)
             .map(|(_, q)| q);
-        let is_in = (st.contains("入库") || st.contains("收购") || st.contains("到港") || st.contains("卸货"))
+        let is_in = (st.contains("入库")
+            || st.contains("收购")
+            || st.contains("到港")
+            || st.contains("卸货"))
             && !(st.contains("出库") || st.contains("出仓") || st.contains("发运"));
         if is_in {
             let n = match override_qty {
                 Some(q) => q,
-                None => add_num_re.captures(&st)?.get(1)?.as_str().parse::<i64>().ok()?,
+                None => add_num_re
+                    .captures(&st)?
+                    .get(1)?
+                    .as_str()
+                    .parse::<i64>()
+                    .ok()?,
             };
             stock += n;
         } else if let Some(oc) = out_num_re.captures(&st) {
@@ -1730,19 +1883,14 @@ fn solve_permutation_6(body: &str) -> Option<String> {
     let br_re = Regex::new(r"「([^」]+)」").unwrap();
     let paren_strip = Regex::new(r"[（(][^）)]*[）)]").unwrap();
     let num_re = Regex::new(r"\d+").unwrap();
-    let anchor_before_re =
-        Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:前面|之前)").unwrap();
-    let anchor_after_re =
-        Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:后面|之后)").unwrap();
+    let anchor_before_re = Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:前面|之前)").unwrap();
+    let anchor_after_re = Regex::new(r"^\s*(?:在|于)?\s*「[^」]+」(?:的)?(?:后面|之后)").unwrap();
 
     let mut rule_lines = 0usize;
     let mut cons = Vec::new();
     for raw_line in body.lines() {
         let line = raw_line.trim();
-        let is_rule = line
-            .chars()
-            .next()
-            .map_or(false, |c| c.is_ascii_digit())
+        let is_rule = line.chars().next().map_or(false, |c| c.is_ascii_digit())
             && (line.contains(')') || line.contains('）'));
         if !is_rule {
             continue;
@@ -1763,14 +1911,9 @@ fn solve_permutation_6(body: &str) -> Option<String> {
 
         // Check adjacency clause-locally so e.g. `「E」须与「B」相邻停放，中间不能夹着其他对象`
         // does NOT misclassify `"中间不能夹着"` as `NotAdj`!
-        let adj_clause = after_num
-            .split(['，', ',', '；', ';', '。'])
-            .find(|cl| {
-                cl.contains("紧挨")
-                    || cl.contains("紧邻")
-                    || cl.contains("相邻")
-                    || cl.contains("隔壁")
-            });
+        let adj_clause = after_num.split(['，', ',', '；', ';', '。']).find(|cl| {
+            cl.contains("紧挨") || cl.contains("紧邻") || cl.contains("相邻") || cl.contains("隔壁")
+        });
 
         let has_neg = after_num.contains("不允许")
             || after_num.contains("不得")
@@ -1805,10 +1948,12 @@ fn solve_permutation_6(body: &str) -> Option<String> {
         } else if after_num.contains("至少") && after_num.contains("隔开") && refs.len() == 2 {
             let k: usize = num_re.find(after_num)?.as_str().parse().ok()?;
             cons.push(PermConstraint::AbsDiffGe(refs[0], refs[1], k + 1));
-        } else if (after_num.contains("隔开") || after_num.contains("夹着")) && refs.len() == 2 {
+        } else if (after_num.contains("隔开") || after_num.contains("夹着")) && refs.len() == 2
+        {
             let k: usize = num_re.find(after_num)?.as_str().parse().ok()?;
             cons.push(PermConstraint::AbsDiffEq(refs[0], refs[1], k + 1));
-        } else if (after_num.contains("差值") || after_num.contains("之差")) && refs.len() == 2 {
+        } else if (after_num.contains("差值") || after_num.contains("之差")) && refs.len() == 2
+        {
             let k: usize = num_re.find(after_num)?.as_str().parse().ok()?;
             cons.push(PermConstraint::AbsDiffEq(refs[0], refs[1], k));
         } else if after_num.contains("分居") && refs.len() == 3 {
@@ -1841,7 +1986,8 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             } else {
                 cons.push(PermConstraint::Before(refs[1], refs[0]));
             }
-        } else if (after_num.contains("之前") || after_num.contains("前面")) && refs.len() == 2 {
+        } else if (after_num.contains("之前") || after_num.contains("前面")) && refs.len() == 2
+        {
             // Distinguish subject-first (`把「X」放在「Y」前面` / `「X」排在「Y」之前`)
             // vs spatial anchor-first (`「Y」的前面不能放「X」` / `在「Y」之前安排「X」`):
             let anchor_first = anchor_before_re.is_match(after_num);
@@ -1855,7 +2001,8 @@ fn solve_permutation_6(body: &str) -> Option<String> {
             } else {
                 cons.push(PermConstraint::Before(subj, anchor));
             }
-        } else if (after_num.contains("之后") || after_num.contains("后面")) && refs.len() == 2 {
+        } else if (after_num.contains("之后") || after_num.contains("后面")) && refs.len() == 2
+        {
             let anchor_first = anchor_after_re.is_match(after_num);
             let (subj, anchor) = if anchor_first {
                 (refs[1], refs[0])
@@ -1977,20 +2124,30 @@ fn solve_shipping_dijkstra(body: &str) -> Option<String> {
 
     let mut adj: HashMap<String, Vec<(String, i64)>> = HashMap::new();
     let mut add_edge = |a: &str, b: &str, w: i64| {
-        adj.entry(a.to_string()).or_default().push((b.to_string(), w));
+        adj.entry(a.to_string())
+            .or_default()
+            .push((b.to_string(), w));
     };
 
     for c in Regex::new(r"从「([^」]+)」仅可单向驶往「([^」]+)」[^。\n]*?路费\s*(\d+)")
         .unwrap()
         .captures_iter(body)
     {
-        add_edge(c.get(1)?.as_str(), c.get(2)?.as_str(), c.get(3)?.as_str().parse().ok()?);
+        add_edge(
+            c.get(1)?.as_str(),
+            c.get(2)?.as_str(),
+            c.get(3)?.as_str().parse().ok()?,
+        );
     }
     for c in Regex::new(r"单行水道：「([^」]+)」→「([^」]+)」收费\s*(\d+)")
         .unwrap()
         .captures_iter(body)
     {
-        add_edge(c.get(1)?.as_str(), c.get(2)?.as_str(), c.get(3)?.as_str().parse().ok()?);
+        add_edge(
+            c.get(1)?.as_str(),
+            c.get(2)?.as_str(),
+            c.get(3)?.as_str().parse().ok()?,
+        );
     }
     for c in Regex::new(r"「([^」]+)」↔「([^」]+)」双向航线每次收费\s*(\d+)")
         .unwrap()
@@ -2080,7 +2237,12 @@ fn solve_shipping_dijkstra(body: &str) -> Option<String> {
             continue;
         }
         if u == dst {
-            let total = cost + if surcharge > 0 && segs >= seg_need { surcharge } else { 0 };
+            let total = cost
+                + if surcharge > 0 && segs >= seg_need {
+                    surcharge
+                } else {
+                    0
+                };
             ans = Some(ans.map_or(total, |cur| cur.min(total)));
             continue;
         }

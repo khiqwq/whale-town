@@ -72,10 +72,7 @@ async fn test_dirty_tracker_atomic_versions_and_instant_notify() {
 #[tokio::test]
 async fn test_sweep_notify_is_not_lost_before_waiter_polls() {
     let tmp = TempCoreDir::new("sweep_notify");
-    let cache = WorldCache::new(
-        &tmp.path.join("state"),
-        Arc::new(DirtyTracker::new()),
-    );
+    let cache = WorldCache::new(&tmp.path.join("state"), Arc::new(DirtyTracker::new()));
 
     // Mimic the sweep loop's race window: the future exists but has not been polled yet,
     // so the producer must retain a permit instead of dropping the wakeup.

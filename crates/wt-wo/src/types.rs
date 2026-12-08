@@ -212,11 +212,21 @@ pub fn normalize_verb_args(verb: &str, mut args: Map<String, Value>) -> Map<Stri
         }
         "propagate" => {
             if let Some(res) = args.get("resource").and_then(Value::as_str) {
-                args.insert("resource".to_string(), json!(res.trim().to_ascii_uppercase()));
+                args.insert(
+                    "resource".to_string(),
+                    json!(res.trim().to_ascii_uppercase()),
+                );
             }
         }
         "eat" => {
-            for alias in ["dish", "dish_code", "food_code", "code", "goods", "resource"] {
+            for alias in [
+                "dish",
+                "dish_code",
+                "food_code",
+                "code",
+                "goods",
+                "resource",
+            ] {
                 if let Some(v) = args.remove(alias) {
                     args.entry("food".to_string()).or_insert(v);
                 }
@@ -303,7 +313,9 @@ pub fn normalize_verb_args(verb: &str, mut args: Map<String, Value>) -> Map<Stri
         "deposit" | "withdraw" | "exchange" => {
             rename_if_absent(&mut args, "grid_id", "grid");
             if let (Some(res_str), Some(qty_val)) = (
-                args.get("resource").and_then(Value::as_str).map(str::to_string),
+                args.get("resource")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 args.get("qty").cloned(),
             ) {
                 if is_base_resource(&res_str) {
@@ -396,11 +408,7 @@ impl Verdict {
     pub const fn counts_as_failure(&self) -> bool {
         matches!(
             self,
-            Self::Reject
-                | Self::FailPre
-                | Self::FailGuard
-                | Self::FailExec(_)
-                | Self::FailPost
+            Self::Reject | Self::FailPre | Self::FailGuard | Self::FailExec(_) | Self::FailPost
         )
     }
 }

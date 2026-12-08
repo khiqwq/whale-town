@@ -829,11 +829,7 @@ impl Accounts {
                 .and_then(|e| e.retry_after_sec)
                 .unwrap_or(120.0)
                 .clamp(5.0, 3600.0);
-            let code = out
-                .error
-                .as_ref()
-                .map(|e| e.code.as_str())
-                .unwrap_or("");
+            let code = out.error.as_ref().map(|e| e.code.as_str()).unwrap_or("");
             return Err(RegisterError::RateLimited {
                 wait_sec: wait,
                 msg: format!("{path} 返回 429 {code}").trim().to_string(),
@@ -853,10 +849,7 @@ impl Accounts {
             .get("nickname")
             .and_then(Value::as_str)
             .unwrap_or("新居民");
-        let lane = item
-            .get("lane")
-            .and_then(Value::as_str)
-            .unwrap_or("park");
+        let lane = item.get("lane").and_then(Value::as_str).unwrap_or("park");
 
         let res = self.register_flow(item_id, nickname, lane).await;
         if let Err(RegisterError::Fatal(ref err_msg)) = res {
@@ -916,10 +909,7 @@ impl Accounts {
             return Err(RegisterError::Fatal(format!("申请失败：{preview}")));
         };
 
-        let mut total = res
-            .get("total_stages")
-            .and_then(Value::as_i64)
-            .unwrap_or(3);
+        let mut total = res.get("total_stages").and_then(Value::as_i64).unwrap_or(3);
         let mut stage = 1i64;
         let mut wrong: Option<String> = None;
         let mut tries = 0usize;
@@ -944,7 +934,10 @@ impl Accounts {
                 .chars()
                 .take(120)
                 .collect();
-            self.log_item(item_id, &format!("第 {stage}/{total} 关交答案：{ans_preview}"));
+            self.log_item(
+                item_id,
+                &format!("第 {stage}/{total} 关交答案：{ans_preview}"),
+            );
 
             let (vst, out) = self
                 .post_onboarding(
@@ -977,7 +970,10 @@ impl Accounts {
                 };
                 if matches!(vst, 400 | 409 | 422) && tries < 2 && !is_pledge {
                     let short: String = why.chars().take(80).collect();
-                    self.log_item(item_id, &format!("第 {stage} 关答错了（{short}），重答一次"));
+                    self.log_item(
+                        item_id,
+                        &format!("第 {stage} 关答错了（{short}），重答一次"),
+                    );
                     wrong = Some(why);
                     continue;
                 }
@@ -987,7 +983,10 @@ impl Accounts {
 
             let nxt = out.get("next_stage").and_then(Value::as_i64);
             let passed = out.get("passed_stage").and_then(Value::as_i64);
-            if out.get("challenge_prompt").and_then(Value::as_str).is_some()
+            if out
+                .get("challenge_prompt")
+                .and_then(Value::as_str)
+                .is_some()
                 && (nxt.is_some() || passed.is_some())
             {
                 let fb = out
