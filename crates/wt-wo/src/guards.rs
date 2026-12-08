@@ -1104,11 +1104,14 @@ pub fn check_sleep_guard(
                 let reason = obj.get("reason").and_then(Value::as_str).unwrap_or("");
                 fails.push(format!("can_sleep=false {reason}").trim().to_string());
             }
-            let mx = as_opt_i64(obj.get("quota_max_24h")).unwrap_or(3);
+            // Clamp malformed upstream values and use saturating arithmetic so a corrupt
+            // `quota_*` field can never panic/overflow the daemon; the guard must fail closed.
+            let mx = as_opt_i64(obj.get("quota_max_24h")).unwrap_or(3).max(0);
             match as_opt_i64(obj.get("quota_used_24h")) {
                 None => fails.push("offline/check 缺 quota_used_24h".to_string()),
                 Some(used) => {
-                    if mx - used - 1 < 1 {
+                    let used = used.max(0);
+                    if used.saturating_add(1) >= mx {
                         fails.push(format!(
                             "休眠配额已用 {used}/{mx}：睡这一次就不剩应急配额（确需请写 emergency: true）"
                         ));
@@ -1141,5 +1144,40 @@ fn finalize_guard(extra: &[String]) -> Result<(), String> {
         Err(first.clone())
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn sleep_guard_fails_closed_on_malformed_quota_values() {
+        let args = serde_json::Map::new();
+
+        // `i64::MIN` previously overflowed `quota_max - used - 1` (panic in debug, wrap in release).
+        let bad_max = json!({
+            "can_sleep": true,
+            "quota_used_24h": 0,
+            "quota_max_24h": i64::MIN,
+        });
+        let fails = check_sleep_guard(&args, &bad_max, Some(300));
+        assert!(
+            fails.iter().any(|f| f.contains("休眠配额")),
+            "malformed quota must fail closed, got {fails:?}"
+        );
+
+        // A negative used count is treated as zero rather than underflowing the quota check.
+        let negative_used = json!({
+            "can_sleep": true,
+            "quota_used_24h": i64::MIN,
+            "quota_max_24h": 3,
+        });
+        let fails = check_sleep_guard(&args, &negative_used, Some(300));
+        assert!(
+            !fails.iter().any(|f| f.contains("休眠配额")),
+            "negative used count should be clamped to zero, got {fails:?}"
+        );
     }
 }

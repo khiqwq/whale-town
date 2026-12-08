@@ -24,6 +24,43 @@ pub fn lcm(a: u64, b: u64) -> u64 {
     }
 }
 
+/// Extended Euclidean algorithm: returns `(g, x, y)` with `a*x + b*y == g == gcd(a, b)`.
+fn egcd_i128(a: i128, b: i128) -> (i128, i128, i128) {
+    if b == 0 {
+        (a, 1, 0)
+    } else {
+        let (g, x1, y1) = egcd_i128(b, a % b);
+        (g, y1, x1 - (a / b) * y1)
+    }
+}
+
+/// Merge two congruences `x ≡ a1 (mod m1)` and `x ≡ a2 (mod m2)` into
+/// `x ≡ residue (mod lcm(m1, m2))`, returning `None` when they are inconsistent
+/// or when the combined modulus overflows `u64`.
+fn crt_combine(a1: u64, m1: u64, a2: u64, m2: u64) -> Option<(u64, u64)> {
+    if m1 == 0 || m2 == 0 {
+        return None;
+    }
+    let g = gcd(m1, m2);
+    let diff = a2 as i128 - a1 as i128;
+    if diff % (g as i128) != 0 {
+        return None;
+    }
+    let m1g = m1 / g;
+    let m2g = m2 / g;
+    let modulus = m1g.checked_mul(m2)?;
+    if m2g == 1 {
+        return Some((a1 % modulus, modulus));
+    }
+    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g).
+    let (_, inv, _) = egcd_i128((m1g % m2g) as i128, m2g as i128);
+    let t = ((diff / (g as i128)).rem_euclid(m2g as i128)
+        * inv.rem_euclid(m2g as i128))
+        % (m2g as i128);
+    let residue = ((a1 as i128) + (m1 as i128) * t).rem_euclid(modulus as i128);
+    Some((residue as u64, modulus))
+}
+
 // ============================================================================
 // 1. solve_lcm: Ship / Shuttle Periodic Rendezvous
 // ============================================================================
@@ -51,16 +88,28 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         let start_search = if inclusive {
             after_day.max(1)
         } else {
-            after_day + 1
+            after_day.saturating_add(1)
         };
-        let period_lcm = stag.iter().fold(1u64, |acc, &(_, p)| lcm(acc, p));
-        let max_search = start_search.saturating_add(period_lcm.max(1000));
-        for d in start_search..=max_search {
-            if stag.iter().all(|&(s, p)| d >= s && (d - s) % p == 0) {
-                return Some(d.to_string());
-            }
+        // Merge every ship's `day ≡ start (mod period)` congruence with CRT instead
+        // of scanning day-by-day up to lcm(periods), which can be astronomically
+        // large for realistic but coprime schedules.
+        let (mut residue, mut modulus) = stag[0];
+        for &(start, period) in &stag[1..] {
+            let (r, m) = crt_combine(residue, modulus, start, period)?;
+            residue = r;
+            modulus = m;
         }
-        return None;
+        let lower = start_search.max(stag.iter().map(|&(s, _)| s).max().unwrap_or(0));
+        let mut candidate = residue as u128;
+        if candidate < lower as u128 {
+            let step = modulus as u128;
+            let k = (lower as u128 - candidate + step - 1) / step;
+            candidate += k * step;
+        }
+        if candidate > u64::MAX as u128 {
+            return None;
+        }
+        return Some(candidate.to_string());
     }
 
     // Case B: Simultaneous rendezvous `每隔 A 天...每隔 B 天...第 K 天同时...下一次`

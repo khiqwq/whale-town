@@ -83,7 +83,9 @@ impl WorldCache {
             self.want_detail.lock().insert(slug.to_string());
         }
         self.next_sweep.lock().insert(slug.to_string(), 0.0);
-        self.sweep_notify.notify_waiters();
+        // `notify_one` stores a permit when the sweep loop is not parked on `notified()`
+        // yet, so a sweep requested between two loop iterations can never be lost.
+        self.sweep_notify.notify_one();
     }
 
     pub fn upstream_cool_until(&self) -> f64 {

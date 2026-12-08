@@ -953,7 +953,11 @@ fn handle_sse_stream(
                 }
             } else if st.notify {
                 let dirty_notified = st.srv.app.ctx.dirty.notified();
-                // Re-verify after registering waiter so no wakeup is ever missed
+                tokio::pin!(dirty_notified);
+                // `Notified` only joins the waiter list once polled or explicitly enabled.
+                // Arm it BEFORE re-verifying versions, otherwise a bump landing between the
+                // version check and the `select!` would be lost until the 15s keepalive.
+                let _ = dirty_notified.as_mut().enable();
                 if st.srv.app.ctx.dirty.versions() != st.last_vers {
                     continue;
                 }
@@ -963,7 +967,7 @@ fn handle_sse_stream(
                             return Some((Ok(frame), st));
                         }
                     }
-                    _ = dirty_notified => {}
+                    _ = &mut dirty_notified => {}
                     _ = tokio::time::sleep(ping_rem) => {}
                 }
             } else {

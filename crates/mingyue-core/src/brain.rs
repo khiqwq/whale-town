@@ -172,7 +172,9 @@ impl Brains {
         self.paused.store(paused, Ordering::Release);
         self.save_brain_file();
         if !paused {
-            self.sched_notify.notify_waiters();
+            // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
         }
         self.ctx.dirty.bump_state();
     }
@@ -203,7 +205,9 @@ impl Brains {
                 st.insert("paused".into(), json!(false));
             }
         }
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         true
     }
@@ -223,7 +227,9 @@ impl Brains {
             }
         }
         self.save_brain_file();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         let g = self.inner.read();
         json!({
@@ -313,7 +319,9 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
     }
 
     fn use_demo_script(&self, lane: &str) -> bool {
@@ -397,7 +405,9 @@ impl Brains {
             }
         }
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
     }
 
     pub fn on_agent_created(&self, lid: &str) {
@@ -411,7 +421,9 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
     }
 
     pub fn maybe_sync_magpie_plugin(&self) {
@@ -483,7 +495,9 @@ impl Brains {
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
     }
 
     async fn scheduler_loop(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
@@ -764,7 +778,9 @@ impl Brains {
 
         self.active_thinkers.fetch_sub(1, Ordering::AcqRel);
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        // There is exactly one scheduler consumer; `notify_one` retains a permit if it is
+        // currently running instead of parked on `notified()`, avoiding lost wakeups.
+        self.sched_notify.notify_one();
     }
 
     async fn run_llm_turn(

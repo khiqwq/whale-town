@@ -69,6 +69,24 @@ async fn test_dirty_tracker_atomic_versions_and_instant_notify() {
     assert_eq!(v1.diff_names(&v0), vec!["assets", "comms", "state"]);
 }
 
+#[tokio::test]
+async fn test_sweep_notify_is_not_lost_before_waiter_polls() {
+    let tmp = TempCoreDir::new("sweep_notify");
+    let cache = WorldCache::new(
+        &tmp.path.join("state"),
+        Arc::new(DirtyTracker::new()),
+    );
+
+    // Mimic the sweep loop's race window: the future exists but has not been polled yet,
+    // so the producer must retain a permit instead of dropping the wakeup.
+    let waiter = cache.sweep_notify.notified();
+    cache.sweep_soon("alice", false);
+
+    tokio::time::timeout(Duration::from_millis(250), waiter)
+        .await
+        .expect("sweep notification was lost before the waiter registered");
+}
+
 struct TimedReadOnlyTool {
     name: &'static str,
     delay_ms: u64,

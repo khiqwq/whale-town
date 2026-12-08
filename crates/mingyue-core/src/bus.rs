@@ -36,9 +36,7 @@ pub struct Bus {
 
 impl std::fmt::Debug for Bus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Bus")
-            .field("seq", &self.seq())
-            .finish()
+        f.debug_struct("Bus").field("seq", &self.seq()).finish()
     }
 }
 
@@ -157,7 +155,11 @@ impl Bus {
                     if let Some(parent) = path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    g.fh = OpenOptions::new().create(true).append(true).open(&path).ok();
+                    g.fh = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .ok();
                 }
                 if let Some(ref mut f) = g.fh {
                     if let Ok(line) = serde_json::to_string(&ev) {
@@ -187,30 +189,31 @@ impl Bus {
     ) -> Vec<Value> {
         let limit = limit.max(1);
         let g = self.inner.lock();
-        let filtered: Vec<Value> = g
-            .events
-            .iter()
-            .filter(|e| {
-                let s = e.get("seq").and_then(Value::as_u64).unwrap_or(0);
-                if s <= after_seq {
-                    return false;
+        // Scan backwards so a small `limit` (the common SSE/replay case) only
+        // clones the newest matching events instead of every event after `after_seq`.
+        let mut out = Vec::with_capacity(limit.min(g.events.len()));
+        for e in g.events.iter().rev() {
+            let s = e.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            if s <= after_seq {
+                continue;
+            }
+            if let Some(want_lane) = lane {
+                if e.get("lane").and_then(Value::as_str) != Some(want_lane) {
+                    continue;
                 }
-                if let Some(want_lane) = lane {
-                    if e.get("lane").and_then(Value::as_str) != Some(want_lane) {
-                        return false;
-                    }
+            }
+            if let Some(want_slug) = slug {
+                if e.get("slug").and_then(Value::as_str) != Some(want_slug) {
+                    continue;
                 }
-                if let Some(want_slug) = slug {
-                    if e.get("slug").and_then(Value::as_str) != Some(want_slug) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .cloned()
-            .collect();
-        let start = filtered.len().saturating_sub(limit);
-        filtered[start..].to_vec()
+            }
+            out.push(e.clone());
+            if out.len() == limit {
+                break;
+            }
+        }
+        out.reverse();
+        out
     }
 
     /// Subscribe to real-time events via zero-polling `tokio::sync::broadcast::Receiver`.
@@ -221,5 +224,38 @@ impl Bus {
     pub fn close(&self) {
         let mut g = self.inner.lock();
         g.fh = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seqs(events: Vec<Value>) -> Vec<u64> {
+        events
+            .iter()
+            .filter_map(|e| e.get("seq").and_then(Value::as_u64))
+            .collect()
+    }
+
+    #[test]
+    fn after_returns_newest_matching_events_in_ascending_order() {
+        let bus = Bus::new(None, 8);
+        for (lane, slug) in [
+            ("a", "s1"),
+            ("b", "s1"),
+            ("a", "s2"),
+            ("a", "s1"),
+            ("b", "s2"),
+        ] {
+            bus.emit("test", "event", Some(lane), None, Some(slug), None);
+        }
+
+        assert_eq!(seqs(bus.after(0, 2, None, None)), vec![4, 5]);
+        assert_eq!(seqs(bus.after(1, 10, Some("a"), None)), vec![3, 4]);
+        assert_eq!(seqs(bus.after(0, 10, Some("a"), Some("s1"))), vec![1, 4]);
+        // `limit = 0` is clamped to one newest event.
+        assert_eq!(seqs(bus.after(0, 0, None, None)), vec![5]);
+        assert!(bus.after(5, 10, None, None).is_empty());
     }
 }

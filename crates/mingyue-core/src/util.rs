@@ -266,12 +266,24 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..]
-        .iter()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .collect()
+    // Walk backwards and parse only the newest `max_lines` non-empty lines. This avoids
+    // allocating a `Vec<&str>` for the whole 4 MB tail during bus startup.
+    let mut out = Vec::with_capacity(max_lines.min(256));
+    let mut considered = 0usize;
+    for line in text.lines().rev() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if considered >= max_lines {
+            break;
+        }
+        considered += 1;
+        if let Ok(value) = serde_json::from_str::<Value>(line) {
+            out.push(value);
+        }
+    }
+    out.reverse();
+    out
 }
 
 /// Current epoch time in fractional seconds.
@@ -352,4 +364,65 @@ pub fn which_bin(name: &str) -> Option<PathBuf> {
         let _ = &exts;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_jsonl(tag: &str, contents: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "mingyue_util_{tag}_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, contents).expect("write jsonl");
+        path
+    }
+
+    #[test]
+    fn read_tail_jsonl_returns_newest_values_in_order() {
+        let path = temp_jsonl(
+            "tail",
+            "{\"seq\":1}\n{\"seq\":2}\nnot-json\n{\"seq\":3}\n{\"seq\":4}\n",
+        );
+
+        let vals = read_tail_jsonl(&path, 4096, 2);
+        // The newest two non-empty lines are `not-json` and `{"seq":4}`; the malformed
+        // line is skipped exactly like the previous implementation.
+        assert_eq!(vals.len(), 1);
+        assert_eq!(vals[0].get("seq").and_then(Value::as_u64), Some(4));
+
+        let vals = read_tail_jsonl(&path, 4096, 10);
+        let seqs: Vec<u64> = vals
+            .iter()
+            .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3, 4]);
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn read_tail_jsonl_discards_partial_first_line_and_clamps_zero() {
+        let path = temp_jsonl(
+            "window",
+            "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n",
+        );
+
+        // Each record is 10 bytes; seeking 25 bytes from EOF lands mid-record #1,
+        // so the partial first line is discarded and only #2/#3 remain.
+        let vals = read_tail_jsonl(&path, 25, 10);
+        let seqs: Vec<u64> = vals
+            .iter()
+            .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
+
+        assert!(read_tail_jsonl(&path, 4096, 0).is_empty());
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
 }

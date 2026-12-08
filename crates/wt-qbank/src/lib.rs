@@ -252,6 +252,26 @@ mod tests {
     }
 
     #[test]
+    fn test_1b_solve_lcm_staggered_uses_crt_for_large_coprime_periods() {
+        // Two coprime schedules whose first common day is ~1.23e11. A day-by-day
+        // scan would effectively hang; CRT must jump straight to the answer.
+        let p1 = 1_000_003u64;
+        let p2 = 999_983u64;
+        let expected = 123_456_789_012u64;
+        let prompt = format!(
+            "甲轮自第 {} 天起每 {} 天停靠一次，乙轮自第 {} 天起每 {} 天停靠一次。请问在第 1 天之后，两轮最早在哪一天同日停靠？",
+            expected % p1,
+            p1,
+            expected % p2,
+            p2
+        );
+        assert_eq!(
+            solve_lcm(&prompt).as_deref(),
+            Some(expected.to_string().as_str())
+        );
+    }
+
+    #[test]
     fn test_2_solve_snail_edge_cases() {
         // Reaches top on Day 1 without slipping
         let one_day = "一只青蛙在井深 6 米的井底，白天向上爬 8 米，晚上下滑 3 米，第几天能到井口？";
