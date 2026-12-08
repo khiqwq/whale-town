@@ -41,6 +41,9 @@ struct BrainsInner {
     magpie_cfg: Option<MagpieOverlay>,
     magpie_sig: Option<(Option<SystemTime>, u64)>,
     demo_turn_counts: HashMap<String, u64>,
+    /// Consecutive failed LLM cycles per lane. Used for bounded exponential backoff so a
+    /// broken endpoint/key cannot burn one full reasoning turn per lane every cadence.
+    failure_streak: HashMap<String, u32>,
 }
 
 pub struct Brains {
@@ -54,6 +57,91 @@ pub struct Brains {
     tools: Arc<ToolRegistry>,
     inner: RwLock<BrainsInner>,
     sync_lock: Mutex<()>,
+}
+
+/// Base delay before retrying a failed lane cycle. Repeated failures double this up to a
+/// cadence-aware ceiling, so a bad API key or an upstream outage costs one probe per few
+/// minutes instead of one full reasoning turn per lane per cadence.
+const BRAIN_RETRY_BASE_SEC: f64 = 300.0;
+/// Hard ceiling when a lane has no heartbeat cadence (event-driven lanes still recover).
+const BRAIN_RETRY_MAX_SEC: f64 = 1800.0;
+
+fn failure_backoff_secs(streak: u32, cadence_min: f64) -> f64 {
+    let exponent = streak.saturating_sub(1).min(5) as i32;
+    let exponential = BRAIN_RETRY_BASE_SEC * 2_f64.powi(exponent);
+    let cadence_sec = if cadence_min.is_finite() && cadence_min > 0.0 {
+        cadence_min * 60.0
+    } else {
+        0.0
+    };
+    let ceiling = if cadence_sec > 0.0 {
+        cadence_sec.max(BRAIN_RETRY_BASE_SEC)
+    } else {
+        BRAIN_RETRY_MAX_SEC
+    };
+    exponential.min(ceiling).max(1.0)
+}
+
+/// RAII guard for one lane cycle slot.
+///
+/// The scheduler increments `active_thinkers` and sets `LaneSchedule::running` before
+/// spawning the cycle task. If that task panics or is cancelled mid-cycle, the old code
+/// left both flags set forever, silently leaking a concurrency slot and permanently
+/// disabling that lane. `Drop` always releases the slot; `complete()` marks the normal
+/// path so a panic can also be surfaced as an `error` state with a short retry delay.
+struct LaneCycleGuard {
+    brains: Arc<Brains>,
+    lane: String,
+    completed: bool,
+}
+
+impl LaneCycleGuard {
+    fn new(brains: Arc<Brains>, lane: &str) -> Self {
+        Self {
+            brains,
+            lane: lane.to_string(),
+            completed: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for LaneCycleGuard {
+    fn drop(&mut self) {
+        let now = now_sec();
+        {
+            let mut g = self.brains.inner.write();
+            if let Some(entry) = g.schedules.get_mut(&self.lane) {
+                entry.running = false;
+                // A panic/abort can leave the old due timestamp in the past. Move it out
+                // of the hot path; the normal path has already written a future next_run.
+                if !self.completed && entry.next_run <= now {
+                    entry.next_run = now + BRAIN_RETRY_BASE_SEC;
+                }
+            }
+        }
+        if !self.completed {
+            let mut rg = self.brains.ctx.roster.write();
+            if let Some(st) = rg.brain_state.get_mut(&self.lane) {
+                if st.get("status").and_then(Value::as_str) == Some("thinking") {
+                    st.insert("status".into(), json!("error"));
+                    st.insert(
+                        "last_thought".into(),
+                        json!("错误：思考任务异常中止，已自动释放并发槽并退避重试"),
+                    );
+                }
+            }
+        }
+        // Never let a panic underflow the active counter (e.g. a test/direct call).
+        if self.brains.active_thinkers.load(Ordering::Acquire) > 0 {
+            self.brains.active_thinkers.fetch_sub(1, Ordering::AcqRel);
+        }
+        self.brains.ctx.dirty.bump_state();
+        self.brains.sched_notify.notify_one();
+    }
 }
 
 impl Brains {
@@ -142,6 +230,7 @@ impl Brains {
                 magpie_cfg,
                 magpie_sig,
                 demo_turn_counts: HashMap::new(),
+                failure_streak: HashMap::new(),
             }),
             sync_lock: Mutex::new(()),
         });
@@ -172,7 +261,7 @@ impl Brains {
         self.paused.store(paused, Ordering::Release);
         self.save_brain_file();
         if !paused {
-            self.sched_notify.notify_waiters();
+            self.sched_notify.notify_one();
         }
         self.ctx.dirty.bump_state();
     }
@@ -203,7 +292,7 @@ impl Brains {
                 st.insert("paused".into(), json!(false));
             }
         }
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         true
     }
@@ -223,7 +312,7 @@ impl Brains {
             }
         }
         self.save_brain_file();
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         let g = self.inner.read();
         json!({
@@ -313,7 +402,7 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
     }
 
     fn use_demo_script(&self, lane: &str) -> bool {
@@ -397,7 +486,7 @@ impl Brains {
             }
         }
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
     }
 
     pub fn on_agent_created(&self, lid: &str) {
@@ -411,7 +500,7 @@ impl Brains {
         }
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
     }
 
     pub fn maybe_sync_magpie_plugin(&self) {
@@ -483,7 +572,7 @@ impl Brains {
         self.refresh_roster_brain_models();
         self.maybe_sync_magpie_plugin();
         self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
+        self.sched_notify.notify_one();
     }
 
     async fn scheduler_loop(self: &Arc<Self>, shutdown: &mut watch::Receiver<bool>) {
@@ -636,6 +725,9 @@ impl Brains {
     }
 
     async fn run_lane_cycle(self: &Arc<Self>, lane: &str, reasons: Vec<String>) {
+        // Always release the lane's scheduler slot, even if a tool, state update, or
+        // future cancellation panics below.
+        let mut slot = LaneCycleGuard::new(self.clone(), lane);
         let reason_str = reasons.join("；");
         let lname = self.ctx.roster.lane_name(lane);
         let (llm_opt, effort) = self.llm_and_effort_for(lane);
@@ -687,16 +779,32 @@ impl Brains {
             f64::INFINITY
         };
 
+        // Commit the next run while `entry.running` is still true; the guard flips it
+        // false on drop, after all state/next_run writes are visible.
         let next_run = {
             let mut g = self.inner.write();
+            let fail_streak = if cycle_res.is_err() {
+                let streak = g.failure_streak.entry(lane.to_string()).or_insert(0);
+                *streak = streak.saturating_add(1);
+                *streak
+            } else {
+                g.failure_streak.remove(lane);
+                0
+            };
             if let Some(entry) = g.schedules.get_mut(lane) {
-                entry.running = false;
-                if !entry.wake_reasons.is_empty() && entry.next_run <= finish_ts {
+                if cycle_res.is_err() {
+                    // Do not retry a broken endpoint/key at full cadence. Bounded
+                    // exponential backoff keeps recovery possible without burning
+                    // one reasoning turn per lane on every tick.
+                    entry.next_run = finish_ts + failure_backoff_secs(fail_streak, cad_min);
+                } else if !entry.wake_reasons.is_empty() && entry.next_run <= finish_ts {
                     entry.next_run = finish_ts + 2.0;
                 } else {
                     entry.next_run = default_next;
                 }
                 entry.next_run
+            } else if cycle_res.is_err() {
+                finish_ts + failure_backoff_secs(fail_streak, cad_min)
             } else {
                 default_next
             }
@@ -717,14 +825,26 @@ impl Brains {
                             st.insert("status".into(), json!("idle"));
                         }
                         st.insert("last_run".into(), json!(finish_ts));
-                        st.insert("next_run".into(), if next_run.is_finite() { json!(next_run) } else { Value::Null });
+                        st.insert(
+                            "next_run".into(),
+                            if next_run.is_finite() {
+                                json!(next_run)
+                            } else {
+                                Value::Null
+                            },
+                        );
                         st.insert("last_thought".into(), json!(clipped));
                         st.insert("runs".into(), json!(runs));
                     }
                 }
+                // Mark the cycle complete before journal compression: a compression
+                // panic must not be misreported as a failed reasoning cycle.
+                slot.complete();
                 if !clipped.is_empty() {
-                    if let Some((old_sum, lines)) =
-                        self.ctx.memory.push_conclusion_check_compress(lane, &clipped)
+                    if let Some((old_sum, lines)) = self
+                        .ctx
+                        .memory
+                        .push_conclusion_check_compress(lane, &clipped)
                     {
                         let compressed = if let Some(llm) = self.llm_for(lane) {
                             compress_journal_with_llm(&llm, &lname, &old_sum, &lines).await
@@ -755,16 +875,20 @@ impl Brains {
                         st.insert("status".into(), json!("error"));
                     }
                     st.insert("last_run".into(), json!(finish_ts));
-                    st.insert("next_run".into(), if next_run.is_finite() { json!(next_run) } else { Value::Null });
+                    st.insert(
+                        "next_run".into(),
+                        if next_run.is_finite() {
+                            json!(next_run)
+                        } else {
+                            Value::Null
+                        },
+                    );
                     st.insert("last_thought".into(), json!(format!("错误：{err_clip}")));
                     st.insert("errors".into(), json!(errs));
                 }
+                slot.complete();
             }
         }
-
-        self.active_thinkers.fetch_sub(1, Ordering::AcqRel);
-        self.ctx.dirty.bump_state();
-        self.sched_notify.notify_waiters();
     }
 
     async fn run_llm_turn(
@@ -1154,6 +1278,7 @@ impl Brains {
             "usage": g.total_usage.to_json(),
             "magpie_default_effort": magpie_def_eff,
             "next_runs": lane_next,
+            "lane_failure_streak": g.failure_streak.clone(),
         })
     }
 }
@@ -1188,4 +1313,106 @@ async fn compress_journal_with_llm(
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failure_backoff_grows_then_caps_at_cadence() {
+        // 30-minute heartbeat lane: 5m, 10m, 20m, then capped at the 30m cadence.
+        assert_eq!(failure_backoff_secs(1, 30.0), 300.0);
+        assert_eq!(failure_backoff_secs(2, 30.0), 600.0);
+        assert_eq!(failure_backoff_secs(3, 30.0), 1200.0);
+        assert_eq!(failure_backoff_secs(4, 30.0), 1800.0);
+        assert_eq!(failure_backoff_secs(99, 30.0), 1800.0);
+    }
+
+    #[test]
+    fn failure_backoff_respects_fast_and_event_driven_lanes() {
+        // A 1-minute cadence must never retry a broken endpoint more often than the
+        // normal heartbeat; the base 5-minute delay is the floor.
+        assert_eq!(failure_backoff_secs(1, 1.0), 300.0);
+        assert_eq!(failure_backoff_secs(99, 1.0), 300.0);
+        // No heartbeat (cadence 0 / non-finite) still recovers, capped at 30m.
+        assert_eq!(failure_backoff_secs(1, 0.0), 300.0);
+        assert_eq!(failure_backoff_secs(99, 0.0), 1800.0);
+        assert_eq!(failure_backoff_secs(1, f64::INFINITY), 300.0);
+        // Very long cadence: backoff may grow to the cadence, never beyond it.
+        assert_eq!(failure_backoff_secs(99, 120.0), 7200.0);
+    }
+
+    #[tokio::test]
+    async fn lane_cycle_guard_releases_slot_and_surfaces_abort() {
+        let dir = std::env::temp_dir().join(format!(
+            "mingyue_brain_guard_{}_{}",
+            std::process::id(),
+            now_sec() as u64
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let app = crate::app::MingyueApp::start(crate::app::AppOptions {
+            repo_root: dir.clone(),
+            demo: true,
+            no_llm: true,
+            ..Default::default()
+        })
+        .await
+        .expect("demo app should start");
+        // Keep the real scheduler out of this test while we simulate an in-flight cycle.
+        app.brains.set_paused(true);
+
+        let lane = "farm";
+        {
+            let mut g = app.brains.inner.write();
+            let entry = g.schedules.get_mut(lane).expect("farm lane schedule");
+            entry.running = true;
+            entry.next_run = 0.0;
+            g.failure_streak.insert(lane.to_string(), 2);
+        }
+        {
+            let mut rg = app.ctx.roster.write();
+            let st = rg.brain_state.get_mut(lane).expect("farm brain state");
+            st.insert("status".into(), json!("thinking"));
+        }
+        app.brains.active_thinkers.store(1, Ordering::Release);
+
+        {
+            // No `complete()`: this is the panic/abort path.
+            let _guard = LaneCycleGuard::new(app.brains.clone(), lane);
+        }
+
+        {
+            let g = app.brains.inner.read();
+            let entry = g.schedules.get(lane).expect("farm schedule");
+            assert!(!entry.running, "aborted cycle must release the running flag");
+            assert!(
+                entry.next_run > now_sec(),
+                "aborted cycle must move a stale due time out of the hot path"
+            );
+            assert_eq!(
+                g.failure_streak.get(lane).copied(),
+                Some(2),
+                "guard must not clear the failure streak of an aborted cycle"
+            );
+        }
+        assert_eq!(
+            app.brains.active_thinkers.load(Ordering::Acquire),
+            0,
+            "aborted cycle must release the concurrency slot"
+        );
+        let status = app
+            .ctx
+            .roster
+            .read()
+            .brain_state
+            .get(lane)
+            .and_then(|st| st.get("status"))
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        assert_eq!(status.as_deref(), Some("error"));
+
+        app.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
