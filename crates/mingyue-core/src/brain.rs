@@ -243,10 +243,9 @@ impl Brains {
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "default")
             .map(str::to_string);
-        let lane_effort = ln
-            .get("reasoning_effort")
-            .and_then(Value::as_str)
-            .and_then(normalize_effort);
+        let lane_effort = normalize_effort(
+            ln.get("reasoning_effort").and_then(Value::as_str),
+        );
 
         let g = self.inner.read();
         if let Some(ref mg) = g.magpie_cfg {
@@ -1207,7 +1206,7 @@ async fn compress_journal_with_llm(
         json!({"role": "system", "content": "你是简练的团队档案员，只输出合并后的摘要正文。"}),
         json!({"role": "user", "content": prompt}),
     ];
-    let (resp, _) = llm.chat(&msgs, &[], None, Some(EFFORT_NONE), None).await.ok()?;
+    let (resp, _) = llm.chat(&msgs, &[], None, Some("none"), None).await.ok()?;
     resp.get("content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())

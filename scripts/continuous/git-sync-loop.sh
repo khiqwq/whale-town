@@ -89,6 +89,46 @@ push_with_retry() {
   return 1
 }
 
+# Snapshot idle edit worktrees onto their wha1/* branches.  Older dsh loops
+# (or timed-out agents) never committed there, so their work would be lost.
+# Skip worktrees touched in the last minute to avoid a partial-write snapshot.
+commit_dirty_worktrees() {
+  local wt br
+  for wt in "$RUNTIME"/worktrees/*; do
+    [[ -d "$wt" ]] || continue
+    [[ -d "$wt/.git" || -f "$wt/.git" ]] || continue
+    br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || true)
+    [[ "$br" == wha1/* ]] || continue
+    if find "$wt" \( -name target -o -name .git -o -name node_modules \) -prune -o \
+      -type f -mmin -1 -print -quit 2>/dev/null | grep -q .; then
+      echo "skip busy worktree $wt"
+      continue
+    fi
+    git -C "$wt" add -A scripts crates docs platforms magpie-agent-mingyue mingyue 2>/dev/null || true
+    git -C "$wt" reset -q -- .runtime mingyue.secrets.json mingyue.json credentials state 2>/dev/null || true
+    if ! git -C "$wt" diff --cached --quiet 2>/dev/null; then
+      git -C "$wt" -c user.email=whale-bot@local -c user.name=WhaleBot \
+        commit -m "wha1: worktree snapshot $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M %Z')" \
+        || true
+    fi
+  done
+}
+
+# Merge committed wha1/* branches into main before staging/pushing.
+merge_edit_branches() {
+  local br
+  while IFS= read -r br; do
+    [[ -n "$br" ]] || continue
+    git merge-base --is-ancestor "$br" HEAD 2>/dev/null && continue
+    echo "merge $br"
+    if ! git -c user.email=whale-bot@local -c user.name=WhaleBot \
+      merge --no-edit --no-ff "$br"; then
+      echo "conflict merging $br; aborting"
+      git merge --abort 2>/dev/null || true
+    fi
+  done < <(git for-each-ref --format='%(refname:short)' refs/heads/wha1 2>/dev/null || true)
+}
+
 while true; do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     echo "$(date -Is) deadline; git-sync exit" >>"$LOG"
@@ -98,6 +138,8 @@ while true; do
   {
     echo "==== $(date -Is) git-sync ===="
     git fetch origin 2>&1 || true
+    commit_dirty_worktrees
+    merge_edit_branches
 
     for p in "${SAFE_PATHS[@]}"; do
       [[ -e "$p" ]] || continue
@@ -109,15 +151,27 @@ while true; do
 
     if git diff --cached --quiet; then
       echo "clean"
-      git pull --ff-only origin main 2>&1 || true
     else
       msg="wha1: auto-iterate $(TZ=Asia/Tokyo date '+%Y-%m-%d %H:%M %Z')"
       if git -c user.email=whale-bot@local -c user.name=WhaleBot commit -m "$msg"; then
         echo "committed: $msg"
-        push_with_retry || true
       else
         echo "commit failed; skipping push"
       fi
+    fi
+
+    # Always push local commits, even when this cycle had nothing new to stage;
+    # otherwise a failed push would be stranded forever.
+    ahead=0
+    if git rev-parse --verify origin/main >/dev/null 2>&1; then
+      ahead=$(git rev-list --count origin/main..HEAD 2>/dev/null || echo 0)
+    else
+      ahead=1
+    fi
+    if [[ "${ahead:-0}" -gt 0 ]]; then
+      push_with_retry || true
+    else
+      git pull --ff-only origin main 2>&1 || true
     fi
   } >>"$LOG" 2>&1 || true
   sleep "${GIT_SYNC_SEC:-180}"

@@ -1,69 +1,239 @@
 #!/usr/bin/env bash
-# Idempotent Tailscale keepalive + `tailscale serve` reconciler.
-# Replaces the old "pkill -9 tailscaled every 30s" loop: it only acts when the
-# backend is actually down/offline or the serve mapping is missing.
-set -euo pipefail
+# Durable Tailscale keepalive: status probe, offline re-up with backoff, serve
+# ensure, and bounded daemon restart.  Soft-fails; never hot-loops.
+set -uo pipefail
+
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
 LOG="$RUNTIME/logs/tailscale-keepalive.log"
-HOST="${TS_HOSTNAME:-whale-mingyue}"
-SLEEP_SEC="${TS_KEEPALIVE_SEC:-30}"
-mkdir -p "$(dirname "$LOG")" "$RUNTIME/workers"
-exec 6>"$RUNTIME/workers/tailscale-keepalive.lock"
-if ! flock -n 6; then
-  echo "$(date -Is) another tailscale keepalive holds the lock; exiting" >>"$LOG"
-  exit 0
-fi
+PIDFILE="$RUNTIME/workers/tailscale-keepalive.pid"
+TS_LOG="$RUNTIME/logs/tailscaled.log"
+mkdir -p "$RUNTIME/logs" "$RUNTIME/workers"
+
+ONCE=0
+[[ "${1:-}" == "--once" ]] && ONCE=1
+
+log() { printf '%s %s\n' "$(date -Is)" "$*" >>"$LOG"; }
 
 rotate_log() {
   local size
-  size=$(stat -c%s "$LOG" 2>/dev/null || echo 0)
-  if [[ "$size" -gt 2097152 ]]; then
-    mv -f "$LOG" "$LOG.1" 2>/dev/null || true
+  size=$(stat -c %s "$LOG" 2>/dev/null || true)
+  [[ "$size" =~ ^[0-9]+$ ]] || size=0
+  if (( size > 2 * 1024 * 1024 )); then
+    if tail -c 1048576 "$LOG" >"$LOG.tmp.$$" 2>/dev/null; then
+      mv -f "$LOG.tmp.$$" "$LOG"
+    else
+      rm -f "$LOG.tmp.$$" 2>/dev/null || true
+    fi
   fi
 }
 
-ts_sudo() { timeout 30 sudo -n tailscale "$@" 2>>"$LOG"; }
+cleanup() {
+  if [[ -f "$PIDFILE" ]] && [[ "$(cat "$PIDFILE" 2>/dev/null || true)" == "$$" ]]; then
+    rm -f "$PIDFILE" 2>/dev/null || true
+  fi
+  log "exiting on signal"
+  exit 0
+}
+trap cleanup TERM INT
+
+if ! command -v tailscale >/dev/null 2>&1; then
+  log "tailscale not found; exiting"
+  exit 0
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  log "python3 not found; exiting"
+  exit 0
+fi
+
+daemon_bin() {
+  if command -v tailscaled >/dev/null 2>&1; then
+    command -v tailscaled
+  elif [[ -x /usr/sbin/tailscaled ]]; then
+    echo /usr/sbin/tailscaled
+  elif [[ -x /usr/local/sbin/tailscaled ]]; then
+    echo /usr/local/sbin/tailscaled
+  else
+    return 1
+  fi
+}
+
+# Run privileged commands without an interactive sudo prompt.
+run_priv() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  elif sudo -n true >/dev/null 2>&1; then
+    sudo -n "$@"
+  else
+    return 1
+  fi
+}
+
+TS_JSON=""
+status_json() {
+  local out rc
+  out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+    out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
+  fi
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+    return 1
+  fi
+  TS_JSON="$out"
+  return 0
+}
+
+parse_status() {
+  printf '%s' "$TS_JSON" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(2)
+state = str(d.get("BackendState") or "")
+self_ = d.get("Self") or {}
+online = state == "Running" or bool(self_.get("Online"))
+print("online" if online else "offline")
+print(state)
+' 2>/dev/null
+}
+
+serve_present() {
+  local out
+  out=$(timeout 10 tailscale serve status 2>/dev/null) || return 1
+  [[ "$out" == *"8787"* ]]
+}
 
 ensure_serve() {
-  if ! timeout 10 tailscale serve status 2>/dev/null | grep -q '127.0.0.1:8787'; then
-    echo "$(date -Is) serve mapping missing; restoring 127.0.0.1:8787" >>"$LOG"
-    ts_sudo serve --bg http://127.0.0.1:8787 || true
+  if serve_present; then return 0; fi
+  log "serve for 127.0.0.1:8787 missing; enabling"
+  if run_priv timeout 20 tailscale serve --bg http://127.0.0.1:8787 >>"$LOG" 2>&1; then
+    log "serve enabled"
+    return 0
   fi
+  log "serve enable failed"
+  return 1
 }
 
-fail=0
-while true; do
-  if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
-    echo "$(date -Is) deadline; tailscale keepalive exit" >>"$LOG"
-    exit 0
+restart_daemon() {
+  local bin
+  bin=$(daemon_bin) || { log "tailscaled binary not found; cannot restart"; return 1; }
+  if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
+    log "no passwordless sudo; cannot restart tailscaled"
+    return 1
   fi
-  rotate_log
+  log "restarting tailscaled via $bin"
+  run_priv pkill -TERM -x tailscaled 2>/dev/null || true
+  sleep 2
+  run_priv pkill -KILL -x tailscaled 2>/dev/null || true
+  sleep 1
+  run_priv mkdir -p /var/run/tailscale /var/lib/tailscale 2>/dev/null || true
+  if [[ "$(id -u)" -eq 0 ]]; then
+    nohup env TS_DEBUG_FIREWALL_MODE=off "$bin" \
+      --state=/var/lib/tailscale/tailscaled.state \
+      --socket=/var/run/tailscale/tailscaled.sock >>"$TS_LOG" 2>&1 &
+  else
+    sudo -n env TS_DEBUG_FIREWALL_MODE=off "$bin" \
+      --state=/var/lib/tailscale/tailscaled.state \
+      --socket=/var/run/tailscale/tailscaled.sock >>"$TS_LOG" 2>&1 &
+  fi
+  sleep 3
+  return 0
+}
 
-  json=$(timeout 15 tailscale status --json 2>/dev/null || true)
-  if [[ -z "$json" ]]; then
-    fail=$((fail + 1))
-    echo "$(date -Is) status failed ($fail/3)" >>"$LOG"
-    if (( fail >= 3 )); then
-      if ! pgrep -x tailscaled >/dev/null 2>&1; then
-        echo "$(date -Is) tailscaled absent; starting" >>"$LOG"
-        nohup sudo -n env TS_DEBUG_FIREWALL_MODE=off tailscaled \
-          --state=/var/lib/tailscale/tailscaled.state \
-          --socket=/var/run/tailscale/tailscaled.sock >>"$RUNTIME/logs/tailscaled.log" 2>&1 &
-        sleep 3
+if (( ONCE )); then
+  rotate_log
+  if ! status_json; then
+    log "once: status failed"
+    echo "tailscale-keepalive: status failed" >&2
+    exit 1
+  fi
+  parsed=$(parse_status) || parsed=""
+  online=$(printf '%s\n' "$parsed" | sed -n '1p')
+  state=$(printf '%s\n' "$parsed" | sed -n '2p')
+  if [[ -z "$online" ]]; then
+    log "once: status parse failed"
+    echo "tailscale-keepalive: status parse failed" >&2
+    exit 1
+  fi
+  log "once: online=$online backend=$state (read-only)"
+  if [[ "$online" == "online" ]]; then
+    if serve_present; then
+      log "once: serve present"
+    else
+      log "once: serve missing (not modifying)"
+    fi
+  fi
+  echo "tailscale-keepalive: online=$online backend=$state"
+  exit 0
+fi
+
+printf '%s\n' "$$" >"$PIDFILE"
+
+fail_count=0
+fail_since=0
+restart_next=0
+up_next=0
+up_backoff=30
+last_serve_check=0
+
+while true; do
+  rotate_log
+  now=$(date +%s)
+  parsed=""
+  if status_json && parsed=$(parse_status) && [[ -n "$parsed" ]]; then
+    online=$(printf '%s\n' "$parsed" | sed -n '1p')
+    state=$(printf '%s\n' "$parsed" | sed -n '2p')
+  else
+    online=""
+    state=""
+  fi
+
+  if [[ "$online" == "online" ]]; then
+    if (( fail_count > 0 )); then
+      log "status recovered after $fail_count consecutive failures"
+    fi
+    fail_count=0
+    fail_since=0
+    restart_next=0
+    up_backoff=30
+    up_next=0
+    if (( now - last_serve_check >= 300 )); then
+      ensure_serve
+      last_serve_check=$now
+    fi
+  elif [[ "$online" == "offline" ]]; then
+    fail_count=0
+    fail_since=0
+    if (( now >= up_next )); then
+      log "offline (backend=$state); tailscale up (backoff ${up_backoff}s)"
+      if run_priv timeout 60 tailscale up --hostname=whale-mingyue \
+        --accept-dns=false --accept-routes=false --netfilter-mode=off >>"$LOG" 2>&1; then
+        log "tailscale up ok"
+        up_backoff=30
+        up_next=0
+        ensure_serve
+        last_serve_check=$now
+      else
+        up_next=$(( now + up_backoff ))
+        log "tailscale up failed; next attempt in ${up_backoff}s"
+        up_backoff=$(( up_backoff * 2 ))
+        if (( up_backoff > 300 )); then up_backoff=300; fi
       fi
-      ts_sudo up --hostname="$HOST" --accept-dns=false --accept-routes=false --netfilter-mode=off || true
-      fail=0
     fi
   else
-    fail=0
-    state=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("BackendState",""))' <<<"$json" 2>/dev/null || true)
-    online=$(python3 -c 'import json,sys;print(json.load(sys.stdin).get("Self",{}).get("Online"))' <<<"$json" 2>/dev/null || true)
-    if [[ "$state" != "Running" || "$online" != "True" ]]; then
-      echo "$(date -Is) backend=$state online=$online; up again" >>"$LOG"
-      ts_sudo up --hostname="$HOST" --accept-dns=false --accept-routes=false --netfilter-mode=off || true
+    if (( fail_count == 0 )); then fail_since=$now; fi
+    fail_count=$(( fail_count + 1 ))
+    log "status failed (${fail_count}/5, ${now}-${fail_since}s)"
+    if (( fail_count >= 5 && now - fail_since >= 300 && now >= restart_next )); then
+      restart_daemon || true
+      restart_next=$(( now + 300 ))
+      fail_count=0
+      fail_since=0
+      up_next=0
+      up_backoff=30
     fi
-    ensure_serve
   fi
-  sleep "$SLEEP_SEC"
+
+  sleep 30
 done

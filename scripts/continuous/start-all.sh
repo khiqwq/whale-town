@@ -1,17 +1,11 @@
 #!/usr/bin/env bash
-# Idempotent launcher for the continuous run until 2026-12-13 Asia/Tokyo.
+# Idempotent launcher for WHA-1 continuous run until 2026-12-13 Asia/Tokyo.
 set -euo pipefail
-HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-if [[ "$(basename "$HERE")" == "continuous" ]]; then
-  ROOT="$(dirname "$(dirname "$HERE")")"
-else
-  ROOT="$(dirname "$HERE")"
-fi
-ROOT="${WHALE_ROOT:-$ROOT}"
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 RUNTIME="$ROOT/.runtime"
 export WHALE_ROOT="$ROOT"
 cd "$ROOT"
-mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
+mkdir -p "$RUNTIME/logs" "$RUNTIME/workers"
 
 if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
   echo "past deadline 2026-12-13 Asia/Tokyo; refusing start" >&2
@@ -20,18 +14,43 @@ fi
 
 # shellcheck disable=SC1091
 set -a; source "$RUNTIME/env"; set +a
-# shellcheck disable=SC1091
-source "$ROOT/scripts/continuous/git-env.sh"
 export PATH="/home/box/.cargo/bin:/home/box/.local/bin:${PATH_EXTRA:-}:$PATH"
 export DSH_PERMISSION_MODE=danger-full-access
-case "${DSH_TELEMETRY_MODE:-DISABLED}" in
-  OFF|off|0|"") export DSH_TELEMETRY_MODE=DISABLED ;;
-esac
 
-# Durable scripts -> .runtime (atomic); supervisor self-heals too.
-bash "$ROOT/scripts/continuous/sync-runtime.sh"
+pid_matches() {
+  local pid="${1:-}" marker="${2:-}"
+  [[ -n "$pid" && -n "$marker" && -d "/proc/$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  local cmdline
+  cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 1
+  [[ "$cmdline" == *"$marker"* ]]
+}
 
-alive() { [[ -n "${1:-}" ]] && kill -0 "$1" 2>/dev/null; }
+alive() { pid_matches "${1:-}" "${2:-}"; }
+
+start_tailscale_keepalive() {
+  command -v tailscale >/dev/null 2>&1 || return 0
+  local ts_script="$RUNTIME/tailscale-keepalive.sh"
+  [[ -f "$ts_script" ]] || ts_script="$ROOT/scripts/continuous/tailscale-keepalive.sh"
+  [[ -f "$ts_script" ]] || return 0
+
+  local pidfile="$RUNTIME/workers/tailscale-keepalive.pid"
+  local pid=""
+  if [[ -f "$pidfile" ]]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if pid_matches "$pid" "tailscale-keepalive.sh"; then
+      echo "[start-all] tailscale keepalive already running pid=$pid"
+      return 0
+    fi
+  fi
+  if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
+    echo "[start-all] tailscale present but sudo -n unavailable; keepalive not started"
+    return 0
+  fi
+  nohup bash "$ts_script" >>"$RUNTIME/logs/tailscale-keepalive.out" 2>&1 &
+  echo $! >"$pidfile"
+  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile")"
+}
 
 # build mingyue if missing
 if [[ ! -x "$ROOT/target/release/mingyue" ]]; then
@@ -39,14 +58,24 @@ if [[ ! -x "$ROOT/target/release/mingyue" ]]; then
   cargo build --release -p mingyue-server --bin mingyue >>"$RUNTIME/logs/build-mingyue.log" 2>&1 || true
 fi
 
-if [[ -f "$RUNTIME/supervisor.pid" ]] && alive "$(cat "$RUNTIME/supervisor.pid")"; then
-  echo "[start-all] supervisor already running pid=$(cat "$RUNTIME/supervisor.pid")"
-  exit 0
+start_tailscale_keepalive || true
+
+if [[ -f "$RUNTIME/supervisor.pid" ]]; then
+  sup_pid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+  if alive "$sup_pid" "supervisor.sh"; then
+    echo "[start-all] supervisor already running pid=$sup_pid"
+    exit 0
+  fi
+  rm -f "$RUNTIME/supervisor.pid" 2>/dev/null || true
 fi
 
 nohup "$RUNTIME/supervisor.sh" >>"$RUNTIME/logs/supervisor.log" 2>&1 &
 echo $! >"$RUNTIME/supervisor.pid"
 sleep 2
 echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid")"
-# nudge a fresh status snapshot
-timeout 10 python3 "$RUNTIME/write-status.py" >/dev/null 2>&1 || true
+# nudge status
+python3 - <<'PY' >"$RUNTIME/status.json" || true
+import json,time,pathlib
+p=pathlib.Path('/workspace/whale-town/.runtime/status.json')
+print(json.dumps({"ok":True,"phase":"starting","ts":int(time.time())}))
+PY

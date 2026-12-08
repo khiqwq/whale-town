@@ -48,6 +48,9 @@ pkill -f "$RUNTIME/dsh-worker-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/rpm-hammer.py" 2>/dev/null || true
 pkill -f "$RUNTIME/git-sync-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/tailscale-keepalive.sh" 2>/dev/null || true
+pkill -f "$ROOT/scripts/continuous/tailscale-keepalive.sh" 2>/dev/null || true
+# Catch relative invocations such as `sudo bash .runtime/tailscale-keepalive.sh`.
+pkill -f 'tailscale-keepalive\.sh' 2>/dev/null || true
 pkill -f 'target/release/mingyue' 2>/dev/null || true
 
 WHALE_ROOT="$ROOT" timeout 10 python3 - <<'PY' >"$RUNTIME/status.json" || true

@@ -64,6 +64,26 @@ STATS_PATH = os.environ.get(
 INSIGHTS_PATH = os.environ.get(
     "RPM_INSIGHTS_PATH", "/workspace/whale-town/.runtime/rpm-insights.json"
 )
+ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
+RESPONSES_PATH = os.environ.get(
+    "RPM_RESPONSES_PATH", os.path.join(ROOT, "state", "rpm", "responses.jsonl")
+)
+FOCUS_PATH = os.environ.get(
+    "RPM_FOCUS_PATH", os.path.join(ROOT, ".runtime", "dsh-focus.md")
+)
+RESPONSES_MAX_BYTES = max(
+    1_000_000, _env_int("RPM_RESPONSES_MAX_BYTES", 32 * 1024 * 1024)
+)
+RESPONSES_KEEP_BYTES = max(
+    256_000,
+    min(
+        RESPONSES_MAX_BYTES - 1,
+        _env_int("RPM_RESPONSES_KEEP_BYTES", 24 * 1024 * 1024),
+    ),
+)
+MAX_UNIQUE_PER_PROMPT = max(1, _env_int("RPM_MAX_UNIQUE_PER_PROMPT", 64))
+PERSIST_CONTENT_CAP = max(400, _env_int("RPM_PERSIST_CONTENT_CAP", 4000))
+FOCUS_MAX_LINES = max(5, _env_int("RPM_FOCUS_MAX_LINES", 40))
 UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/3.0)")
 MAX_TOKENS = max(1, _env_int("RPM_MAX_TOKENS", 96))
 # DeepSeek-V4 Flash burns reasoning into max_tokens; force none so content can
@@ -308,16 +328,40 @@ def parse_chat_response(body: bytes) -> dict:
     if not isinstance(message, dict):
         message = {}
     content = _extract_text(message.get("content"))
+    reasoning_content = _extract_text(message.get("reasoning_content"))
     tool_names = _tool_call_names(message.get("tool_calls"))
     text = normalize_content(content)
     if not text and tool_names:
         # Empty content with tool calls is still a usable structured response.
         text = normalize_content("tool_calls:" + ",".join(tool_names))
     usable = bool(text)
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        usage = {}
+    reasoning_tokens = 0
+    details = usage.get("completion_tokens_details")
+    if isinstance(details, dict):
+        try:
+            reasoning_tokens = max(
+                0, int(details.get("reasoning_tokens") or 0)
+            )
+        except (TypeError, ValueError):
+            reasoning_tokens = 0
+    if not reasoning_tokens:
+        try:
+            reasoning_tokens = max(
+                0, int(usage.get("reasoning_tokens") or 0)
+            )
+        except (TypeError, ValueError):
+            reasoning_tokens = 0
     return {
         "usable": usable,
         "empty": not usable,
         "text": text,
+        "content": content.strip(),
+        "reasoning_content": reasoning_content.strip(),
+        "reasoning_tokens": reasoning_tokens,
+        "usage": usage,
         "finish_reason": str(finish_reason),
         "tool_calls": tool_names,
     }
@@ -384,6 +428,16 @@ class Stats:
         self.ok = 0
         self.err = 0
         self.empty = 0
+        self.useful = 0
+        self.unique = 0
+        self.persisted = 0
+        self.discarded_empty = 0
+        self.discarded_finish = 0
+        self.discarded_duplicate = 0
+        self.discarded_cap = 0
+        self.persist_errors = 0
+        self.reasoning_tokens = 0
+        self.reasoning_content_responses = 0
         self.attempts = 0
         self.requests_started = 0
         self.requests_finished = 0
@@ -418,13 +472,46 @@ class Stats:
             self.attempts += 1
             self.attempt_window.append(now)
 
-    def record_usable(self, latency: float, finish_reason: str) -> None:
+    def record_usable(
+        self,
+        latency: float,
+        finish_reason: str,
+        reasoning_tokens: int = 0,
+        has_reasoning_content: bool = False,
+    ) -> None:
         now = time.monotonic()
         with self.lock:
             self.ok += 1
             self.lat.append(max(0.0, float(latency)))
             self.usable_window.append(now)
             self.finish_counts[finish_reason or "unknown"] += 1
+            try:
+                self.reasoning_tokens += max(0, int(reasoning_tokens or 0))
+            except (TypeError, ValueError):
+                pass
+            if has_reasoning_content:
+                self.reasoning_content_responses += 1
+
+    def record_response_outcome(self, outcome: str) -> None:
+        """Classify a parsed response against the durable persistence gate."""
+        with self.lock:
+            if outcome == "persisted":
+                self.useful += 1
+                self.persisted += 1
+                self.unique += 1
+            elif outcome == "duplicate":
+                self.useful += 1
+                self.discarded_duplicate += 1
+            elif outcome == "cap":
+                self.useful += 1
+                self.discarded_cap += 1
+            elif outcome == "error":
+                self.useful += 1
+                self.persist_errors += 1
+            elif outcome == "finish":
+                self.discarded_finish += 1
+            else:
+                self.discarded_empty += 1
 
     def record_empty(self, finish_reason: str) -> None:
         with self.lock:
@@ -476,6 +563,16 @@ class Stats:
                 "ok": self.ok,
                 "err": self.err,
                 "empty": self.empty,
+                "useful": self.useful,
+                "unique": self.unique,
+                "persisted": self.persisted,
+                "discarded_empty": self.discarded_empty,
+                "discarded_finish": self.discarded_finish,
+                "discarded_duplicate": self.discarded_duplicate,
+                "discarded_cap": self.discarded_cap,
+                "persist_errors": self.persist_errors,
+                "reasoning_tokens": self.reasoning_tokens,
+                "reasoning_content_responses": self.reasoning_content_responses,
                 "attempt_rpm": attempt_rpm,
                 "usable_rpm": usable_rpm,
                 "waste_share": round(waste_share, 4),
@@ -560,8 +657,158 @@ class InsightStore:
             }
 
 
+class ResponseStore:
+    """Durable, deduplicated JSONL sink for useful chat responses.
+
+    One line per unique (prompt_id, content) pair.  The file is loaded lazily
+    so restarts keep deduplicating against what is already on disk, and is
+    truncated to its newest tail once it grows past RPM_RESPONSES_MAX_BYTES.
+    """
+
+    def __init__(self, path: str = RESPONSES_PATH) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.seen: set[str] = set()
+        self.per_prompt: dict[str, set[str]] = {}
+        self._loaded = False
+
+    @staticmethod
+    def _key(prompt_id: str, content: str) -> str:
+        return hashlib.sha256(
+            (prompt_id + content).encode("utf-8")
+        ).hexdigest()
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return
+        if size <= RESPONSES_MAX_BYTES:
+            return
+        keep = RESPONSES_KEEP_BYTES
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(max(0, size - keep))
+                tail = handle.read()
+            newline = tail.find(b"\n")
+            # Drop the partial first line, then keep the newest complete tail.
+            tail = tail[newline + 1 :] if newline >= 0 else b""
+            directory = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tmp-rpm-responses-", dir=directory
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(tail)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+        except OSError as exc:
+            log_rare(f"responses rotate failed: {exc}")
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        self._rotate_if_needed()
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    prompt_id = str(row.get("prompt_id") or "")
+                    content = row.get("content")
+                    if not prompt_id or not isinstance(content, str):
+                        continue
+                    content = re.sub(r"\s+", " ", content).strip()
+                    if len(content) < 2:
+                        continue
+                    key = self._key(prompt_id, content)
+                    self.seen.add(key)
+                    self.per_prompt.setdefault(prompt_id, set()).add(key)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log_rare(f"responses load failed: {exc}")
+
+    def record(
+        self,
+        prompt_id: str,
+        prompt: str,
+        content: object,
+        finish_reason: str,
+        usage: object,
+        latency_ms: int,
+    ) -> str:
+        """Return persisted/duplicate/cap/empty/finish/error for stats."""
+        text = re.sub(r"\s+", " ", str(content or "")).strip()
+        if len(text) < 2:
+            return "empty"
+        finish = str(finish_reason or "unknown")
+        if finish not in ("stop", "length"):
+            return "finish"
+        if len(text) > PERSIST_CONTENT_CAP:
+            text = text[:PERSIST_CONTENT_CAP].rstrip()
+        prompt_id = str(prompt_id)
+        key = self._key(prompt_id, text)
+        with self.lock:
+            self._ensure_loaded()
+            if key in self.seen:
+                return "duplicate"
+            if len(self.per_prompt.get(prompt_id, ())) >= MAX_UNIQUE_PER_PROMPT:
+                return "cap"
+            row = {
+                "ts": int(time.time()),
+                "prompt_id": prompt_id,
+                "prompt": str(prompt)[:1000],
+                "content": text,
+                "finish_reason": finish,
+                "usage": usage if isinstance(usage, dict) else {},
+                "latency_ms": max(0, int(latency_ms)),
+                "model": MODEL,
+            }
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(self.path)), exist_ok=True
+                )
+                self._rotate_if_needed()
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    handle.write("\n")
+            except OSError as exc:
+                log_rare(f"responses append failed: {exc}")
+                return "error"
+            self.seen.add(key)
+            self.per_prompt.setdefault(prompt_id, set()).add(key)
+            return "persisted"
+
+    def bytes_on_disk(self) -> int:
+        try:
+            return os.path.getsize(self.path)
+        except OSError:
+            return 0
+
+
 STATS = Stats()
 INSIGHTS = InsightStore()
+RESPONSES = ResponseStore()
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +824,25 @@ def atomic_write_json(path: str, payload: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
             handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: str, text: str) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-rpm-text-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.chmod(tmp_path, 0o644)
@@ -618,6 +884,29 @@ def build_stats_payload(stats: Stats, store: InsightStore) -> dict:
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
         "unique_insights": store.unique_count(),
+        "useful": snap["useful"],
+        "unique": snap["unique"],
+        "persisted": snap["persisted"],
+        "discarded": max(0, snap["ok"] - snap["persisted"]),
+        "discarded_empty": snap["discarded_empty"],
+        "discarded_finish": snap["discarded_finish"],
+        "discarded_duplicate": snap["discarded_duplicate"],
+        "discarded_cap": snap["discarded_cap"],
+        "persist_errors": snap["persist_errors"],
+        "finish_stop": snap["finish_reason"].get("stop", 0),
+        "finish_length": snap["finish_reason"].get("length", 0),
+        "reasoning_tokens": snap["reasoning_tokens"],
+        "reasoning_content_responses": snap["reasoning_content_responses"],
+        "rpm_useful_share": (
+            round(snap["useful"] / snap["ok"], 4) if snap["ok"] else 0.0
+        ),
+        "rpm_unique": snap["unique"],
+        "useful_share": (
+            round(snap["useful"] / snap["ok"], 4) if snap["ok"] else 0.0
+        ),
+        "responses_path": RESPONSES_PATH,
+        "responses_bytes": RESPONSES.bytes_on_disk(),
+        "max_unique_per_prompt": MAX_UNIQUE_PER_PROMPT,
         "last_error": snap["last_error"],
     }
 
@@ -648,10 +937,37 @@ def write_insights(path: str, store: InsightStore | None = None) -> dict:
     return payload
 
 
-def flush_all(stats_path: str, insights_path: str) -> None:
+def write_focus(path: str, store: InsightStore | None = None) -> None:
+    """Atomically publish top deduped insights for dsh-worker-loop.sh."""
+    store = store if store is not None else INSIGHTS
+    snap = store.snapshot(limit=max(0, FOCUS_MAX_LINES - 2))
+    lines = [
+        "# CodeFlow focus (auto-generated; low trust, verify before acting)",
+        f"<!-- ts={int(time.time())} model={MODEL} unique={snap['unique']} -->",
+    ]
+    for item in snap["top"]:
+        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        if not text:
+            continue
+        tag = str(item.get("tag") or "rpm")[:24]
+        if len(text) > 200:
+            text = text[:199].rstrip() + "…"
+        lines.append(f"- [{tag}] {text}")
+        if len(lines) >= FOCUS_MAX_LINES:
+            break
+    if len(lines) == 2:
+        lines.append("- (no usable insights yet)")
+    with _write_lock:
+        atomic_write_text(path, "\n".join(lines) + "\n")
+
+
+def flush_all(
+    stats_path: str, insights_path: str, focus_path: str = FOCUS_PATH
+) -> None:
     for label, writer, path in (
         ("stats", write_stats, stats_path),
         ("insights", write_insights, insights_path),
+        ("focus", write_focus, focus_path),
     ):
         try:
             writer(path)

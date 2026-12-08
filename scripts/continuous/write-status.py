@@ -1,143 +1,272 @@
 #!/usr/bin/env python3
-"""Write an atomic .runtime/status.json with process + waste-control telemetry."""
-from __future__ import annotations
+import json, os, re, time, pathlib
+from datetime import datetime, timedelta, timezone
 
-import json
-import os
-import pathlib
-import subprocess
-import time
-
-ROOT = pathlib.Path(os.environ.get("WHALE_ROOT", "/workspace/whale-town"))
-R = ROOT / ".runtime"
-W = R / "workers"
+R = pathlib.Path('/workspace/whale-town/.runtime')
+W = R / 'workers'
+JST = timezone(timedelta(hours=9))
 
 
-def alive(pid) -> bool:
+def read_pid(p):
     try:
-        os.kill(int(pid), 0)
-        return True
-    except Exception:
-        return False
-
-
-def read_pid(name):
-    try:
-        return int((R / name).read_text().strip())
+        return int((R / p).read_text().strip())
     except Exception:
         return None
 
 
-def read_json(path):
+def pid_alive(pid):
+    if not pid:
+        return False
     try:
-        return json.loads(path.read_text())
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return pathlib.Path(f'/proc/{int(pid)}').exists()
     except Exception:
-        return {}
+        return False
 
 
-sup = read_pid("supervisor.pid")
-ming = read_pid("mingyue.pid")
+def pid_matches(pid, marker):
+    if not pid_alive(pid):
+        return False
+    try:
+        raw = pathlib.Path(f'/proc/{int(pid)}/cmdline').read_bytes()
+        cmd = raw.replace(b'\0', b' ').decode('utf-8', 'replace')
+    except Exception:
+        return False
+    return marker in cmd
+
+
+def file_age(path):
+    try:
+        return max(0, int(time.time() - path.stat().st_mtime))
+    except Exception:
+        return None
+
+
+def proc_age(pid):
+    try:
+        data = pathlib.Path(f'/proc/{int(pid)}/stat').read_text()
+        after = data.rsplit(')', 1)[1].strip().split()
+        start_ticks = int(after[19])  # field 22: starttime
+        uptime = float(pathlib.Path('/proc/uptime').read_text().split()[0])
+        hz = os.sysconf('SC_CLK_TCK')
+        return max(0, int(uptime - start_ticks / hz))
+    except Exception:
+        return None
+
+
+def first_num(data, keys, default=None):
+    if not isinstance(data, dict):
+        return default
+    for key in keys:
+        if key in data and data[key] is not None:
+            try:
+                return float(data[key])
+            except (TypeError, ValueError):
+                continue
+    return default
+
+
+def as_count(value):
+    if value is None:
+        return 0
+    return int(value) if float(value).is_integer() else round(value, 2)
+
+
+def insights_unique():
+    p = R / 'rpm-insights.json'
+    try:
+        data = json.loads(p.read_text())
+    except Exception:
+        return 0
+    items = data.get('top') if isinstance(data, dict) else data
+    if not isinstance(items, list):
+        return 0
+    seen = set()
+    for item in items:
+        if isinstance(item, dict):
+            text = item.get('text')
+        elif isinstance(item, str):
+            text = item
+        else:
+            text = None
+        if isinstance(text, str):
+            norm = ' '.join(text.split())
+            if norm:
+                seen.add(norm)
+    if not seen and isinstance(data, dict):
+        u = data.get('unique')
+        if isinstance(u, int):
+            return u
+    return len(seen)
+
+
+def dsh_log_for(pid, name):
+    try:
+        raw = pathlib.Path(f'/proc/{int(pid)}/cmdline').read_bytes()
+        cmd = raw.replace(b'\0', b' ').decode('utf-8', 'replace')
+        m = re.search(r'dsh-worker-loop\.sh\s+(\S+)', cmd)
+        if m:
+            return R / 'logs' / f'dsh-worker-{m.group(1)}.log'
+    except Exception:
+        pass
+    if name.startswith('dsh-analyze-'):
+        return R / 'logs' / f'dsh-worker-a{name.rsplit("-", 1)[-1]}.log'
+    if name.startswith('dsh-edit-'):
+        return R / 'logs' / f'dsh-worker-e{name.rsplit("-", 1)[-1]}.log'
+    return None
+
+
+sup = read_pid('supervisor.pid')
+ming = read_pid('mingyue.pid')
 hammer = None
 gitp = None
-tailp = None
 dsh_n = 0
+dsh_stale = 0
 if W.exists():
-    for f in W.glob("*.pid"):
+    for f in W.glob('*.pid'):
         try:
             pid = int(f.read_text().strip())
         except Exception:
             continue
-        if not alive(pid):
+        if not pid_alive(pid):
             continue
         name = f.stem
-        if name.startswith("dsh-"):
+        if name.startswith('dsh-'):
+            if not pid_matches(pid, 'dsh-worker-loop.sh'):
+                continue
             dsh_n += 1
-        elif name == "rpm-hammer":
-            hammer = pid
-        elif name == "git-sync":
-            gitp = pid
-        elif name == "tailscale-keepalive":
-            tailp = pid
+            logp = dsh_log_for(pid, name)
+            age = file_age(logp) if logp else None
+            if age is None or age > 20 * 60:
+                dsh_stale += 1
+        elif name == 'rpm-hammer':
+            if pid_matches(pid, 'rpm-hammer.py'):
+                hammer = pid
+        elif name == 'git-sync':
+            if pid_matches(pid, 'git-sync-loop.sh'):
+                gitp = pid
 
-rpm_stats = read_json(R / "rpm-stats.json")
-rpm = rpm_stats.get("approx_rpm")
-rpm_age = None
-if rpm_stats.get("ts"):
-    rpm_age = max(0, int(time.time()) - int(rpm_stats["ts"]))
-
-advisories = read_json(R / "rpm" / "advisories.json")
-playbook = R.parent / "state" / "mingyue" / "playbook.md"
-optimization = R / "rpm" / "optimization.md"
-
+rpm_stats = {}
+rpm = None
+rpm_usable = 0
+rpm_waste_share = 0.0
 try:
-    local = subprocess.check_output(
-        ["date", "-Is"], env={**os.environ, "TZ": "Asia/Tokyo"}
-    ).decode().strip()
-    day = subprocess.check_output(
-        ["date", "+%Y%m%d"], env={**os.environ, "TZ": "Asia/Tokyo"}
-    ).decode().strip()
+    rpm_stats = json.loads((R / 'rpm-stats.json').read_text())
+    if not isinstance(rpm_stats, dict):
+        rpm_stats = {}
 except Exception:
-    local = ""
-    day = "00000000"
+    rpm_stats = {}
 
-phase = "stopped_deadline" if int(day) >= 20261214 else "running"
-cred_count = len(list((ROOT / "credentials").glob("*.json")))
-mode_cfg = read_json(ROOT / "mingyue.json").get("mode", "live")
-
-git_head = None
-git_dirty = None
 try:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_CONFIG_")}
-    git_head = subprocess.check_output(
-        ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, env=env, timeout=3
-    ).decode().strip()
-    git_dirty = len(
-        subprocess.check_output(
-            ["git", "status", "--porcelain"], cwd=ROOT, env=env, timeout=5
-        ).decode().splitlines()
-    )
+    rpm = rpm_stats.get('approx_rpm')
+except Exception:
+    rpm = None
+
+used = first_num(rpm_stats, ('used_responses',))
+ok = first_num(rpm_stats, ('ok',))
+err = first_num(rpm_stats, ('err',))
+unique_outputs = first_num(rpm_stats, ('unique_outputs',))
+discarded = first_num(rpm_stats, ('discarded_responses',))
+empty = first_num(rpm_stats, ('empty_responses', 'empty_content'))
+length_share = first_num(rpm_stats, ('finish_length_share',))
+if length_share is None:
+    stop_share = first_num(rpm_stats, ('finish_stop_share',))
+    if stop_share is not None:
+        length_share = max(0.0, 1.0 - stop_share)
+
+usable_value = used
+if usable_value is None:
+    usable_value = ok
+if usable_value is None:
+    usable_value = unique_outputs
+if usable_value is None:
+    usable_value = rpm
+rpm_usable = as_count(usable_value)
+
+waste = None
+if used is not None and discarded is not None and used + discarded > 0:
+    waste = discarded / (used + discarded)
+elif empty is not None and ok is not None and ok > 0:
+    waste = empty / ok
+elif length_share is not None:
+    waste = length_share
+elif err is not None and ok is not None and ok + err > 0:
+    waste = err / (ok + err)
+if waste is None:
+    waste = 0.0
+if err is not None and ok is not None and ok + err > 0:
+    waste = max(waste, err / (ok + err))
+rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
+
+advisories = first_num(rpm_stats, ('advisories_unique',))
+rpm_insights_unique = int(advisories) if advisories is not None else insights_unique()
+
+target_rpm = first_num(rpm_stats, ('target_rpm',), 5000.0)
+
+now_dt = datetime.now(JST)
+day = int(now_dt.strftime('%Y%m%d'))
+phase = 'stopped_deadline' if day >= 20261214 else 'running'
+local = now_dt.isoformat(timespec='seconds')
+
+cred_count = len(list(pathlib.Path('/workspace/whale-town/credentials').glob('*.json')))
+mode_cfg = 'live'
+try:
+    mode_cfg = json.loads(pathlib.Path('/workspace/whale-town/mingyue.json').read_text()).get('mode', 'live')
 except Exception:
     pass
+mode = f"{mode_cfg}+dsh+rpm"
+creds = f"{cred_count}-loaded" if cred_count else 'none'
 
-expected = int(os.environ.get("DSH_ANALYZE_WORKERS", "3")) + int(
-    os.environ.get("DSH_EDIT_WORKERS", "2")
-)
+focus_path = None
+focus_age = None
+for candidate in (R / 'rpm' / 'optimization.md', R / 'dsh-focus.md'):
+    if candidate.exists():
+        focus_path = str(candidate.relative_to(R.parent))
+        focus_age = file_age(candidate)
+        break
+
+ts_pid = read_pid('workers/tailscale-keepalive.pid')
 
 out = {
-    "ok": True,
-    "phase": phase,
-    "ts": int(time.time()),
-    "tz": "Asia/Tokyo",
-    "local_time": local,
-    "supervisor_pid": sup if sup and alive(sup) else None,
-    "mingyue_pid": ming if ming and alive(ming) else None,
-    "dsh_workers_alive": dsh_n,
-    "dsh_workers_expected": expected,
-    "rpm_hammer_pid": hammer,
-    "git_sync_pid": gitp,
-    "tailscale_keepalive_pid": tailp,
-    "approx_rpm": rpm,
-    "rpm_age_sec": rpm_age,
-    "target_rpm": float(os.environ.get("RPM_TARGET", "5000")),
-    "rpm_finish_stop_share": rpm_stats.get("finish_stop_share"),
-    "rpm_finish_length_share": rpm_stats.get("finish_length_share"),
-    "rpm_useful_share": rpm_stats.get("useful_share"),
-    "rpm_empty_content": rpm_stats.get("empty_content"),
-    "rpm_retried": rpm_stats.get("retried"),
-    "rpm_http_429": rpm_stats.get("http_429"),
-    "rpm_reasoning_effort": rpm_stats.get("reasoning_effort"),
-    "rpm_advisories_unique": rpm_stats.get("advisories_unique")
-    or advisories.get("advisories_unique"),
-    "rpm_advisories_published": rpm_stats.get("advisories_published"),
-    "playbook_present": playbook.is_file(),
-    "optimization_present": optimization.is_file(),
-    "mode": f"{mode_cfg}+dsh+rpm",
-    "deadline": "2026-12-13 Asia/Tokyo",
-    "credentials": f"{cred_count}-loaded" if cred_count else "none",
-    "git_head": git_head,
-    "git_dirty": git_dirty,
+    'ok': True,
+    'phase': phase,
+    'ts': int(time.time()),
+    'tz': 'Asia/Tokyo',
+    'local_time': local,
+    'supervisor_pid': sup if pid_matches(sup, 'supervisor.sh') else None,
+    'mingyue_pid': ming if pid_matches(ming, 'target/release/mingyue') else None,
+    'dsh_workers_alive': dsh_n,
+    'dsh_workers_stale': dsh_stale,
+    'rpm_hammer_pid': hammer,
+    'git_sync_pid': gitp,
+    'git_sync_alive': bool(gitp),
+    'git_sync_age_sec': file_age(R / 'logs' / 'git-sync.log'),
+    'tailscale_keepalive_alive': bool(pid_matches(ts_pid, 'tailscale-keepalive.sh')),
+    'supervisor_age_sec': proc_age(sup) if pid_matches(sup, 'supervisor.sh') else None,
+    'approx_rpm': rpm,
+    'rpm_usable': rpm_usable,
+    'rpm_waste_share': rpm_waste_share,
+    'rpm_insights_unique': rpm_insights_unique,
+    'target_rpm': target_rpm,
+    'focus_path': focus_path,
+    'focus_age_sec': focus_age,
+    'mode': mode,
+    'deadline': '2026-12-13 Asia/Tokyo',
+    'credentials': creds,
 }
-tmp = R / "status.json.tmp"
-tmp.write_text(json.dumps(out, ensure_ascii=False) + "\n")
-os.replace(tmp, R / "status.json")
-print(json.dumps(out, ensure_ascii=False))
+
+tmp = R / f'.status.json.tmp.{os.getpid()}'
+try:
+    tmp.write_text(json.dumps(out, ensure_ascii=False) + '\n')
+    os.replace(tmp, R / 'status.json')
+except Exception:
+    try:
+        tmp.unlink()
+    except Exception:
+        pass
+    raise
+print(json.dumps(out))

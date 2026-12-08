@@ -129,10 +129,10 @@ impl LlmClient {
             .and_then(|o| o.get("max_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(8000);
-        let effort = obj
-            .and_then(|o| o.get("reasoning_effort"))
-            .and_then(Value::as_str)
-            .and_then(normalize_effort);
+        let effort = normalize_effort(
+            obj.and_then(|o| o.get("reasoning_effort"))
+                .and_then(Value::as_str),
+        );
         let timeout_sec = obj
             .and_then(|o| o.get("timeout_sec"))
             .and_then(Value::as_f64)

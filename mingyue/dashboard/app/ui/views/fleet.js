@@ -165,7 +165,7 @@ function renderLaneEditForm(lane) {
         <label class="grow">单轮工具上限<input name="max_tool_rounds" type="number" min="1" max="40" value="${esc(lane.max_tool_rounds || '')}" placeholder="默认 ${esc(store.team?.brain?.max_tool_rounds ?? 8)}"></label>
         <label class="grow">思考强度
           <select name="reasoning_effort">
-            ${[['', `跟随默认 (${defaultEff})`], ['none', 'none · 零思考'], ['low', 'low · 极速'], ['medium', 'medium · 均衡'], ['high', 'high · 深入'], ['max', 'max · 极致']].map(([v, txt]) => `<option value="${v}" ${(lane.reasoning_effort || '') === v ? 'selected' : ''}>${esc(txt)}</option>`).join('')}
+            ${[['', `跟随默认 (${defaultEff})`], ['none', 'none · 关闭思考'], ['low', 'low · 极速'], ['medium', 'medium · 均衡'], ['high', 'high · 深入'], ['max', 'max · 极致']].map(([v, txt]) => `<option value="${v}" ${(lane.reasoning_effort || '') === v ? 'selected' : ''}>${esc(txt)}</option>`).join('')}
           </select>
         </label>
       </div>
