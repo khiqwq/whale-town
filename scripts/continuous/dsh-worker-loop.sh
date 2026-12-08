@@ -167,7 +167,7 @@ PY
       task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
     fi
   fi
-  task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
+  task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
   printf '%s' "$task"
 }
 

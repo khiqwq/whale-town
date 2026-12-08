@@ -271,11 +271,12 @@ creds = f"{cred_count}-loaded" if cred_count else 'none'
 
 focus_path = None
 focus_age = None
-for candidate in (R / 'rpm' / 'optimization.md', R / 'dsh-focus.md'):
-    if candidate.exists():
-        focus_path = str(candidate.relative_to(R.parent))
-        focus_age = file_age(candidate)
-        break
+# Prefer the freshest of the two focus copies the hammer publishes.
+focus_candidates = [p for p in (R / 'rpm' / 'optimization.md', R / 'dsh-focus.md') if p.exists()]
+if focus_candidates:
+    newest = max(focus_candidates, key=lambda p: p.stat().st_mtime)
+    focus_path = str(newest.relative_to(R.parent))
+    focus_age = file_age(newest)
 
 ts_pid = read_pid('workers/tailscale-keepalive.pid')
 
