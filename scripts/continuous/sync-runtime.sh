@@ -29,6 +29,7 @@ FILES=(
   write-status.py
   whale-guard.md
   tailscale-keepalive.sh
+  dsh-web.sh
 )
 # Optional extras: copied when present, never fatal.
 OPTIONAL_FILES=(

@@ -98,21 +98,74 @@ print(state)
 ' 2>/dev/null
 }
 
-serve_present() {
+serve_status_json() {
+  timeout 10 tailscale serve status --json 2>/dev/null
+}
+
+# mingyue: HTTPS 443 + HTTP 80 on the MagicDNS name -> 127.0.0.1:8787
+mingyue_serve_present() {
   local out
-  out=$(timeout 10 tailscale serve status 2>/dev/null) || return 1
-  [[ "$out" == *"8787"* ]]
+  out=$(serve_status_json) || return 1
+  printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+web = d.get("Web") or {}
+for key, cfg in web.items():
+    if key.endswith(":443") or key.endswith(":80"):
+        for path, h in ((cfg or {}).get("Handlers") or {}).items():
+            if path == "/" and "8787" in str((h or {}).get("Proxy", "")):
+                sys.exit(0)
+sys.exit(1)
+' 2>/dev/null
+}
+
+# dsh web: raw TCP forward on 8788 -> 127.0.0.1:8788.  TCP (not HTTP) mode so
+# both http://100.x:8788 and http://<magicdns>:8788 reach dsh unchanged; the
+# HTTP-mode proxy answered 404 when the Host header was the bare IP.
+dsh_serve_present() {
+  local out
+  out=$(serve_status_json) || return 1
+  printf '%s' "$out" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+tcp = (d.get("TCP") or {}).get("8788") or {}
+sys.exit(0 if str(tcp.get("TCPForward", "")).endswith(":8788") else 1)
+' 2>/dev/null
 }
 
 ensure_serve() {
-  if serve_present; then return 0; fi
-  log "serve for 127.0.0.1:8787 missing; enabling"
-  if run_priv timeout 20 tailscale serve --bg http://127.0.0.1:8787 >>"$LOG" 2>&1; then
-    log "serve enabled"
-    return 0
+  if ! mingyue_serve_present; then
+    log "serve for 127.0.0.1:8787 (mingyue) missing; enabling"
+    if run_priv timeout 20 tailscale serve --bg --https=443 http://127.0.0.1:8787 >>"$LOG" 2>&1; then
+      log "mingyue https serve enabled"
+    else
+      log "mingyue https serve enable failed"
+    fi
+    if run_priv timeout 20 tailscale serve --bg --http=80 http://127.0.0.1:8787 >>"$LOG" 2>&1; then
+      log "mingyue http serve enabled"
+    else
+      log "mingyue http serve enable failed"
+    fi
   fi
-  log "serve enable failed"
-  return 1
+  if ! dsh_serve_present; then
+    log "tcp serve 8788 -> 127.0.0.1:8788 (dsh web) missing; enabling"
+    if run_priv timeout 20 tailscale serve --bg --tcp=8788 tcp://127.0.0.1:8788 >>"$LOG" 2>&1; then
+      log "dsh web tcp serve enabled"
+    else
+      log "dsh web tcp serve enable failed"
+    fi
+  fi
+  return 0
+}
+
+daemon_alive() {
+  pgrep -x tailscaled >/dev/null 2>&1 && [[ -S /var/run/tailscale/tailscaled.sock ]]
 }
 
 restart_daemon() {
@@ -126,18 +179,25 @@ restart_daemon() {
   run_priv pkill -TERM -x tailscaled 2>/dev/null || true
   sleep 2
   run_priv pkill -KILL -x tailscaled 2>/dev/null || true
-  sleep 1
   run_priv mkdir -p /var/run/tailscale /var/lib/tailscale 2>/dev/null || true
+  # setsid: the daemon gets its own session, so a SIGTERM delivered to this
+  # keepalive (e.g. supervisor/stop-all restart) cannot take tailscaled down
+  # with it, and the launch happens right after the kill (no 3s window).
   if [[ "$(id -u)" -eq 0 ]]; then
-    nohup env TS_DEBUG_FIREWALL_MODE=off "$bin" \
+    setsid env TS_DEBUG_FIREWALL_MODE=off "$bin" \
       --state=/var/lib/tailscale/tailscaled.state \
-      --socket=/var/run/tailscale/tailscaled.sock >>"$TS_LOG" 2>&1 &
+      --socket=/var/run/tailscale/tailscaled.sock </dev/null >>"$TS_LOG" 2>&1 &
   else
-    sudo -n env TS_DEBUG_FIREWALL_MODE=off "$bin" \
+    sudo -n setsid env TS_DEBUG_FIREWALL_MODE=off "$bin" \
       --state=/var/lib/tailscale/tailscaled.state \
-      --socket=/var/run/tailscale/tailscaled.sock >>"$TS_LOG" 2>&1 &
+      --socket=/var/run/tailscale/tailscaled.sock </dev/null >>"$TS_LOG" 2>&1 &
   fi
   sleep 3
+  if daemon_alive; then
+    log "tailscaled is up"
+  else
+    log "tailscaled did not come up after restart"
+  fi
   return 0
 }
 
@@ -158,7 +218,7 @@ if (( ONCE )); then
   fi
   log "once: online=$online backend=$state (read-only)"
   if [[ "$online" == "online" ]]; then
-    if serve_present; then
+    if mingyue_serve_present && dsh_serve_present; then
       log "once: serve present"
     else
       log "once: serve missing (not modifying)"
@@ -224,8 +284,16 @@ while true; do
   else
     if (( fail_count == 0 )); then fail_since=$now; fi
     fail_count=$(( fail_count + 1 ))
-    log "status failed (${fail_count}/5, ${now}-${fail_since}s)"
-    if (( fail_count >= 5 && now - fail_since >= 300 && now >= restart_next )); then
+    log "status failed (${fail_count}/5, $(( now - fail_since ))s)"
+    # Daemon gone (no process / no socket): restart right away instead of
+    # waiting out the 5-failure / 300s window.
+    if ! daemon_alive && (( now >= restart_next )); then
+      log "tailscaled not running; restarting now"
+      restart_daemon || true
+      restart_next=$(( now + 60 ))
+      fail_count=0
+      fail_since=0
+    elif (( fail_count >= 5 && now - fail_since >= 300 && now >= restart_next )); then
       restart_daemon || true
       restart_next=$(( now + 300 ))
       fail_count=0
