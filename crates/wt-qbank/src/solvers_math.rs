@@ -1006,7 +1006,6 @@ fn solve_two_sets(body: &str) -> Option<String> {
 
     let (name_a, mut count_a) = sets[0].clone();
     let (name_b, mut count_b) = sets[1].clone();
-    eprintln!("DEBUG sets={sets:?} total={:?}", Regex::new(r"(?:商会有|共有|单位有|班有|全班|总共有?)\s*(\d+)\s*(?:名|位|个|人|家|户)").unwrap().captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()));
 
     // Handle clerical exclusion note (`南洋名录中误将一位...列入（他从未去过天津卫）...应将其剔除`)
     if body.contains("误将一位") && body.contains("剔除") {

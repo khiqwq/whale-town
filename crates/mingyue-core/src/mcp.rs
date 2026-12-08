@@ -31,6 +31,7 @@ pub fn default_mcp_token_file() -> PathBuf {
 }
 
 /// Reuse existing token from `path` if valid (`>= 16` bytes), or generate and persist a fresh 48-hex token.
+/// The file is always written owner-only (`0600` on Unix), and legacy world-readable files are repaired.
 pub fn ensure_mcp_token(mcp_url: &str, path: &Path) -> String {
     let existing = read_json_file(path);
     let existing_tok = existing

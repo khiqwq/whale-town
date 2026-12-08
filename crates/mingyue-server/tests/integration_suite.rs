@@ -744,6 +744,32 @@ async fn test_mcp_full_lifecycle_instant_wait_and_hot_restart_lease_recovery() {
         .unwrap();
     assert_eq!(rc_json["verdict"], json!("OK"));
 
+    // A crafted `wo_id` must never escape `state/wo/done` and read arbitrary JSON files
+    // (e.g. `../../outside_receipt_probe` -> `state/outside_receipt_probe.json`).
+    let probe_path = tmp
+        .path
+        .join("state")
+        .join("outside_receipt_probe.json");
+    fs::write(&probe_path, r#"{"secret_probe": true}"#).unwrap();
+    assert!(srv1
+        .app()
+        .receipt("../../outside_receipt_probe")
+        .is_none());
+    let probe_json: Value = http
+        .get(format!(
+            "{base1}/team/receipt/..%2F..%2Foutside_receipt_probe"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        probe_json.get("secret_probe").is_none(),
+        "receipt route leaked an out-of-tree file: {probe_json}"
+    );
+
     // 7. `observe(mark_read=false)` non-destructive peek vs `observe(mark_read=true)`
     let _ = http
         .post(format!("{base1}/team/control"))

@@ -1413,3 +1413,31 @@ impl MingyueApp {
         }
     }
 }
+
+#[cfg(test)]
+mod receipt_id_tests {
+    use super::is_safe_receipt_id;
+
+    #[test]
+    fn receipt_ids_cannot_escape_done_directory() {
+        for ok in ["WO-1204-007", "EX-1204-003", "WO-E2E-forged", "WO_a.b-1"] {
+            assert!(is_safe_receipt_id(ok), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../mingyue.secrets",
+            "..\\mingyue.secrets",
+            "a/b",
+            "a\\b",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            ".hidden",
+            "WO-1204-007\n",
+            &"A".repeat(97),
+        ] {
+            assert!(!is_safe_receipt_id(bad), "{bad:?} must be rejected");
+        }
+    }
+}

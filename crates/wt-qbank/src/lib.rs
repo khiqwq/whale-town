@@ -401,8 +401,9 @@ mod tests {
     fn test_6b_incl_excl_clerical_note_multibyte_prefix_does_not_panic() {
         // The 24-byte lookback before `误将一位` used to slice through a CJK
         // code point when ASCII and Chinese text were mixed in the prefix.
-        let prompt = "某商会共有 40 人。会开车的有 25 人，会电脑的有 30 人。甲乙丙丁戊己庚辛A误将一位会开车的人列入（他从未去过码头），应将其剔除。已知两种都会的有 15 人。请问两种都会的有多少人？";
-        assert_eq!(solve_incl_excl(prompt).as_deref(), Some("15"));
+        let prompt = "商会有 50 名行商，其中 28 人经营鲸木料，24 人经营船帆布，还有 8 人既不经营鲸木料也不经营船帆布。船帆布名录甲乙丙丁戊己庚辛A误将一位（他从未去过南洋）列入，应将其剔除。请问同时经营这两种货物的有多少人？";
+        // B is corrected from 24 to 23: both = 28 + 23 - (50 - 8) = 9.
+        assert_eq!(solve_incl_excl(prompt).as_deref(), Some("9"));
     }
 
     #[test]
