@@ -388,6 +388,8 @@ def wait_while_paused() -> bool:
             return True
         if not logged:
             print("rpm-hammer: paused (RPM_PAUSED=1); waiting", file=sys.stderr)
+            with STATS.lock:
+                STATS.pause_episodes += 1
             logged = True
         if stop.wait(PAUSED_POLL_SEC):
             return False
@@ -637,6 +639,8 @@ class Stats:
         self.retries = 0
         self.http_429 = 0
         self.http_5xx = 0
+        # Pause episodes observed (one per pause->wait transition, not a spin).
+        self.pause_episodes = 0
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
         self.attempt_window: deque[float] = deque(maxlen=MAX_WINDOW)
         self.usable_window: deque[float] = deque(maxlen=MAX_WINDOW)
@@ -819,6 +823,7 @@ class Stats:
                 "retries": self.retries,
                 "http_429": self.http_429,
                 "http_5xx": self.http_5xx,
+                "pause_episodes": self.pause_episodes,
                 "last_error": self.last_error[:200],
             }
 
@@ -1182,6 +1187,7 @@ def build_stats_payload(
         "retries": snap["retries"],
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
+        "pause_episodes": snap["pause_episodes"],
         "unique_insights": store.unique_count(),
         "useful": snap["useful"],
         "unique": snap["unique"],

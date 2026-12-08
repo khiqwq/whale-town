@@ -207,6 +207,49 @@ rpm_insights_unique = int(advisories) if advisories is not None else insights_un
 
 target_rpm = first_num(rpm_stats, ('target_rpm',), 5000.0)
 
+# End-to-end consumption: did any answer reach a durable, reused place?
+persisted = first_num(rpm_stats, ('persisted',), 0)
+duplicates = first_num(rpm_stats, ('discarded_duplicate',), 0)
+discarded_n = first_num(rpm_stats, ('discarded',), 0)
+received_n = first_num(rpm_stats, ('received_total',), 0)
+paused_file = R / 'RPM_PAUSED'
+paused = paused_file.exists() or str(os.environ.get('RPM_PAUSED', '')).lower() in (
+    '1', 'true', 'yes', 'on')
+reasoning_effort = rpm_stats.get('reasoning_effort')
+reasoning_tokens = first_num(rpm_stats, ('reasoning_tokens',), 0)
+
+
+def responses_rows():
+    """Newest persisted CodeFlow answers (state/rpm/responses.jsonl)."""
+    path = pathlib.Path('/workspace/whale-town/state/rpm/responses.jsonl')
+    try:
+        size = path.stat().st_size
+        with path.open('rb') as fh:
+            fh.seek(max(0, size - 65536))
+            tail = fh.read().decode('utf-8', 'replace')
+    except Exception:
+        return None, 0
+    rows = []
+    for line in tail.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except Exception:
+            continue
+        if isinstance(row, dict) and row.get('content'):
+            rows.append(row)
+    return (rows[-3:] if rows else []), size
+
+
+resp_rows, resp_bytes = responses_rows()
+section_dir = W / 'sections'
+section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else 0
+task_files = list(W.glob('dsh-worker-*.task'))
+task_age = min(
+    (file_age(p) for p in task_files if file_age(p) is not None), default=None)
+
 now_dt = datetime.now(JST)
 day = int(now_dt.strftime('%Y%m%d'))
 phase = 'stopped_deadline' if day >= 20261214 else 'running'
@@ -253,6 +296,22 @@ out = {
     'rpm_insights_unique': rpm_insights_unique,
     'target_rpm': target_rpm,
     'focus_path': focus_path,
+    'rpm_paused': paused,
+    'rpm_reasoning_effort': reasoning_effort,
+    'rpm_reasoning_tokens': as_count(reasoning_tokens),
+    'rpm_persisted': as_count(persisted),
+    'rpm_duplicates': as_count(duplicates),
+    'rpm_discarded': as_count(discarded_n),
+    'rpm_received': as_count(received_n),
+    'rpm_consumed_share': round(
+        min(1.0, (as_count(persisted) + as_count(duplicates)) / max(1, as_count(received_n))), 4),
+    'rpm_responses_bytes': resp_bytes,
+    'rpm_responses_newest': [
+        {'tag': r.get('tag'), 'content': str(r.get('content'))[:200]}
+        for r in (resp_rows or [])
+    ],
+    'worker_sections': section_files,
+    'worker_task_age_sec': task_age,
     'focus_age_sec': focus_age,
     'mode': mode,
     'deadline': '2026-12-13 Asia/Tokyo',
