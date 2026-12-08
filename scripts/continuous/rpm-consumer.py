@@ -12,7 +12,12 @@ Modes
 -----
     rpm-consumer.py --wid a3
         Print a task section for worker ``a3``.  The first line is
-        ``KEYS:<k1>,<k2>`` (may be empty); the rest is the prompt text.
+        ``KEYS:<k1>,<k2>``; the rest is the prompt text.  With no claimable
+        insight the section is empty (the worker must then idle instead of
+        spending a request that can only be discarded).
+
+    rpm-consumer.py --wid a3 --out PATH
+        Same, written atomically to PATH (used by dsh-worker-loop.sh).
 
     rpm-consumer.py --commit --wid a3 --keys k1,k2
         Mark those insights consumed by ``a3`` (call after a successful dsh
@@ -79,7 +84,7 @@ TEXT_CAP = 160
 TAG_CAP = 24
 MAX_ITEMS = 3
 CONSUMED_CAP = 5000
-NO_INSIGHT_LINE = "（暂无 CodeFlow 洞察；请自选1个仓库内可验证的小改动）"
+NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
 
 # Anything matching one of these is dropped (and redacted inside kept text).
 _SECRET_PATTERNS = [
@@ -352,21 +357,38 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
     return picked
 
 
-def cmd_prompt(wid: str) -> int:
+SECTION_HEADER = (
+    "## 本次工单（CodeFlow 洞察 → 可验证落地）\n"
+    "- 每条洞察先用 read/grep 核实；不成立就记一句「不成立」并跳过，不要硬改。\n"
+    "- 落地必须附验证（cargo test -p <crate> / bash -n / python3 -m py_compile / node --test）。\n"
+    "- 禁止触碰 secrets/credentials/.runtime/env/mingyue.secrets.json/mingyue.json；禁止 git push。"
+)
+
+
+def cmd_prompt(wid: str, out_path: str | None = None) -> int:
     now = time.time()
     picked = select(wid, now)
     keys = [p["key"] for p in picked]
-    out = [f"KEYS:{','.join(keys)}"]
-    if not picked:
-        out.append(NO_INSIGHT_LINE)
-    else:
+    lines = [f"KEYS:{','.join(keys)}"]
+    if picked:
+        lines.append(SECTION_HEADER)
         for i, item in enumerate(picked, 1):
-            out.append(
+            lines.append(
                 f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
                 f"{cap_text(item['text'])}"
             )
+    elif NO_INSIGHT_LINE:
+        lines.append(NO_INSIGHT_LINE)
+    text = "\n".join(lines) + "\n"
+    if out_path:
+        # Atomic write: the worker loop reads the file right after this exits.
+        tmp = f"{out_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, out_path)
+        return 0
     try:
-        sys.stdout.write("\n".join(out) + "\n")
+        sys.stdout.write(text)
     except BrokenPipeError:
         return 0
     return 0
@@ -431,6 +453,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--keys", default="", help="comma separated insight keys")
     ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
     ap.add_argument("--status", action="store_true", help="print JSON status")
+    ap.add_argument("--out", help="write the section to this file (atomic) instead of stdout")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -454,7 +477,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if not wid:
         ap.error("--wid is required")
-    return cmd_prompt(wid)
+    return cmd_prompt(wid, args.out)
 
 
 if __name__ == "__main__":
