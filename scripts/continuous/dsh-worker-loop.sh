@@ -148,6 +148,25 @@ PY
       task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
     fi
   fi
+  if [[ -s "$RUNTIME/taskboard.json" ]]; then
+    local pending
+    pending=$(timeout 5 python3 - "$RUNTIME/taskboard.json" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+rows = data.get("pending") or []
+for row in rows[:3]:
+    title = " ".join(str(row.get("title") or "").split())[:140]
+    if title:
+        print(f"- [{row.get('tag', 'rpm')}] {title}")
+PY
+)
+    if [[ -n "$pending" ]]; then
+      task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
+    fi
+  fi
   task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
   printf '%s' "$task"
 }

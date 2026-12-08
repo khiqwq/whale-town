@@ -463,6 +463,9 @@ ensure_workers() {
     fi
     ensure_rpm_hammer
     start_bg git-sync "$git" bash "$git"
+    if [[ -f "$ROOT/scripts/continuous/taskboard.py" ]]; then
+      timeout 20 python3 "$ROOT/scripts/continuous/taskboard.py" --once >>"$RUNTIME/logs/taskboard.log" 2>&1 || true
+    fi
     return 0
   fi
   DSH_CRED_MISSING_LOGGED=0
@@ -479,6 +482,11 @@ ensure_workers() {
   done
   ensure_rpm_hammer
   start_bg git-sync "$git" bash "$git"
+  # Consume newly persisted answers into the reviewed task queue (cheap,
+  # bounded, atomic; a failure must never stop the cycle).
+  if [[ -f "$ROOT/scripts/continuous/taskboard.py" ]]; then
+    timeout 20 python3 "$ROOT/scripts/continuous/taskboard.py" --once >>"$RUNTIME/logs/taskboard.log" 2>&1 || true
+  fi
 }
 
 # Kill worker loops (and their dsh children) that are not supervised by us.

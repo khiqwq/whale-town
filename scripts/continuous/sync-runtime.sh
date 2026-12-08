@@ -24,6 +24,7 @@ FILES=(
   git-sync-loop.sh
   rpm-hammer.py
   rpm-ctl.sh
+  taskboard.py
   rpm-consumer.py
   write-status.py
   whale-guard.md
