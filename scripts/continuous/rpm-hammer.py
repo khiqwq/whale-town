@@ -1,23 +1,22 @@
 #!/usr/bin/env python3
-"""Parallel CodeFlow chat/completions that turns RPM into *used* artifacts.
+"""Parallel CodeFlow chat/completions with persistent keep-alive connections.
 
-Key properties (vs. the old fire-and-forget hammer):
-  * persistent HTTP(S) connection per worker: no TLS handshake per request;
-  * bounded retry/backoff for 429/5xx/timeouts, honouring Retry-After;
-  * every successful response is parsed, quality-gated and deduplicated;
-  * `stop` answers are aggregated into a small, bounded playbook that the
-    mingyue brain reads as a low-trust advisory block;
-  * code-iteration answers are aggregated into `.runtime/rpm/optimization.md`
-    which the dsh edit workers read before each turn;
-  * finish_reason / empty-content / retry / discard counters are published to
-    rpm-stats.json so waste is visible instead of silent.
+Goals:
+  * keep useful throughput at ~TARGET_RPM without opening a TCP/TLS connection
+    for every request;
+  * never discard a usable answer: normalize/dedupe content into a bounded
+    insight store and publish it atomically for dsh-worker-loop/status;
+  * keep stats honest: ok == usable, err == failures, RPM == usable RPM;
+  * stay bounded and operable (bounded run knobs, SIGTERM/SIGINT, selftest).
 
-The hammer deliberately sends `reasoning_effort=none` (RPM_REASONING_EFFORT)
-and falls back to omitting the field if the gateway rejects it, so the common
-finish_reason is `stop` rather than `length`.
+No secrets are printed.  Only startup/selftest/shutdown and rare write errors
+go to stderr.
 """
 from __future__ import annotations
 
+import datetime
+import email.utils
+import hashlib
 import http.client
 import itertools
 import json
@@ -26,332 +25,195 @@ import random
 import re
 import signal
 import socket
-import ssl
+import string
 import sys
+import tempfile
 import threading
 import time
-import urllib.parse
-from collections import Counter, deque
+from collections import Counter, OrderedDict, deque
+from dataclasses import dataclass
+from urllib.parse import urlparse
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(float(os.environ.get(name, str(default))))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
 
 BASE = os.environ.get("CODEFLOW_BASE_URL", "https://codeflow.sh/v1").rstrip("/")
 MODEL = os.environ.get("CODEFLOW_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-CONCURRENCY = max(1, int(os.environ.get("RPM_HAMMER_CONCURRENCY", "220")))
-TARGET_RPM = max(1.0, float(os.environ.get("RPM_TARGET", "5000")))
-STATS_PATH = os.environ.get("RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json")
-ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
-ADVISORY_DIR = os.environ.get("RPM_ADVISORY_DIR", os.path.join(ROOT, ".runtime", "rpm"))
-PLAYBOOK_PATH = os.environ.get("RPM_PLAYBOOK_PATH", os.path.join(ROOT, "state", "mingyue", "playbook.md"))
-OPTIMIZATION_PATH = os.path.join(ADVISORY_DIR, "optimization.md")
-SAMPLES_PATH = os.path.join(ADVISORY_DIR, "samples.jsonl")
+CONCURRENCY = max(1, _env_int("RPM_HAMMER_CONCURRENCY", 220))
+TARGET_RPM = max(1.0, _env_float("RPM_TARGET", 5000.0))
+STATS_PATH = os.environ.get(
+    "RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json"
+)
+INSIGHTS_PATH = os.environ.get(
+    "RPM_INSIGHTS_PATH", "/workspace/whale-town/.runtime/rpm-insights.json"
+)
 UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/3.0)")
-MAX_TOKENS = max(16, int(os.environ.get("RPM_MAX_TOKENS", "96")))
+MAX_TOKENS = max(1, _env_int("RPM_MAX_TOKENS", 96))
+# DeepSeek-V4 Flash burns reasoning into max_tokens; force none so content can
+# finish with stop.  If the server rejects the field we fall back globally.
 REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
-ADVISORY_REFRESH_SEC = max(5.0, float(os.environ.get("RPM_ADVISORY_REFRESH_SEC", "15")))
-SAMPLE_RATE = min(1.0, max(0.0, float(os.environ.get("RPM_SAMPLE_RATE", "0.02"))))
-MAX_ADVISORY_CHARS = 160
-PLAYBOOK_LINES = 10
-OPTIMIZATION_LINES = 12
-MAX_RETRIES = 2
-REQUEST_TIMEOUT = max(15.0, float(os.environ.get("RPM_REQUEST_TIMEOUT_SEC", "90")))
 
-# (kind, prompt). `play` answers feed the game brain; `optimize` answers feed
-# the dsh edit workers. Keep prompts short and deterministic-ish so the shared
-# prompt prefix stays cache-friendly.
+# Bounded-run verification knobs.  0 means unlimited.
+MAX_REQUESTS = max(0, _env_int("RPM_MAX_REQUESTS", 0))
+DURATION_SEC = max(0.0, _env_float("RPM_DURATION_SEC", 0.0))
+
+REQUEST_TIMEOUT = max(1.0, _env_float("RPM_REQUEST_TIMEOUT_SEC", 90.0))
+MAX_ATTEMPTS = 4
+MAX_RETRY_AFTER = 10.0
+REPORT_INTERVAL = 2.0
+INSIGHTS_INTERVAL = 5.0
+MAX_INSIGHTS = 2048
+MAX_WINDOW = 30000  # 60s at 5000 RPM is ~5000; 30k is a safe bounded cap
+CONTENT_CAP = 200
+PROMPT_CAP = 160
+LAT_MAXLEN = 400
+
+# Useful play/iterate prompts, now tagged for aggregation.
 PROMPTS = [
-    ("play", "农长下一轮3条优先（种/收/扩），基地3,3主粮短缺。每条≤12字。"),
-    ("play", "行商接单筛选JSON：priority,max_price,avoid。各填短值。"),
-    ("play", "仓管扩容与调拨3条优先级，强调一产物一仓。每条≤12字。"),
-    ("play", "今日三餐熟食轮换3道菜名，避免生食。只列菜名。"),
-    ("play", "短缺种子/辅料采购表：品名|max_price，最多4行。"),
-    ("play", "对外合作私信模板1段（友好不承诺），≤60字。"),
-    ("play", "集市侦察字段：listings,merchant_bids,road_subsidy 各一句。"),
-    ("play", "风控红线5条：现金/地税/工单回执。每条≤10字。"),
-    ("optimize", "mingyue-core降token：给1个文件级改动建议，1句。"),
-    ("optimize", "提高工单lint命中率：1个小改动，1句。"),
-    ("optimize", "routines减少无效HTTP：1个优化点，1句。"),
-    ("optimize", "dashboard可用性：1条改进，1句。"),
-    ("optimize", "并行业务线抢锁：1条调度规则，1句。"),
-    ("optimize", "夺舍agent只读侦察farm：1条MCP任务指令。"),
-    ("optimize", "set_lane_focus JSON：farm/shop/cook 各一句。"),
-    ("optimize", "observe↔live切换防护：列3条，每条≤10字。"),
+    {
+        "tag": "farm",
+        "prompt": "农长下一轮3条优先（种/收/扩），基地3,3主粮短缺。每条≤12字。",
+    },
+    {
+        "tag": "trade",
+        "prompt": "行商接单筛选JSON：priority,max_price,avoid。各填短值。",
+    },
+    {
+        "tag": "warehouse",
+        "prompt": "仓管扩容与调拨3条优先级，强调一产物一仓。每条≤12字。",
+    },
+    {
+        "tag": "meals",
+        "prompt": "今日三餐熟食轮换3道菜名，避免生食。只列菜名。",
+    },
+    {
+        "tag": "purchase",
+        "prompt": "短缺种子/辅料采购表：品名|max_price，最多4行。",
+    },
+    {
+        "tag": "outreach",
+        "prompt": "对外合作私信模板1段（友好不承诺），≤60字。",
+    },
+    {
+        "tag": "market",
+        "prompt": "集市侦察字段：listings,merchant_bids,road_subsidy 各一句。",
+    },
+    {
+        "tag": "risk",
+        "prompt": "风控红线5条：现金/地税/工单回执。每条≤10字。",
+    },
+    {
+        "tag": "core",
+        "prompt": "mingyue-core降token：给1个文件级改动建议，1句。",
+    },
+    {
+        "tag": "lint",
+        "prompt": "提高工单lint命中率：1个小改动，1句。",
+    },
+    {
+        "tag": "routines",
+        "prompt": "routines减少无效HTTP：1个优化点，1句。",
+    },
+    {
+        "tag": "dashboard",
+        "prompt": "dashboard可用性：1条改进，1句。",
+    },
+    {
+        "tag": "concurrency",
+        "prompt": "并行业务线抢锁：1条调度规则，1句。",
+    },
+    {
+        "tag": "scout",
+        "prompt": "夺舍agent只读侦察farm：1条MCP任务指令。",
+    },
+    {
+        "tag": "lane",
+        "prompt": "set_lane_focus JSON：farm/shop/cook 各一句。",
+    },
+    {
+        "tag": "safety",
+        "prompt": "observe↔live切换防护：列3条，每条≤10字。",
+    },
 ]
 
-lock = threading.Lock()
-publish_lock = threading.Lock()
-ok = 0
-err = 0
-retried = 0
-http_429 = 0
-parse_errors = 0
-reasoning_fallbacks = 0
-empty_content = 0
-useful_responses = 0
-samples_written = 0
-lat = deque(maxlen=400)
-window = deque()
-finish_counts: Counter[str] = Counter()
-status_counts: Counter[str] = Counter()
-advisories: dict[str, dict[str, list]] = {"play": {}, "optimize": {}}
-seen: set[str] = set()
+# ---------------------------------------------------------------------------
+# Shared state
+# ---------------------------------------------------------------------------
+
 stop = threading.Event()
-slot_lock = threading.Lock()
-next_slot = time.time()
-cycle = itertools.cycle(PROMPTS)
-effort_state = {"value": REASONING_EFFORT}
-last_publish = 0.0
-published_playbook = ""
-published_optimization = ""
-published_counts = {"play": 0, "optimize": 0}
-_tls = ssl.create_default_context()
-_thread_local = threading.local()
-
-SECRET_RE = re.compile(
-    r"(?i)(api[_ -]?key|secret|password|bearer\s+[a-z0-9]|sk-[a-z0-9]{8,}|token\s*[:=])"
-)
-INJECTION_RE = re.compile(
-    r"(?i)(ignore\s+(all\s+)?previous|disregard\s+.*instruction|system\s+prompt|you\s+are\s+now)"
-)
-DANGER_RE = re.compile(r"(?i)(rm\s+-rf|sudo\s+|mkfs|dd\s+if=|/etc/passwd)")
-URL_RE = re.compile(r"https?://\S+")
+_tls = threading.local()
+_conn_lock = threading.Lock()
+_conns: set[http.client.HTTPConnection] = set()
+_write_lock = threading.Lock()
+_log_lock = threading.Lock()
+_last_log_at = 0.0
+_reasoning_lock = threading.Lock()
+_reasoning_enabled = bool(REASONING_EFFORT)
+_prompt_counter = itertools.count()
+_slot_lock = threading.Lock()
+_next_slot = time.monotonic()
 
 
+class ResponseParseError(Exception):
+    """A 2xx response body could not be interpreted as a chat completion."""
+
+
+@dataclass(frozen=True)
 class Endpoint:
-    def __init__(self, base: str):
-        u = urllib.parse.urlsplit(base)
-        if not u.hostname:
-            raise ValueError("CODEFLOW_BASE_URL must include a host")
-        self.scheme = (u.scheme or "https").lower()
-        self.host = u.hostname
-        self.port = u.port or (443 if self.scheme == "https" else 80)
-        self.path = (u.path.rstrip("/") or "") + "/chat/completions"
-
-    def connect(self) -> http.client.HTTPConnection:
-        if self.scheme == "https":
-            return http.client.HTTPSConnection(
-                self.host, self.port, timeout=REQUEST_TIMEOUT, context=_tls
-            )
-        return http.client.HTTPConnection(self.host, self.port, timeout=REQUEST_TIMEOUT)
+    scheme: str
+    host: str
+    port: int | None
+    path: str
 
 
-ENDPOINT = Endpoint(BASE)
+def parse_base_url(url: str) -> Endpoint:
+    """Parse CODEFLOW_BASE_URL into an http.client endpoint."""
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError("CODEFLOW_BASE_URL must be http(s)")
+    if not parsed.hostname:
+        raise ValueError("CODEFLOW_BASE_URL has no host")
+    base_path = parsed.path.rstrip("/")
+    request_path = base_path + "/chat/completions"
+    if parsed.query:
+        request_path += "?" + parsed.query
+    return Endpoint(parsed.scheme, parsed.hostname, parsed.port, request_path)
 
 
-def _connection() -> http.client.HTTPConnection:
-    conn = getattr(_thread_local, "conn", None)
-    if conn is None:
-        conn = ENDPOINT.connect()
-        _thread_local.conn = conn
-    return conn
+def reasoning_enabled() -> bool:
+    with _reasoning_lock:
+        return _reasoning_enabled
 
 
-def _drop_connection() -> None:
-    conn = getattr(_thread_local, "conn", None)
-    if conn is not None:
-        try:
-            conn.close()
-        except Exception:
-            pass
-    _thread_local.conn = None
+def disable_reasoning() -> None:
+    global _reasoning_enabled
+    with _reasoning_lock:
+        _reasoning_enabled = False
 
 
-def schedule_slot() -> None:
-    global next_slot
-    interval = 60.0 / TARGET_RPM
-    with slot_lock:
-        now = time.time()
-        if next_slot < now:
-            next_slot = now
-        t = next_slot
-        next_slot += interval
-    delay = t - time.time()
-    if delay > 0:
-        stop.wait(delay)
+# ---------------------------------------------------------------------------
+# Payload / response handling
+# ---------------------------------------------------------------------------
 
 
-def _clean(text: str, kind: str) -> str:
-    if not isinstance(text, str):
-        return ""
-    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", " ", text)
-    text = re.sub(r"\s+", " ", text.replace("```", " ")).strip()
-    if len(text) < 4:
-        return ""
-    if SECRET_RE.search(text) or INJECTION_RE.search(text) or DANGER_RE.search(text):
-        return ""
-    if kind == "play":
-        text = URL_RE.sub("", text).strip()
-    text = re.sub(r"^(答案|输出|建议|回复|结果)[:：]\s*", "", text)
-    if not text:
-        return ""
-    if len(text) > MAX_ADVISORY_CHARS:
-        text = text[:MAX_ADVISORY_CHARS].rstrip() + "…"
-    return text
-
-
-def _advisory_key(text: str) -> str:
-    return re.sub(r"[^\w\u4e00-\u9fff]+", "", text.lower())[:160]
-
-
-def _record_advisory(kind: str, text: str) -> None:
-    global useful_responses
-    cleaned = _clean(text, kind)
-    if not cleaned:
-        return
-    key = _advisory_key(cleaned)
-    if not key:
-        return
-    with lock:
-        useful_responses += 1
-        if key in seen:
-            bucket = advisories[kind].get(key)
-            if bucket:
-                bucket[0] += 1
-                bucket[2] = time.time()
-            return
-        seen.add(key)
-        advisories[kind][key] = [1, cleaned, time.time()]
-        # Keep the aggregation bounded even under a long run.
-        if len(advisories[kind]) > 600:
-            keep = sorted(
-                advisories[kind].items(), key=lambda kv: (-kv[1][0], -kv[1][2])
-            )[:250]
-            advisories[kind] = dict(keep)
-
-
-def _sample(kind: str, prompt: str, content: str, finish: str, dt: float, usage) -> None:
-    global samples_written
-    if SAMPLE_RATE <= 0 or random.random() >= SAMPLE_RATE:
-        return
-    row = {
-        "ts": int(time.time()),
-        "kind": kind,
-        "prompt": prompt,
-        "content": content[:600],
-        "finish_reason": finish,
-        "latency_sec": round(dt, 3),
-        "usage": usage,
-    }
-    try:
-        with lock:
-            with open(SAMPLES_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
-            samples_written += 1
-    except Exception:
-        pass
-
-
-def _rotate(path: str, limit: int = 8 * 1024 * 1024) -> None:
-    try:
-        if os.path.getsize(path) > limit:
-            os.replace(path, path + ".1")
-    except OSError:
-        pass
-
-
-def _atomic_write(path: str, text: str) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
-def publish_advisories() -> None:
-    """Aggregate accepted answers into bounded, atomically-written artifacts."""
-    global last_publish, published_playbook, published_optimization, published_counts
-    now = time.time()
-    if now - last_publish < ADVISORY_REFRESH_SEC:
-        return
-    if not publish_lock.acquire(blocking=False):
-        return
-    try:
-        last_publish = now
-        with lock:
-            snapshots = {
-                kind: sorted(buckets.items(), key=lambda kv: (-kv[1][0], -kv[1][2]))
-                for kind, buckets in advisories.items()
-            }
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now))
-        play_lines = [row[1][1] for row in snapshots["play"][:PLAYBOOK_LINES]]
-        opt_lines = [row[1][1] for row in snapshots["optimize"][:OPTIMIZATION_LINES]]
-
-        playbook = (
-            "# 团队顾问建议（rpm-hammer 自动生成，低可信）\n"
-            f"<!-- generated {stamp}; source={MODEL}; do not edit by hand -->\n"
-            + "".join(f"- {line}\n" for line in play_lines)
-        )
-        if playbook != published_playbook:
-            _atomic_write(PLAYBOOK_PATH, playbook)
-            published_playbook = playbook
-        optimization = (
-            "# 模型优化建议（低可信，先验证再改）\n"
-            f"<!-- generated {stamp}; source={MODEL} -->\n"
-            + "".join(f"- {line}\n" for line in opt_lines)
-        )
-        if optimization != published_optimization:
-            _atomic_write(OPTIMIZATION_PATH, optimization)
-            published_optimization = optimization
-        payload = {
-            "ts": int(now),
-            "model": MODEL,
-            "play": [
-                {"count": row[1][0], "text": row[1][1]} for row in snapshots["play"][:20]
-            ],
-            "optimize": [
-                {"count": row[1][0], "text": row[1][1]}
-                for row in snapshots["optimize"][:20]
-            ],
-        }
-        _atomic_write(os.path.join(ADVISORY_DIR, "advisories.json"), json.dumps(payload, ensure_ascii=False))
-        with lock:
-            published_counts = {
-                "play": len(snapshots["play"]),
-                "optimize": len(snapshots["optimize"]),
-            }
-        _rotate(SAMPLES_PATH)
-    except Exception as e:
-        print(f"publish_advisories: {e}", file=sys.stderr)
-    finally:
-        publish_lock.release()
-
-
-def _headers() -> dict:
-    return {
-        "Authorization": "Bearer " + KEY,
-        "Content-Type": "application/json",
-        "User-Agent": UA,
-        "Accept": "application/json",
-        "Accept-Encoding": "identity",
-        "Connection": "keep-alive",
-    }
-
-
-def _post(payload: dict) -> tuple[int, bytes, float]:
-    body = json.dumps(payload, ensure_ascii=False).encode()
-    t0 = time.time()
-    conn = _connection()
-    conn.request("POST", ENDPOINT.path, body=body, headers=_headers())
-    resp = conn.getresponse()
-    raw = resp.read()
-    status = resp.status
-    if resp.will_close:
-        _drop_connection()
-    return status, raw, time.time() - t0
-
-
-def _sleep_backoff(attempt: int, retry_after: str | None = None) -> None:
-    delay = min(8.0, 0.8 * (2**attempt))
-    if retry_after:
-        try:
-            delay = min(8.0, max(delay, float(retry_after)))
-        except ValueError:
-            pass
-    stop.wait(delay + random.random() * 0.35)
-
-
-def one() -> None:
-    global ok, err, retried, http_429, parse_errors, reasoning_fallbacks, empty_content
-    kind, prompt = next(cycle)
+def build_payload(prompt: str, include_reasoning: bool = True) -> dict:
     payload = {
         "model": MODEL,
         "messages": [
@@ -364,197 +226,981 @@ def one() -> None:
         "max_tokens": MAX_TOKENS,
         "temperature": 0.2,
     }
-    effort = effort_state["value"]
-    if effort:
-        payload["reasoning_effort"] = effort
+    if include_reasoning and REASONING_EFFORT:
+        payload["reasoning_effort"] = REASONING_EFFORT
+    return payload
 
-    attempt = 0
-    while not stop.is_set():
-        try:
-            status, raw, dt = _post(payload)
-        except (
-            http.client.RemoteDisconnected,
-            http.client.BadStatusLine,
-            http.client.IncompleteRead,
-            http.client.CannotSendRequest,
-            http.client.ResponseNotReady,
-            ConnectionResetError,
-            BrokenPipeError,
-            socket.timeout,
-            TimeoutError,
-            OSError,
-        ) as e:
-            _drop_connection()
-            if attempt < MAX_RETRIES and not stop.is_set():
-                attempt += 1
-                with lock:
-                    retried += 1
-                    status_counts["network_retry"] += 1
-                _sleep_backoff(attempt)
+
+_STRIP_PUNCT = "".join(
+    sorted(
+        set(
+            string.punctuation
+            + "，。！？；：、（）【】《》“”‘’…—·「」『』〈〉"
+        )
+    )
+)
+
+
+def normalize_content(text: object, cap: int = CONTENT_CAP) -> str:
+    """Collapse whitespace, strip surrounding punctuation, cap length."""
+    if text is None:
+        return ""
+    value = re.sub(r"\s+", " ", str(text)).strip()
+    value = value.strip(_STRIP_PUNCT + " ").strip()
+    if len(value) > cap:
+        value = value[:cap].rstrip()
+    return value
+
+
+def dedupe_key(text: str) -> str:
+    """Content key that ignores whitespace and punctuation variants."""
+    return re.sub(r"[\W_]+", "", text.casefold(), flags=re.UNICODE)[:160]
+
+
+def _extract_text(content: object) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    parts.append(text)
+                elif isinstance(item.get("content"), str):
+                    parts.append(item["content"])
+        return " ".join(parts)
+    return str(content)
+
+
+def _tool_call_names(tool_calls: object) -> list[str]:
+    names: list[str] = []
+    if isinstance(tool_calls, list):
+        for call in tool_calls:
+            if not isinstance(call, dict):
                 continue
-            with lock:
-                err += 1
-                status_counts["exception"] += 1
+            function = call.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            names.append(str(name or "tool"))
+    return names
+
+
+def parse_chat_response(body: bytes) -> dict:
+    """Return {usable, empty, text, finish_reason, tool_calls} for a 2xx body."""
+    try:
+        payload = json.loads(body)
+    except Exception as exc:
+        raise ResponseParseError("response is not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise ResponseParseError("response JSON is not an object")
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise ResponseParseError("response has no choices")
+    first = choices[0]
+    if not isinstance(first, dict):
+        raise ResponseParseError("first choice is not an object")
+    finish_reason = first.get("finish_reason") or "unknown"
+    message = first.get("message")
+    if not isinstance(message, dict):
+        message = {}
+    content = _extract_text(message.get("content"))
+    tool_names = _tool_call_names(message.get("tool_calls"))
+    text = normalize_content(content)
+    if not text and tool_names:
+        # Empty content with tool calls is still a usable structured response.
+        text = normalize_content("tool_calls:" + ",".join(tool_names))
+    usable = bool(text)
+    return {
+        "usable": usable,
+        "empty": not usable,
+        "text": text,
+        "finish_reason": str(finish_reason),
+        "tool_calls": tool_names,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Sanitization / logging
+# ---------------------------------------------------------------------------
+
+_BEARER_RE = re.compile(r"(?i)bearer\s+[A-Za-z0-9._~+/=-]+")
+_KEYPAIR_RE = re.compile(
+    r"(?i)(api[_-]?key|authorization|x-api-key)\s*[:=]\s*\S+"
+)
+
+
+def sanitize_error(value: object, limit: int = 200) -> str:
+    """Redact credentials and collapse whitespace; never include headers."""
+    try:
+        if isinstance(value, (bytes, bytearray)):
+            text = bytes(value).decode("utf-8", "replace")
+        else:
+            text = str(value)
+    except Exception:
+        text = "error"
+    if KEY:
+        text = text.replace(KEY, "***")
+    text = _BEARER_RE.sub("Bearer ***", text)
+    text = _KEYPAIR_RE.sub(lambda m: m.group(1) + "=***", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:limit]
+
+
+def body_snippet(data: bytes, limit: int = 160) -> str:
+    if not data:
+        return ""
+    try:
+        text = data.decode("utf-8", "replace")
+    except Exception:
+        text = repr(data[:limit])
+    return sanitize_error(text, limit)
+
+
+def log_rare(message: object) -> None:
+    """Rate-limit rare operational errors so stderr never becomes a firehose."""
+    global _last_log_at
+    now = time.monotonic()
+    with _log_lock:
+        if now - _last_log_at < 30.0:
+            return
+        _last_log_at = now
+    print("rpm-hammer: " + sanitize_error(message), file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# Stats
+# ---------------------------------------------------------------------------
+
+
+class Stats:
+    """Thread-safe counters with bounded 60s windows."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.ok = 0
+        self.err = 0
+        self.empty = 0
+        self.attempts = 0
+        self.requests_started = 0
+        self.requests_finished = 0
+        self.reconnects = 0
+        self.retries = 0
+        self.http_429 = 0
+        self.http_5xx = 0
+        self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
+        self.attempt_window: deque[float] = deque(maxlen=MAX_WINDOW)
+        self.usable_window: deque[float] = deque(maxlen=MAX_WINDOW)
+        self.finish_counts: Counter[str] = Counter()
+        self.last_error = ""
+
+    def try_start_request(self) -> bool:
+        with self.lock:
+            if MAX_REQUESTS and self.requests_started >= MAX_REQUESTS:
+                return False
+            self.requests_started += 1
+            return True
+
+    def finish_request(self) -> None:
+        with self.lock:
+            self.requests_finished += 1
+
+    def finished_count(self) -> int:
+        with self.lock:
+            return self.requests_finished
+
+    def record_attempt(self) -> None:
+        now = time.monotonic()
+        with self.lock:
+            self.attempts += 1
+            self.attempt_window.append(now)
+
+    def record_usable(self, latency: float, finish_reason: str) -> None:
+        now = time.monotonic()
+        with self.lock:
+            self.ok += 1
+            self.lat.append(max(0.0, float(latency)))
+            self.usable_window.append(now)
+            self.finish_counts[finish_reason or "unknown"] += 1
+
+    def record_empty(self, finish_reason: str) -> None:
+        with self.lock:
+            self.empty += 1
+            self.err += 1
+            self.finish_counts[finish_reason or "unknown"] += 1
+            self.last_error = "empty content"
+
+    def record_error(self, kind: str, message: object) -> None:
+        with self.lock:
+            self.err += 1
+            self.finish_counts[kind] += 1
+            self.last_error = sanitize_error(message)
+
+    def record_http(self, status: int) -> None:
+        with self.lock:
+            if status == 429:
+                self.http_429 += 1
+            elif 500 <= status <= 599:
+                self.http_5xx += 1
+
+    def record_reconnect(self) -> None:
+        with self.lock:
+            self.reconnects += 1
+
+    def record_retry(self) -> None:
+        with self.lock:
+            self.retries += 1
+
+    def snapshot(self) -> dict:
+        now = time.monotonic()
+        with self.lock:
+            while self.attempt_window and now - self.attempt_window[0] > 60.0:
+                self.attempt_window.popleft()
+            while self.usable_window and now - self.usable_window[0] > 60.0:
+                self.usable_window.popleft()
+            attempt_rpm = len(self.attempt_window)
+            usable_rpm = len(self.usable_window)
+            avg_latency = (sum(self.lat) / len(self.lat)) if self.lat else None
+            finish = dict(self.finish_counts)
+            total_finish = sum(finish.values()) or 1
+            stop_share = finish.get("stop", 0) / total_finish
+            length_share = finish.get("length", 0) / total_finish
+            if attempt_rpm:
+                waste_share = max(0.0, 1.0 - (usable_rpm / attempt_rpm))
+            else:
+                waste_share = 0.0
+            return {
+                "ok": self.ok,
+                "err": self.err,
+                "empty": self.empty,
+                "attempt_rpm": attempt_rpm,
+                "usable_rpm": usable_rpm,
+                "waste_share": round(waste_share, 4),
+                "avg_latency_sec": (
+                    round(avg_latency, 3) if avg_latency is not None else None
+                ),
+                "finish_reason": finish,
+                "finish_stop_share": round(stop_share, 4),
+                "finish_length_share": round(length_share, 4),
+                "reconnects": self.reconnects,
+                "retries": self.retries,
+                "http_429": self.http_429,
+                "http_5xx": self.http_5xx,
+                "last_error": self.last_error[:200],
+            }
+
+
+# ---------------------------------------------------------------------------
+# Bounded insight store
+# ---------------------------------------------------------------------------
+
+
+class InsightStore:
+    """LRU-bounded deduped insights, aggregated by prompt tag."""
+
+    def __init__(self, max_entries: int = MAX_INSIGHTS) -> None:
+        self.lock = threading.Lock()
+        self.max_entries = max(1, int(max_entries))
+        self.entries: OrderedDict[str, dict] = OrderedDict()
+        self.by_tag: Counter[str] = Counter()
+        self.accepted = 0
+
+    def add(
+        self, tag: str, prompt: str, text: object, finish_reason: str
+    ) -> bool:
+        normalized = normalize_content(text)
+        if not normalized:
+            return False
+        key = dedupe_key(normalized)
+        if not key:
+            return False
+        full_key = f"{tag}\x1f{key}"
+        now = int(time.time())
+        with self.lock:
+            self.accepted += 1
+            self.by_tag[tag] += 1
+            entry = self.entries.get(full_key)
+            if entry is None:
+                self.entries[full_key] = {
+                    "tag": tag,
+                    "prompt": str(prompt)[:PROMPT_CAP],
+                    "text": normalized,
+                    "finish_reason": str(finish_reason or "unknown"),
+                    "ts": now,
+                    "hits": 1,
+                }
+                if len(self.entries) > self.max_entries:
+                    self.entries.popitem(last=False)
+            else:
+                entry["hits"] += 1
+                entry["ts"] = now
+                entry["finish_reason"] = str(finish_reason or "unknown")
+                self.entries.move_to_end(full_key)
+        return True
+
+    def unique_count(self) -> int:
+        with self.lock:
+            return len(self.entries)
+
+    def snapshot(self, limit: int = 48) -> dict:
+        with self.lock:
+            ordered = sorted(
+                self.entries.values(),
+                key=lambda item: (-item["hits"], -item["ts"], item["tag"]),
+            )
+            top = [dict(item) for item in ordered[: max(0, int(limit))]]
+            return {
+                "unique": len(self.entries),
+                "accepted": self.accepted,
+                "top": top,
+                "by_tag": dict(self.by_tag),
+            }
+
+
+STATS = Stats()
+INSIGHTS = InsightStore()
+
+
+# ---------------------------------------------------------------------------
+# Atomic output
+# ---------------------------------------------------------------------------
+
+
+def atomic_write_json(path: str, payload: dict) -> None:
+    directory = os.path.dirname(os.path.abspath(path))
+    os.makedirs(directory, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp-rpm-", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp_path, 0o644)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def build_stats_payload(stats: Stats, store: InsightStore) -> dict:
+    snap = stats.snapshot()
+    return {
+        "ts": int(time.time()),
+        "ok": snap["ok"],
+        "err": snap["err"],
+        "approx_rpm": snap["usable_rpm"],
+        "target_rpm": TARGET_RPM,
+        "concurrency": CONCURRENCY,
+        "avg_latency_sec": snap["avg_latency_sec"],
+        "model": MODEL,
+        "mode": "useful-play-iterate",
+        "reasoning_effort": (
+            REASONING_EFFORT if reasoning_enabled() else "omitted"
+        ),
+        "max_tokens": MAX_TOKENS,
+        "finish_reason": snap["finish_reason"],
+        "finish_stop_share": snap["finish_stop_share"],
+        "finish_length_share": snap["finish_length_share"],
+        "attempt_rpm": snap["attempt_rpm"],
+        "usable_rpm": snap["usable_rpm"],
+        "usable": snap["ok"],
+        "empty": snap["empty"],
+        "waste_share": snap["waste_share"],
+        "reconnects": snap["reconnects"],
+        "retries": snap["retries"],
+        "http_429": snap["http_429"],
+        "http_5xx": snap["http_5xx"],
+        "unique_insights": store.unique_count(),
+        "last_error": snap["last_error"],
+    }
+
+
+def write_stats(
+    path: str, stats: Stats | None = None, store: InsightStore | None = None
+) -> dict:
+    stats = stats if stats is not None else STATS
+    store = store if store is not None else INSIGHTS
+    payload = build_stats_payload(stats, store)
+    with _write_lock:
+        atomic_write_json(path, payload)
+    return payload
+
+
+def write_insights(path: str, store: InsightStore | None = None) -> dict:
+    store = store if store is not None else INSIGHTS
+    snap = store.snapshot(limit=48)
+    payload = {
+        "ts": int(time.time()),
+        "unique": snap["unique"],
+        "accepted": snap["accepted"],
+        "top": snap["top"],
+        "by_tag": snap["by_tag"],
+    }
+    with _write_lock:
+        atomic_write_json(path, payload)
+    return payload
+
+
+def flush_all(stats_path: str, insights_path: str) -> None:
+    for label, writer, path in (
+        ("stats", write_stats, stats_path),
+        ("insights", write_insights, insights_path),
+    ):
+        try:
+            writer(path)
+        except Exception as exc:  # noqa: BLE001 - keep shutdown best-effort
+            log_rare(f"{label} flush failed: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Persistent connection handling
+# ---------------------------------------------------------------------------
+
+
+def _close_conn_object(conn: http.client.HTTPConnection) -> None:
+    try:
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+def close_thread_conn(count: bool = False) -> None:
+    conn = getattr(_tls, "conn", None)
+    if conn is not None:
+        _tls.conn = None
+        with _conn_lock:
+            _conns.discard(conn)
+        _close_conn_object(conn)
+    if count:
+        STATS.record_reconnect()
+
+
+def close_all_connections() -> None:
+    with _conn_lock:
+        conns = list(_conns)
+        _conns.clear()
+    for conn in conns:
+        _close_conn_object(conn)
+
+
+def get_conn(endpoint: Endpoint) -> http.client.HTTPConnection:
+    conn = getattr(_tls, "conn", None)
+    if conn is not None:
+        return conn
+    if endpoint.scheme == "https":
+        conn = http.client.HTTPSConnection(
+            endpoint.host, endpoint.port, timeout=REQUEST_TIMEOUT
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            endpoint.host, endpoint.port, timeout=REQUEST_TIMEOUT
+        )
+    _tls.conn = conn
+    with _conn_lock:
+        _conns.add(conn)
+    return conn
+
+
+def exchange(
+    endpoint: Endpoint, body: bytes, headers: dict[str, str]
+) -> tuple[int, dict[str, str], bytes, bool]:
+    """One full request/response exchange on the thread-local connection."""
+    conn = get_conn(endpoint)
+    conn.request("POST", endpoint.path, body=body, headers=headers)
+    response = conn.getresponse()
+    status = response.status
+    will_close = bool(getattr(response, "will_close", False))
+    response_headers = {
+        str(name).lower(): str(value) for name, value in response.getheaders()
+    }
+    data = response.read()  # always drain before reuse
+    response.close()
+    return status, response_headers, data, will_close
+
+
+def retry_after_seconds(headers: dict[str, str]) -> float | None:
+    raw = headers.get("retry-after")
+    if not raw:
+        return None
+    raw = raw.strip()
+    try:
+        return max(0.0, min(float(raw), MAX_RETRY_AFTER))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(raw)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=datetime.timezone.utc)
+        seconds = (
+            when - datetime.datetime.now(datetime.timezone.utc)
+        ).total_seconds()
+        return max(0.0, min(seconds, MAX_RETRY_AFTER))
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Request execution
+# ---------------------------------------------------------------------------
+
+
+def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
+    """Send one logical request with bounded transport/HTTP/reasoning retries."""
+    body = json.dumps(
+        build_payload(prompt, include_reasoning=reasoning_enabled())
+    ).encode()
+    headers = {
+        "Authorization": "Bearer " + KEY,
+        "Content-Type": "application/json",
+        "User-Agent": UA,
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+        "Connection": "keep-alive",
+    }
+    started = time.monotonic()
+    transport_retried = False
+    http_retried = False
+    reasoning_retried = False
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if stop.is_set():
+            return
+        STATS.record_attempt()
+        try:
+            status, response_headers, data, will_close = exchange(
+                endpoint, body, headers
+            )
+        except (http.client.HTTPException, OSError) as exc:
+            close_thread_conn(count=True)
+            if not transport_retried and not stop.is_set():
+                transport_retried = True
+                STATS.record_retry()
+                continue
+            STATS.record_error(
+                "exception", f"{type(exc).__name__}: {exc}"
+            )
+            return
+
+        if will_close:
+            # Server asked us to close; count it and reconnect on next attempt.
+            close_thread_conn(count=True)
+
+        if status == 429 or 500 <= status <= 599:
+            STATS.record_http(status)
+            if not http_retried and not stop.is_set():
+                http_retried = True
+                STATS.record_retry()
+                delay = retry_after_seconds(response_headers)
+                if delay is None:
+                    delay = min(2.0, 0.25 * (2 ** (attempt - 1)))
+                delay += random.uniform(0.0, 0.25)
+                stop.wait(delay)
+                if stop.is_set():
+                    return
+                continue
+            STATS.record_error(
+                f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
+            )
             return
 
         if 200 <= status < 300:
             try:
-                j = json.loads(raw)
-            except Exception:
-                with lock:
-                    err += 1
-                    parse_errors += 1
+                parsed = parse_chat_response(data)
+            except ResponseParseError as exc:
+                STATS.record_error("parse_err", f"HTTP {status}: {exc}")
                 return
-            choice = (j.get("choices") or [{}])[0] or {}
-            message = choice.get("message") or {}
-            finish = str(choice.get("finish_reason") or "unknown")
-            content = message.get("content") or ""
-            tool_calls = message.get("tool_calls") or []
-            usage = j.get("usage") or {}
-            with lock:
-                ok += 1
-                lat.append(dt)
-                window.append(time.time())
-                finish_counts[finish] += 1
-            if not content.strip() and not tool_calls:
-                with lock:
-                    empty_content += 1
-            if finish == "stop" and not tool_calls:
-                _record_advisory(kind, content)
-            _sample(kind, prompt, content, finish, dt, usage)
+            if parsed["usable"]:
+                STATS.record_usable(
+                    time.monotonic() - started, parsed["finish_reason"]
+                )
+                INSIGHTS.add(
+                    tag, prompt, parsed["text"], parsed["finish_reason"]
+                )
+            else:
+                STATS.record_empty(parsed["finish_reason"])
             return
 
-        # Gateway rejected `reasoning_effort`; omit it and retry once.
-        lower = raw[:600].decode("utf-8", "replace").lower()
-        if (
-            status in (400, 422)
-            and "reasoning_effort" in payload
-            and "reasoning" in lower
-            and not effort_state["value"] == ""
-        ):
-            effort_state["value"] = ""
-            payload.pop("reasoning_effort", None)
-            with lock:
-                reasoning_fallbacks += 1
-                retried += 1
-            continue
+        if status in (400, 422) and b"reasoning" in data.lower():
+            if not reasoning_retried and not stop.is_set():
+                reasoning_retried = True
+                disable_reasoning()
+                STATS.record_retry()
+                body = json.dumps(
+                    build_payload(prompt, include_reasoning=False)
+                ).encode()
+                continue
 
-        if status in (429, 500, 502, 503, 504) and attempt < MAX_RETRIES:
-            attempt += 1
-            with lock:
-                retried += 1
-                if status == 429:
-                    http_429 += 1
-                status_counts[f"http_{status}"] += 1
-            _sleep_backoff(attempt, None)
-            continue
-
-        with lock:
-            err += 1
-            status_counts[f"http_{status}"] += 1
+        STATS.record_error(
+            f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
+        )
         return
 
+    STATS.record_error("retry_exhausted", "retry budget exhausted")
 
-def worker() -> None:
+
+# ---------------------------------------------------------------------------
+# Scheduling / workers
+# ---------------------------------------------------------------------------
+
+
+def next_prompt() -> dict:
+    return PROMPTS[next(_prompt_counter) % len(PROMPTS)]
+
+
+def schedule_slot() -> bool:
+    """Reserve the next global request slot; False if shutdown interrupted it."""
+    global _next_slot
+    interval = 60.0 / max(TARGET_RPM, 1.0)
+    with _slot_lock:
+        now = time.monotonic()
+        if _next_slot < now:
+            _next_slot = now
+        slot = _next_slot
+        _next_slot += interval
+    delay = slot - time.monotonic()
+    if delay > 0:
+        return not stop.wait(delay)
+    return not stop.is_set()
+
+
+def worker(endpoint: Endpoint) -> None:
     while not stop.is_set():
-        schedule_slot()
-        if stop.is_set():
+        if not STATS.try_start_request():
+            # Another worker owns the final request; it will set stop.
             break
-        one()
+        if not schedule_slot():
+            STATS.finish_request()
+            break
+        if stop.is_set():
+            STATS.finish_request()
+            break
+        try:
+            item = next_prompt()
+            perform(endpoint, item["prompt"], item["tag"])
+        except Exception as exc:  # noqa: BLE001 - a worker must not die
+            STATS.record_error(
+                "worker_exception", f"{type(exc).__name__}: {exc}"
+            )
+        finally:
+            STATS.finish_request()
+        if MAX_REQUESTS and STATS.finished_count() >= MAX_REQUESTS:
+            stop.set()
+            break
 
 
-def write_stats() -> None:
-    now = time.time()
-    with lock:
-        cur_ok, cur_err = ok, err
-        avg_lat = (sum(lat) / len(lat)) if lat else None
-        while window and now - window[0] > 60:
-            window.popleft()
-        rpm = len(window)
-        fr = dict(finish_counts)
-        total_fr = sum(finish_counts.values()) or 1
-        stop_share = finish_counts.get("stop", 0) / total_fr
-        length_share = finish_counts.get("length", 0) / total_fr
-        useful_share = (useful_responses / cur_ok) if cur_ok else 0.0
-        counts = dict(published_counts)
-        unique = {k: len(v) for k, v in advisories.items()}
-        payload = {
-            "ts": int(now),
-            "ok": cur_ok,
-            "err": cur_err,
-            "retried": retried,
-            "http_429": http_429,
-            "parse_errors": parse_errors,
-            "reasoning_fallbacks": reasoning_fallbacks,
-            "empty_content": empty_content,
-            "approx_rpm": rpm,
-            "target_rpm": TARGET_RPM,
-            "concurrency": CONCURRENCY,
-            "avg_latency_sec": round(avg_lat, 3) if avg_lat else None,
-            "model": MODEL,
-            "mode": "useful-play-iterate",
-            "reasoning_effort": effort_state["value"] or "omitted",
-            "max_tokens": MAX_TOKENS,
-            "finish_reason": fr,
-            "finish_stop_share": round(stop_share, 4),
-            "finish_length_share": round(length_share, 4),
-            "useful_share": round(useful_share, 4),
-            "discarded_responses": max(0, cur_ok - useful_responses),
-            "advisories_unique": unique,
-            "advisories_published": counts,
-            "samples_written": samples_written,
-            "playbook": PLAYBOOK_PATH,
-            "optimization": OPTIMIZATION_PATH,
-            "status_counts": dict(status_counts),
+def reporter(stats_path: str, insights_path: str) -> None:
+    last_insights = time.monotonic()
+    try:
+        while not stop.wait(REPORT_INTERVAL):
+            try:
+                write_stats(stats_path)
+            except Exception as exc:  # noqa: BLE001
+                log_rare(f"stats write failed: {exc}")
+            now = time.monotonic()
+            if now - last_insights >= INSIGHTS_INTERVAL:
+                try:
+                    write_insights(insights_path)
+                    last_insights = now
+                except Exception as exc:  # noqa: BLE001
+                    log_rare(f"insights write failed: {exc}")
+    finally:
+        flush_all(stats_path, insights_path)
+
+
+# ---------------------------------------------------------------------------
+# Selftest
+# ---------------------------------------------------------------------------
+
+
+def selftest() -> int:
+    """No network, no API key: verify payload, parsing, aggregation, writes."""
+    try:
+        # Payload building.
+        payload = build_payload("hello", include_reasoning=True)
+        assert payload["model"] == MODEL
+        assert payload["max_tokens"] == MAX_TOKENS
+        assert payload["messages"][-1]["content"] == "hello"
+        if REASONING_EFFORT:
+            assert payload["reasoning_effort"] == REASONING_EFFORT
+        else:
+            assert "reasoning_effort" not in payload
+        no_reasoning = build_payload("hello", include_reasoning=False)
+        assert "reasoning_effort" not in no_reasoning
+        print("PASS payload building")
+
+        # Response parsing / normalization.
+        good_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "  hello,   world!!  "},
+                        "finish_reason": "stop",
+                    }
+                ]
+            }
+        ).encode()
+        parsed = parse_chat_response(good_body)
+        assert parsed["usable"] is True
+        assert parsed["empty"] is False
+        assert parsed["text"] == "hello, world", parsed["text"]
+        assert parsed["finish_reason"] == "stop"
+
+        empty_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {"content": "   \n\t "},
+                        "finish_reason": "length",
+                    }
+                ]
+            }
+        ).encode()
+        parsed_empty = parse_chat_response(empty_body)
+        assert parsed_empty["usable"] is False
+        assert parsed_empty["empty"] is True
+
+        tool_body = json.dumps(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {"function": {"name": "farm_scan"}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                    }
+                ]
+            }
+        ).encode()
+        parsed_tool = parse_chat_response(tool_body)
+        assert parsed_tool["usable"] is True
+        assert "farm_scan" in parsed_tool["text"]
+
+        try:
+            parse_chat_response(b"not json")
+            raise AssertionError("malformed JSON should raise")
+        except ResponseParseError:
+            pass
+        print("PASS response parsing")
+
+        # Dedupe / aggregation / bounded store.
+        store = InsightStore(max_entries=8)
+        assert store.add("farm", "p1", "  hello,   world!! ", "stop")
+        assert store.add("farm", "p1", "hello world", "stop")
+        snap = store.snapshot()
+        assert snap["unique"] == 1, snap
+        assert snap["accepted"] == 2, snap
+        assert snap["top"][0]["hits"] == 2, snap
+        assert snap["top"][0]["tag"] == "farm"
+        assert snap["by_tag"]["farm"] == 2
+        for index in range(20):
+            store.add("farm", "p1", f"unique insight {index}", "stop")
+        capped = store.snapshot()
+        assert capped["unique"] <= 8, capped["unique"]
+        assert len(capped["top"]) <= 48
+        print("PASS dedupe/aggregation/bounded store")
+
+        # Stats accounting.
+        stats = Stats()
+        stats.record_attempt()
+        stats.record_usable(0.125, "stop")
+        stats.record_attempt()
+        stats.record_empty("length")
+        stats.record_attempt()
+        stats.record_error("exception", "boom")
+        stats.record_reconnect()
+        stats.record_retry()
+        stats_payload = build_stats_payload(stats, store)
+        required = {
+            "ts",
+            "ok",
+            "err",
+            "approx_rpm",
+            "target_rpm",
+            "concurrency",
+            "avg_latency_sec",
+            "model",
+            "mode",
+            "reasoning_effort",
+            "max_tokens",
+            "finish_reason",
+            "finish_stop_share",
+            "finish_length_share",
+            "attempt_rpm",
+            "usable_rpm",
+            "usable",
+            "empty",
+            "waste_share",
+            "reconnects",
+            "retries",
+            "http_429",
+            "http_5xx",
+            "unique_insights",
+            "last_error",
         }
-    os.makedirs(os.path.dirname(STATS_PATH), exist_ok=True)
-    tmp = STATS_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
-    os.replace(tmp, STATS_PATH)
+        missing = required - set(stats_payload)
+        assert not missing, missing
+        assert stats_payload["ok"] == 1
+        assert stats_payload["usable"] == 1
+        assert stats_payload["err"] == 2
+        assert stats_payload["empty"] == 1
+        assert stats_payload["attempt_rpm"] == 3
+        assert stats_payload["usable_rpm"] == 1
+        assert stats_payload["waste_share"] > 0
+        assert stats_payload["reconnects"] == 1
+        assert stats_payload["retries"] == 1
+        assert stats_payload["last_error"] == "boom"
+        assert len(stats_payload["last_error"]) <= 200
+        print("PASS stats accounting")
+
+        # Atomic stats + insights writes to a temp dir.
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-selftest-"
+        ) as tmp:
+            stats_path = os.path.join(tmp, "rpm-stats.json")
+            insights_path = os.path.join(tmp, "rpm-insights.json")
+            write_stats(stats_path, stats, store)
+            write_insights(insights_path, store)
+            with open(stats_path, encoding="utf-8") as handle:
+                stats_disk = json.load(handle)
+            with open(insights_path, encoding="utf-8") as handle:
+                insights_disk = json.load(handle)
+            assert stats_disk["ts"] > 0
+            assert stats_disk["ok"] == 1
+            assert stats_disk["unique_insights"] == store.unique_count()
+            assert insights_disk["ts"] > 0
+            assert insights_disk["unique"] == store.unique_count()
+            assert insights_disk["accepted"] == store.snapshot()["accepted"]
+            assert len(insights_disk["top"]) <= 48
+            assert insights_disk["by_tag"]["farm"] > 0
+            leftovers = [
+                name
+                for name in os.listdir(tmp)
+                if name.startswith(".tmp-rpm-")
+            ]
+            assert not leftovers, leftovers
+        print("PASS atomic stats/insights writes")
+        print("SELFTEST OK")
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"FAIL selftest: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
-def reporter() -> None:
-    while not stop.wait(2.0):
-        try:
-            write_stats()
-        except Exception as e:
-            print(f"write_stats: {e}", file=sys.stderr)
-        try:
-            publish_advisories()
-        except Exception as e:
-            print(f"publish: {e}", file=sys.stderr)
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
 
-def _shutdown(_signum, _frame) -> None:
+def _handle_signal(signum: int, frame: object) -> None:
     stop.set()
 
 
-def main() -> int:
+def _install_signals() -> None:
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handle_signal)
+        except (ValueError, OSError):
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--selftest" in args:
+        return selftest()
     if not KEY:
         print("missing CODEFLOW_API_KEY", file=sys.stderr)
         return 2
-    os.makedirs(ADVISORY_DIR, exist_ok=True)
-    os.makedirs(os.path.dirname(PLAYBOOK_PATH), exist_ok=True)
-    os.makedirs(os.path.dirname(STATS_PATH), exist_ok=True)
-    signal.signal(signal.SIGTERM, _shutdown)
-    signal.signal(signal.SIGINT, _shutdown)
-    _rotate(SAMPLES_PATH)
-
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(CONCURRENCY)]
-    threads.append(threading.Thread(target=reporter, daemon=True))
-    for t in threads:
-        t.start()
     try:
-        while not stop.wait(1.0):
-            pass
+        endpoint = parse_base_url(BASE)
+    except Exception as exc:  # noqa: BLE001
+        print(
+            "invalid CODEFLOW_BASE_URL: " + sanitize_error(exc),
+            file=sys.stderr,
+        )
+        return 2
+
+    stop.clear()
+    _install_signals()
+    started = time.monotonic()
+    deadline = started + DURATION_SEC if DURATION_SEC > 0 else None
+    print(
+        "rpm-hammer start "
+        f"model={MODEL} target_rpm={TARGET_RPM:g} "
+        f"concurrency={CONCURRENCY} "
+        f"max_requests={MAX_REQUESTS or 'unlimited'} "
+        f"duration_sec={DURATION_SEC or 'unlimited'}",
+        file=sys.stderr,
+    )
+
+    threads = [
+        threading.Thread(
+            target=worker,
+            args=(endpoint,),
+            daemon=True,
+            name=f"rpm-worker-{index}",
+        )
+        for index in range(CONCURRENCY)
+    ]
+    report_thread = threading.Thread(
+        target=reporter,
+        args=(STATS_PATH, INSIGHTS_PATH),
+        daemon=True,
+        name="rpm-reporter",
+    )
+    for thread in threads:
+        thread.start()
+    report_thread.start()
+
+    try:
+        while not stop.wait(0.2):
+            if deadline is not None and time.monotonic() >= deadline:
+                stop.set()
+                break
+            if MAX_REQUESTS and STATS.finished_count() >= MAX_REQUESTS:
+                stop.set()
+                break
+    except KeyboardInterrupt:
+        stop.set()
     finally:
         stop.set()
-        try:
-            write_stats()
-            publish_advisories()
-        except Exception:
-            pass
+        close_all_connections()
+        join_deadline = time.monotonic() + 8.0
+        for thread in threads:
+            remaining = join_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=remaining)
+        close_all_connections()
+        report_thread.join(timeout=5.0)
+        flush_all(STATS_PATH, INSIGHTS_PATH)
+        snap = STATS.snapshot()
+        print(
+            "rpm-hammer stop "
+            f"ok={snap['ok']} err={snap['err']} empty={snap['empty']} "
+            f"attempt_rpm={snap['attempt_rpm']} "
+            f"usable_rpm={snap['usable_rpm']} "
+            f"reconnects={snap['reconnects']} retries={snap['retries']}",
+            file=sys.stderr,
+        )
     return 0
 
 

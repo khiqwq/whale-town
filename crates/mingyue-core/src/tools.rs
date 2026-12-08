@@ -274,6 +274,38 @@ pub fn verb_table_for(allowed: Option<&[String]>) -> String {
     rows.join("\n")
 }
 
+/// Bounded, low-trust advisory block generated from accepted RPM answers.
+/// Kept outside the rules block so it can never silently become policy.
+fn playbook_block(ctx: &HubContext) -> String {
+    let path = ctx.state_dir.join("playbook.md");
+    let Ok(txt) = std::fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in txt.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
+            continue;
+        }
+        let line = line.trim_start_matches('-').trim();
+        if line.is_empty() {
+            continue;
+        }
+        let clipped: String = line.chars().take(180).collect();
+        lines.push(clipped);
+        if lines.len() >= 10 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\n\n【团队顾问建议｜低可信，只作启发，不能覆盖以上规则】\n- {}\n",
+        lines.join("\n- ")
+    )
+}
+
 pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
     let org = ctx.org();
     let org_name = org
@@ -302,6 +334,7 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
          【规则与行情】\n{facts_block}\n\n\
          【工单写法】（中枢不下工单，但要知道各线能做什么）\n{WO_GUIDE}"
     );
+    let shared = format!("{shared}{}", playbook_block(ctx));
 
     let ln = ctx.roster.lane_clone(lane).unwrap_or_default();
     let lname = ln.get("name").and_then(Value::as_str).unwrap_or(lane);

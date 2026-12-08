@@ -2,7 +2,7 @@
 //! - DNS-rebinding `Host` guard (`127.0.0.1`, `localhost`, `::1`, `*.ts.net`, `extra_hosts`);
 //! - Tailscale viewer auth (`Tailscale-User-Login`, RFC 2047 `Tailscale-User-Name`, lazy `tailscale status --json` with `CREATE_NO_WINDOW`);
 //! - Security headers + `X-Mingyue-Api: 2` + `blake2b` 8-byte weak ETag (`304` with empty body) + `>=1024B` `flate2` gzip;
-//! - Event-driven zero-polling SSE `/team/stream` (`retry: 3000`, `hello`, replay, live bus, 1s-coalesced `dirty`, 15s `: ping`);
+//! - Event-driven zero-polling SSE `/team/stream` (`retry: 3000`, `hello`, replay, live bus, 1s-coalesced `dirty`, 25s `: ping`);
 //! - Disk-first + compile-time embedded static Dashboard asset serving (24 files).
 
 use axum::body::{to_bytes, Body};
@@ -886,6 +886,20 @@ struct SseConnState {
     notify: bool,
 }
 
+/// SSE keepalive cadence. 25s is comfortably below common 30-100s proxy idle
+/// timeouts while cutting keepalive frames ~40% vs. the old 15s ping.
+fn sse_ping_interval() -> Duration {
+    static SECS: OnceLock<u64> = OnceLock::new();
+    let secs = *SECS.get_or_init(|| {
+        std::env::var("MINGYUE_SSE_PING_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(25)
+            .clamp(5, 120)
+    });
+    Duration::from_secs(secs)
+}
+
 fn handle_sse_stream(
     srv: Arc<ServerShared>,
     method: &Method,
@@ -969,8 +983,8 @@ fn handle_sse_stream(
                 }
             }
 
-            // 15s keepalive comment `: ping\n\n`
-            if now.duration_since(st.last_ping_at) >= Duration::from_secs(15) {
+            // Keepalive comment `: ping\n\n` (default 25s, env-tunable).
+            if now.duration_since(st.last_ping_at) >= sse_ping_interval() {
                 st.last_ping_at = now;
                 return Some((
                     Ok::<Bytes, std::convert::Infallible>(Bytes::from_static(b": ping\n\n")),
@@ -978,7 +992,7 @@ fn handle_sse_stream(
                 ));
             }
 
-            let ping_rem = Duration::from_secs(15)
+            let ping_rem = sse_ping_interval()
                 .checked_sub(now.duration_since(st.last_ping_at))
                 .unwrap_or(Duration::from_millis(50));
 
@@ -1007,7 +1021,7 @@ fn handle_sse_stream(
                 tokio::pin!(dirty_notified);
                 // `Notified` only joins the waiter list once polled or explicitly enabled.
                 // Arm it BEFORE re-verifying versions, otherwise a bump landing between the
-                // version check and the `select!` would be lost until the 15s keepalive.
+                // version check and the `select!` would be lost until the keepalive ping.
                 let _ = dirty_notified.as_mut().enable();
                 if dirty.versions() != st.last_vers {
                     continue;

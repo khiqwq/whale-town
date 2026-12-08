@@ -7,7 +7,7 @@
 
 use crate::config::{default_magpie_file, read_magpie, MagpieOverlay};
 use crate::context::HubContext;
-use crate::llm::{normalize_effort, LlmClient, LlmUsage, EFFORT_NONE};
+use crate::llm::{normalize_effort, LlmClient, LlmUsage};
 use crate::magpie::{magpie_slug, model_options, sync_magpie_settings};
 use crate::memory::{fold_old_tool_results, tool_text, TOOL_RESULT_MAX, TURN_BUDGET};
 use crate::tools::{render_context, system_prompt_for, ToolRegistry};
