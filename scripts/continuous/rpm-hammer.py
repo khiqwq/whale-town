@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Parallel CodeFlow chat/completions for real mingyue play + code iteration (no ping/pong)."""
+"""Parallel CodeFlow chat/completions: useful play+iterate, no reasoning burn, prefer finish_reason=stop."""
 from __future__ import annotations
 import json, os, sys, time, threading, urllib.request, itertools, random
-from collections import deque
+from collections import deque, Counter
 
 BASE = os.environ.get("CODEFLOW_BASE_URL", "https://codeflow.sh/v1").rstrip("/")
 MODEL = os.environ.get("CODEFLOW_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
@@ -10,28 +10,28 @@ KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or 
 CONCURRENCY = int(os.environ.get("RPM_HAMMER_CONCURRENCY", "220"))
 TARGET_RPM = float(os.environ.get("RPM_TARGET", "5000"))
 STATS_PATH = os.environ.get("RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json")
-UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/2.0)")
-MAX_TOKENS = int(os.environ.get("RPM_MAX_TOKENS", "120"))
+UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/2.1)")
+MAX_TOKENS = int(os.environ.get("RPM_MAX_TOKENS", "96"))
+# DeepSeek-V4 Flash burns reasoning into max_tokens; force none so content can finish with stop.
+REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none")
 
 PROMPTS = [
-  # play / command
-  "你是溟月集团中枢。用不超过5条要点，给出下一轮农长优先动作（种/收/扩繁），假设基地在3,3，主粮短缺。",
-  "你是溟月掌柜。列出本小时最高毛利应接的行商单筛选规则（价格、路费、库存），输出JSON字段：priority,max_price,avoid。",
-  "你是溟月仓管。给仓库扩容与调拨优先级清单（3条），强调一产物一仓与现金保底。",
-  "你是溟月厨长。设计今日三餐熟食品类轮换，避免挑食撞车，输出菜名列表。",
-  "你是溟月采购。列出当前应采购的短缺种子/辅料及max_price上限建议（表格markdown简版）。",
-  "你是溟月外交。起草一条对外合作私信模板（友好、不承诺、重大事先请示中枢），中文。",
-  "你是溟月情报。给出中心集市侦察简报模板字段：listings,merchant_bids,road_subsidy。",
-  "你是溟月总账。给风控红线检查清单（现金、地税、工单回执核验）5条。",
-  # iteration / optimize
-  "针对whale-town/mingyue-core的LLM调用，提出1个降低token的具体改动（文件级建议，勿写密钥）。",
-  "提出1个提升工单lint/pre守卫命中率的小改动思路，强调零回归。",
-  "为routines确定性层提1个减少无效HTTP的优化点。",
-  "给dashboard设置页提1条可用性改进（OOBE或热配置）。",
-  "为并行业务线抢锁/冲突设计1条调度规则（简短）。",
-  "输出一条可直接给夺舍agent的MCP任务指令（farm线，只读侦察）。",
-  "用JSON给出本轮set_lane_focus建议：farm,shop,cook 各一句重点。",
-  "审查：observe与live模式切换时最容易踩的坑，列3条防护。",
+  "农长下一轮3条优先（种/收/扩），基地3,3主粮短缺。每条≤12字。",
+  "行商接单筛选JSON：priority,max_price,avoid。各填短值。",
+  "仓管扩容与调拨3条优先级，强调一产物一仓。每条≤12字。",
+  "今日三餐熟食轮换3道菜名，避免生食。只列菜名。",
+  "短缺种子/辅料采购表：品名|max_price，最多4行。",
+  "对外合作私信模板1段（友好不承诺），≤60字。",
+  "集市侦察字段：listings,merchant_bids,road_subsidy 各一句。",
+  "风控红线5条：现金/地税/工单回执。每条≤10字。",
+  "mingyue-core降token：给1个文件级改动建议，1句。",
+  "提高工单lint命中率：1个小改动，1句。",
+  "routines减少无效HTTP：1个优化点，1句。",
+  "dashboard可用性：1条改进，1句。",
+  "并行业务线抢锁：1条调度规则，1句。",
+  "夺舍agent只读侦察farm：1条MCP任务指令。",
+  "set_lane_focus JSON：farm/shop/cook 各一句。",
+  "observe↔live切换防护：列3条，每条≤10字。",
 ]
 
 lock = threading.Lock()
@@ -39,6 +39,7 @@ ok = 0
 err = 0
 lat = deque(maxlen=400)
 window = deque()
+finish_counts = Counter()
 stop = threading.Event()
 slot_lock = threading.Lock()
 next_slot = time.time()
@@ -60,17 +61,15 @@ def schedule_slot():
 def one():
     global ok, err
     prompt = next(cycle)
-    # light jitter so batches aren't identical
-    if random.random() < 0.15:
-        prompt = prompt + f"\n约束：回复尽量短，最多{MAX_TOKENS} tokens。"
     payload = {
         "model": MODEL,
         "messages": [
-            {"role": "system", "content": "你是溟月中枢协作模型。只输出可执行、简短、中文结果。不要复述任务，不要寒暄。"},
+            {"role": "system", "content": "只输出最终答案。极短中文。不要思考过程，不要寒暄。"},
             {"role": "user", "content": prompt},
         ],
         "max_tokens": MAX_TOKENS,
-        "temperature": 0.3,
+        "temperature": 0.2,
+        "reasoning_effort": REASONING_EFFORT,
     }
     data = json.dumps(payload).encode()
     req = urllib.request.Request(
@@ -87,20 +86,29 @@ def one():
     t0 = time.time()
     try:
         with urllib.request.urlopen(req, timeout=90) as r:
-            body = r.read(8192)
+            body = r.read()
             status = r.status
         dt = time.time() - t0
+        fr = "unknown"
+        try:
+            j = json.loads(body)
+            fr = (j.get("choices") or [{}])[0].get("finish_reason") or "unknown"
+        except Exception:
+            fr = "parse_err"
         with lock:
             if 200 <= status < 300:
                 ok += 1
                 lat.append(dt)
                 window.append(time.time())
+                finish_counts[fr] += 1
             else:
                 err += 1
+                finish_counts["http_"+str(status)] += 1
     except Exception:
         with lock:
             err += 1
             lat.append(time.time() - t0)
+            finish_counts["exception"] += 1
 
 def worker():
     while not stop.is_set():
@@ -119,6 +127,10 @@ def reporter():
             while window and now - window[0] > 60:
                 window.popleft()
             rpm = len(window)
+            fr = dict(finish_counts)
+            total_fr = sum(finish_counts.values()) or 1
+            stop_share = finish_counts.get("stop", 0) / total_fr
+            length_share = finish_counts.get("length", 0) / total_fr
         payload = {
             "ts": int(now),
             "ok": cur_ok,
@@ -129,6 +141,11 @@ def reporter():
             "avg_latency_sec": round(avg_lat, 3) if avg_lat else None,
             "model": MODEL,
             "mode": "useful-play-iterate",
+            "reasoning_effort": REASONING_EFFORT,
+            "max_tokens": MAX_TOKENS,
+            "finish_reason": fr,
+            "finish_stop_share": round(stop_share, 4),
+            "finish_length_share": round(length_share, 4),
         }
         tmp = STATS_PATH + ".tmp"
         with open(tmp, "w") as f:

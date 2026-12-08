@@ -35,7 +35,14 @@ impl Memory {
     }
 
     fn path(&self, lane: &str) -> PathBuf {
-        self.dir.join(format!("{lane}.json"))
+        // Lane ids are normally simple ASCII slugs, but never let an untrusted lane
+        // escape the memory directory (e.g. `../../roster` or an absolute path).
+        let stem = Path::new(lane)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("unknown");
+        self.dir.join(format!("{stem}.json"))
     }
 
     fn empty_entry() -> Map<String, Value> {
@@ -416,4 +423,38 @@ pub fn fold_old_tool_results(messages: &mut [Value], keep_last: usize, budget: u
         folded += 1;
     }
     folded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_path_stays_inside_memory_dir_for_untrusted_lanes() {
+        let root =
+            std::env::temp_dir().join(format!("mingyue_memory_path_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
+
+        assert_eq!(mem.path("hub"), mem.dir.join("hub.json"));
+        for lane in [
+            "../roster",
+            "../../evil",
+            "/tmp/escape",
+            "a/b",
+            "..",
+            ".",
+            "",
+        ] {
+            let p = mem.path(lane);
+            assert_eq!(
+                p.parent(),
+                Some(mem.dir.as_path()),
+                "lane {lane:?} escaped to {p:?}"
+            );
+            assert!(p.starts_with(&mem.dir));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

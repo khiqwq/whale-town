@@ -129,6 +129,12 @@ impl SpectatorCache {
         }
     }
 
+    /// Cache entries are scoped by upstream host: hot-reloading `town_url` must never
+    /// serve spectator data fetched from the previously configured server.
+    fn cache_key(upstream: &str, path: &str, query: &str) -> String {
+        format!("{upstream}\u{1f}{path}?{query}")
+    }
+
     async fn fetch(
         &self,
         upstream: &str,
@@ -136,7 +142,7 @@ impl SpectatorCache {
         query: &str,
         ttl: f64,
     ) -> (u16, Bytes, Option<String>) {
-        let key = format!("{path}?{query}");
+        let key = Self::cache_key(upstream, path, query);
         let now = now_sec();
         {
             let g = self.entries.lock();
@@ -1790,4 +1796,27 @@ fn decode_quoted_printable(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SpectatorCache;
+
+    #[test]
+    fn spectator_cache_key_is_scoped_by_upstream() {
+        let path = "/api/spectator/overview";
+        let query = "town=alpha";
+        let key_a = SpectatorCache::cache_key("https://a.example", path, query);
+        let key_b = SpectatorCache::cache_key("https://b.example", path, query);
+
+        assert_ne!(
+            key_a, key_b,
+            "changing town_url must not reuse the old server's cached body"
+        );
+        assert_eq!(
+            key_a,
+            SpectatorCache::cache_key("https://a.example", path, query)
+        );
+        assert!(key_a.ends_with("/api/spectator/overview?town=alpha"));
+    }
 }

@@ -1240,10 +1240,16 @@ impl MingyueApp {
                 json!({"ok": true})
             }
             "memory_unpin" => {
+                if !self.ctx.roster.has_lane(lane) {
+                    return json!({"ok": false, "error": format!("未知线 {lane}")});
+                }
                 let idx = obj.get("index").and_then(Value::as_i64).unwrap_or(-1);
                 json!({"ok": self.ctx.memory.unpin(lane, idx)})
             }
             "memory_pin" => {
+                if !self.ctx.roster.has_lane(lane) {
+                    return json!({"ok": false, "error": format!("未知线 {lane}")});
+                }
                 let text = obj.get("text").and_then(Value::as_str).unwrap_or("");
                 json!({"ok": true, "pins": self.ctx.memory.pin(lane, text)})
             }
