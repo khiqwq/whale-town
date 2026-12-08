@@ -21,6 +21,10 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# A bare `export DSH_RETRY_ON_ERROR` (unset upstream) yields an EMPTY value that
+# every worker inherits; dsh-worker-loop.sh tests it with `!= 0`, so empty used
+# to mean "never retry a transient model error".  Pin the documented default.
+export DSH_RETRY_ON_ERROR="${DSH_RETRY_ON_ERROR:-1}"
 
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
 
@@ -50,6 +54,11 @@ export RPM_INSIGHTS_PATH="${RPM_INSIGHTS_PATH:-$RUNTIME/rpm-insights.json}"
 export RPM_ADVISORY_DIR="${RPM_ADVISORY_DIR:-$RUNTIME/rpm}"
 export RPM_PLAYBOOK_PATH="${RPM_PLAYBOOK_PATH:-$ROOT/state/mingyue/playbook.md}"
 export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
+# Global bound on worker CodeFlow consults (one request per consult).  A dsh
+# worker can spawn subagents and every respawned loop consults again, so
+# without a fleet-wide ceiling "unlimited subagents" means unbounded CodeFlow
+# spend.  Workers skip consults at the cap; 0 disables the cap.
+export DSH_CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.

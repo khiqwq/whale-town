@@ -150,6 +150,9 @@ for _v in CONSULT_MIN_INTERVAL_SEC CONSULT_MAX_TOKENS CONSULT_TIMEOUT_SEC CONSUL
 done
 (( CONSULT_MAX_TOKENS >= 64 )) || CONSULT_MAX_TOKENS=384
 mkdir -p "$CONSULT_DIR"
+if [[ -r "$CONSULT_TRIED" ]]; then
+  CONSULT_TRY[$WID]=$(tr -cd '0-9,' <"$CONSULT_TRIED" 2>/dev/null || true)
+fi
 
 # Round-robin over real source files so consecutive consults differ; the
 # worker's own offset spreads workers over different files.
@@ -178,6 +181,18 @@ consult_step() {
   if (( now < CONSULT_PARK_UNTIL )); then
     echo "$(date -Is) worker $wid consult parked for $(( CONSULT_PARK_UNTIL - now ))s" >>"$LOG"
     return 0
+  fi
+  # Fleet-wide ceiling: every consult is one CodeFlow request, and workers (or
+  # their subagents) respawn in a loop, so an unbounded count is unbounded
+  # spend.  At the cap the worker idles at 0 requests instead.
+  if (( CONSULT_MAX_TOTAL > 0 )); then
+    local used=0
+    [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+    [[ "$used" =~ ^[0-9]+$ ]] || used=0
+    if (( used >= CONSULT_MAX_TOTAL )); then
+      echo "$(date -Is) worker $wid consult skipped (global cap $used/$CONSULT_MAX_TOTAL)" >>"$LOG"
+      return 0
+    fi
   fi
   # A worker that already answered NO-WORK for a consult at the same offset
   # would get the same excerpt (offset = now/600) and likely the same NO-WORK:
@@ -464,7 +479,10 @@ while (( runs < MAX_RUNS )); do
   # 2) Retry the SAME session once on a transient model error: a completed
   #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
   #    gets one continuation instead of a fresh, contextless prompt.
-  if [[ "$rc" -ne 124 && "${DSH_RETRY_ON_ERROR:-1}" != 0 ]]; then
+  # `${DSH_RETRY_ON_ERROR:-1} != 0` was true for an *empty* value (env-lib
+  # defines it nowhere and supervisor.sh exports DSH_RETRY_ON_ERROR=), so every
+  # transient model error was never retried; `:-` on both sides fixes that.
+  if [[ "$rc" -ne 124 && "${DSH_RETRY_ON_ERROR:-1}" != "0" ]]; then
     if printf '%s' "$RUN_OUT" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
        ! printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL'; then
       SID=$(printf '%s' "$RUN_OUT" | sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' | tail -n 1)

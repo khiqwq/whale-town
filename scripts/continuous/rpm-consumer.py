@@ -195,6 +195,27 @@ def reuse_sec() -> int:
     return value if value >= 0 else REUSE_SEC
 
 
+def rework_gap_sec(cycles: int) -> int:
+    """Extra wait before re-offering an insight that was already worked.
+
+    An insight whose run committed was genuinely consumed; re-offering it after
+    the flat reuse window (3600s) hands the same answer out again forever and
+    the fleet spins on it (答完即丢).  Each completed cycle doubles the gap
+    (cap ``RPM_REUSE_MAX_SEC``, default 24h) so the loop decays instead of
+    becoming a treadmill.  ``RPM_INSIGHT_REUSE_MAX`` (0 = off) restores the old
+    flat window.
+    """
+    base = reuse_sec()
+    cap = max(0, env_int("RPM_REUSE_MAX_SEC", REWORK_MAX_SEC))
+    if cap <= 0 or cycles <= 0:
+        return base
+    try:
+        gap = base << min(cycles - 1, 20)
+    except (OverflowError, ValueError):
+        gap = cap
+    return min(cap, max(base, gap))
+
+
 def n_workers() -> int:
     n = env_int("DSH_ANALYZE_WORKERS", 6) + env_int("DSH_EDIT_WORKERS", 2)
     return n if n > 0 else 8
