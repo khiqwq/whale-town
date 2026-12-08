@@ -2515,12 +2515,24 @@ def main(argv: list[str] | None = None) -> int:
         daemon=True,
         name="rpm-reporter",
     )
-    for thread in threads:
-        thread.start()
+    # Start the pool lazily: while RPM_PAUSED every worker() call spends a slot
+    # and returns before waiting, so a paused run spun 220 threads per 0.2s and
+    # booked a "pause episode" each time (rpm-stats.json.pause_episodes=220)
+    # without ever spending a request.  Nothing may start until the sentinel
+    # clears; once running, the pool is started exactly once.
+    started_pool = False
+    if not is_paused():
+        for thread in threads:
+            thread.start()
+        started_pool = True
     report_thread.start()
 
     try:
         while not stop.wait(0.2):
+            if not started_pool and not is_paused():
+                for thread in threads:
+                    thread.start()
+                started_pool = True
             if deadline is not None and time.monotonic() >= deadline:
                 stop.set()
                 break

@@ -139,6 +139,10 @@ CONSULT_DIR="$RUNTIME/workers/consult"
 CONSULT_FILE="$CONSULT_DIR/$WID.md"
 CONSULT_TS="$CONSULT_DIR/$WID.ts"
 CONSULT_ERR="$CONSULT_DIR/$WID.err"
+# Offsets this worker already answered NO-WORK for (survives supervisor
+# respawns, unlike the in-memory CONSULT_PARKED counter).
+CONSULT_TRIED="$CONSULT_DIR/$WID.tried"
+declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
 for _v in CONSULT_MIN_INTERVAL_SEC CONSULT_MAX_TOKENS CONSULT_TIMEOUT_SEC CONSULT_BACKOFF_SEC CONSULT_PARK_MAX; do
@@ -175,6 +179,10 @@ consult_step() {
     echo "$(date -Is) worker $wid consult parked for $(( CONSULT_PARK_UNTIL - now ))s" >>"$LOG"
     return 0
   fi
+  # A worker that already answered NO-WORK for a consult at the same offset
+  # would get the same excerpt (offset = now/600) and likely the same NO-WORK:
+  # rotate past every offset this worker already tried (see the stamp below).
+  local tried="${CONSULT_TRY[wid]:-}"
   rm -f "$CONSULT_FILE"
   fsnap=$(mktemp)
   _consult_sources >"$fsnap" 2>/dev/null || true
@@ -189,6 +197,11 @@ consult_step() {
     *) i=0 ;;
   esac
   idx=$(( (now / 600 + i) % n + 1 ))
+  local k=0
+  while (( k < n )) && [[ ",${tried}," == *",${idx},"* ]]; do
+    idx=$(( idx % n + 1 ))
+    k=$(( k + 1 ))
+  done
   rel=$(sed -n "${idx}p" "$fsnap")
   rm -f "$fsnap"
   [[ -n "$rel" ]] || return 0
@@ -249,6 +262,14 @@ consult_step() {
   answer=$(jq -r '.choices[0].message.content // ""' "$rf.out" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g')
   rm -f "$rf.out"
   if [[ -z "$answer" || "$answer" == *NO-WORK* ]]; then
+    # Remember the offset so the next consult (after the park) reads another
+    # file instead of re-sending the same excerpt.
+    local keep="${CONSULT_TRY[$wid]:-}"
+    CONSULT_TRY[$wid]="${keep:+$keep,}${idx}"
+    keep="${CONSULT_TRY[$wid]}"
+    keep="${keep:0:600}"
+    keep="${keep%,*}"
+    printf '%s\n' "$keep" >"$CONSULT_TRIED" 2>/dev/null || true
     echo "$(date -Is) worker $wid consult empty/NO-WORK for $rel; idle" >>"$LOG"
     return 0
   fi
