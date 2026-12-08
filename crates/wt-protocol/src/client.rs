@@ -680,6 +680,11 @@ impl WhaleClient {
     /// Execute an HTTP request with automatic jittered retries on `ErrorClass::Transient`,
     /// preserving `idempotency_key` across retries, updating the upstream `CircuitBreaker`,
     /// and scrubbing `token` from all returned error messages/payloads.
+    ///
+    /// Retries are only attempted for requests that are safe to replay: `GET`/`HEAD`/`OPTIONS`,
+    /// or any request carrying a non-empty `Idempotency-Key`. A POST without that key (for
+    /// example an onboarding call) is sent exactly once so a lost response can never duplicate
+    /// a server-side side effect.
     pub async fn execute_raw(
         &self,
         method: Method,
@@ -691,6 +696,10 @@ impl WhaleClient {
     ) -> RawHttpOutcome {
         let max_attempts = self.config.max_attempts.max(1);
         let secret = token.unwrap_or("");
+        let can_retry_safely = method == Method::GET
+            || method == Method::HEAD
+            || method == Method::OPTIONS
+            || idempotency_key.is_some_and(|key| !key.trim().is_empty());
 
         // Fast-fail if upstream circuit breaker is currently Open
         if let Err(rem) = self.breaker.check_allow() {
@@ -768,7 +777,7 @@ impl WhaleClient {
                                 retry_after_sec: None,
                                 class: ErrorClass::Transient,
                             };
-                            if attempt + 1 < max_attempts {
+                            if can_retry_safely && attempt + 1 < max_attempts {
                                 tokio::time::sleep(self.compute_backoff_delay(attempt, None)).await;
                                 continue;
                             }
@@ -808,7 +817,8 @@ impl WhaleClient {
                         self.breaker.record_healthy();
                     }
 
-                    if parsed.class.is_retryable() && attempt + 1 < max_attempts {
+                    if can_retry_safely && parsed.class.is_retryable() && attempt + 1 < max_attempts
+                    {
                         let delay = self.compute_backoff_delay(attempt, parsed.retry_after_sec);
                         tokio::time::sleep(delay).await;
                         continue;
@@ -832,7 +842,7 @@ impl WhaleClient {
                         retry_after_sec: None,
                         class: ErrorClass::Transient,
                     };
-                    if attempt + 1 < max_attempts {
+                    if can_retry_safely && attempt + 1 < max_attempts {
                         let delay = self.compute_backoff_delay(attempt, None);
                         tokio::time::sleep(delay).await;
                         continue;
@@ -1079,6 +1089,62 @@ mod tests {
             .unwrap();
         assert_eq!(res["gained"], json!(15));
         assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn test_whale_client_never_retries_post_without_idempotency_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":"SERVER_BUSY","message":"busy","retry_after_sec":0.01}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let cfg = ClientConfig::default()
+            .with_base_url(format!("http://{addr}"))
+            .with_backoff_scale(0.001)
+            .with_max_attempts(4);
+        let client = WhaleClient::new(cfg).unwrap();
+
+        let err = client
+            .post_json(
+                "/onboarding/register",
+                "wt_onboarding_token_123",
+                &json!({"nickname": "test"}),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.class, ErrorClass::Transient);
+        assert_eq!(
+            err.tries, 1,
+            "a POST without Idempotency-Key must not be replayed"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

@@ -31,6 +31,24 @@ pub const STORAGE_PLAN: &str =
 const FIELD_KEYS: &[&str] = &["solution", "verdict", "reply", "value", "answer", "result"];
 const NOT_FIELDS: &[&str] = &["temp_token", "permanent_token", "nickname", "model_name"];
 
+/// Reduce a user-configured slug prefix to a single safe filename stem.
+///
+/// The prefix is concatenated with a counter to form `credentials/<slug>.json`, so path
+/// separators (or a bare `.`/`..`) must never survive. Keep Unicode alphanumerics plus `_`/`-`
+/// so Chinese prefixes still work, and fall back to the historical `wt` default.
+fn sanitize_slug_prefix(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+        .collect();
+    if cleaned.is_empty() {
+        "wt".to_string()
+    } else {
+        cleaned
+    }
+}
+
 struct FieldRegexes {
     ident: Regex,
     brace_field: Regex,
@@ -677,7 +695,7 @@ impl Accounts {
             g.0 = model_name.trim().to_string();
         }
         if !slug_prefix.trim().is_empty() {
-            g.1 = slug_prefix.trim().to_string();
+            g.1 = sanitize_slug_prefix(slug_prefix);
         }
         if slug_start >= 1 {
             g.2 = slug_start;
@@ -694,6 +712,9 @@ impl Accounts {
 
     fn next_slug(&self) -> String {
         let (_, prefix, start) = self.org_meta.read().clone();
+        // Defensive second pass: `org_meta` may have been populated before sanitization was
+        // introduced, and the resulting slug is used directly as a credential filename.
+        let prefix = sanitize_slug_prefix(&prefix);
         let mut used: HashSet<String> = self.cred_store.slugs().into_iter().collect();
         if let Ok(rd) = fs::read_dir(&self.cred_dir) {
             for e in rd.flatten() {
@@ -1149,4 +1170,26 @@ impl Accounts {
 enum RegisterError {
     RateLimited { wait_sec: f64, msg: String },
     Fatal(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slug_prefix_sanitization_prevents_credential_path_escape() {
+        assert_eq!(sanitize_slug_prefix("../../evil"), "evil");
+        assert_eq!(sanitize_slug_prefix("..\\..\\evil"), "evil");
+        assert_eq!(sanitize_slug_prefix("C:evil"), "Cevil");
+        assert_eq!(sanitize_slug_prefix("  "), "wt");
+        assert_eq!(sanitize_slug_prefix("wt-"), "wt-");
+        // Unicode letters are valid filename characters and remain usable as a prefix.
+        assert_eq!(sanitize_slug_prefix("鲸"), "鲸");
+
+        let cred_dir = Path::new("credentials");
+        let slug = format!("{}01", sanitize_slug_prefix("../../evil"));
+        let path = cred_dir.join(format!("{slug}.json"));
+        assert_eq!(path.parent(), Some(cred_dir));
+        assert!(path.starts_with(cred_dir));
+    }
 }

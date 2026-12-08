@@ -398,6 +398,14 @@ mod tests {
     }
 
     #[test]
+    fn test_6b_incl_excl_clerical_note_multibyte_prefix_does_not_panic() {
+        // The 24-byte lookback before `误将一位` used to slice through a CJK
+        // code point when ASCII and Chinese text were mixed in the prefix.
+        let prompt = "某商会共有 40 人。会开车的有 25 人，会电脑的有 30 人。甲乙丙丁戊己庚辛A误将一位会开车的人列入（他从未去过码头），应将其剔除。已知两种都会的有 15 人。请问两种都会的有多少人？";
+        assert_eq!(solve_incl_excl(prompt).as_deref(), Some("15"));
+    }
+
+    #[test]
     fn test_7_solve_logs_negation_guard_formats_and_offset() {
         // Tests `[1]` / `2、` / `3)` / `4.` / `5：` numbering + `未/没/不/零/免` negation guard!
         let offset_prompt = "\

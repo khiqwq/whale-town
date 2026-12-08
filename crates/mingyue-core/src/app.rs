@@ -66,6 +66,17 @@ impl Default for AppOptions {
     }
 }
 
+/// Only accept a single filename stem for receipt lookups. This blocks `../` / absolute-path
+/// traversal from the unauthenticated `/team/receipt/{wo_id}` route into `state/wo/done`.
+fn is_safe_receipt_id(wo_id: &str) -> bool {
+    if wo_id.is_empty() || wo_id.len() > 96 {
+        return false;
+    }
+    let mut chars = wo_id.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
 pub struct MingyueApp {
     pub ctx: Arc<HubContext>,
     pub tools: Arc<ToolRegistry>,
@@ -839,6 +850,9 @@ impl MingyueApp {
     }
 
     pub fn receipt(&self, wo_id: &str) -> Option<Value> {
+        if !is_safe_receipt_id(wo_id) {
+            return None;
+        }
         let paths = &self.ctx.engine.executor().config().paths;
         for dry in [false, true] {
             let p = paths.receipt_path(wo_id, dry);

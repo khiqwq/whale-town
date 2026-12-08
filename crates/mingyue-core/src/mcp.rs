@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use subtle::ConstantTimeEq;
-use wt_wo::atomic_write_str;
+use wt_wo::atomic_write_private_str;
 
 pub const SUPPORTED_MCP_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -52,17 +52,35 @@ pub fn ensure_mcp_token(mcp_url: &str, path: &Path) -> String {
         .and_then(|v| v.get("url"))
         .and_then(Value::as_str)
         .unwrap_or("");
-    if !path.exists() || old_url != mcp_url {
+    // Rewrite not only when the URL changed, but also to repair a legacy/world-readable
+    // token file. The bearer token grants full MCP control, so it must stay owner-only.
+    if !path.exists() || old_url != mcp_url || !token_file_is_private(path) {
         let doc = json!({
             "url": mcp_url,
             "token": token,
             "updated_at": now_sec(),
         });
         if let Ok(txt) = serde_json::to_string_pretty(&doc) {
-            let _ = atomic_write_str(path, &txt);
+            let _ = atomic_write_private_str(path, &txt);
         }
     }
     token
+}
+
+/// Return whether the token file is already owner-only on Unix (always true elsewhere).
+fn token_file_is_private(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        return std::fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o077 == 0)
+            .unwrap_or(false);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        true
+    }
 }
 
 /// Constant-time `Authorization: Bearer <token>` check (`subtle::ConstantTimeEq`).
@@ -153,7 +171,7 @@ impl McpServer {
             "updated_at": now_sec(),
         });
         if let Ok(txt) = serde_json::to_string_pretty(&doc) {
-            let _ = atomic_write_str(&self.token_path, &txt);
+            let _ = atomic_write_private_str(&self.token_path, &txt);
         }
         self.ctx.dirty.bump_state();
         next_tok
@@ -1049,4 +1067,41 @@ fn rpc_error(id: Value, code: i32, message: &str) -> Value {
         "id": id,
         "error": err,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_token_file_is_owner_only_and_reused() {
+        let dir = std::env::temp_dir().join(format!(
+            "mingyue_mcp_token_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("mcp.json");
+        let url = "http://127.0.0.1:8787/mcp";
+
+        let token = ensure_mcp_token(url, &path);
+        assert!(token.len() >= 16);
+        assert_eq!(read_json_file(&path).unwrap()["token"], json!(token));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "MCP bearer token must be owner-only");
+
+            // A legacy 0644 file with an unchanged URL must be repaired without rotating the token.
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let reused = ensure_mcp_token(url, &path);
+            assert_eq!(reused, token);
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "legacy token file must be re-secured");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

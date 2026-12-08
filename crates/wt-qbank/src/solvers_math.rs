@@ -1006,11 +1006,20 @@ fn solve_two_sets(body: &str) -> Option<String> {
 
     let (name_a, mut count_a) = sets[0].clone();
     let (name_b, mut count_b) = sets[1].clone();
+    eprintln!("DEBUG sets={sets:?} total={:?}", Regex::new(r"(?:商会有|共有|单位有|班有|全班|总共有?)\s*(\d+)\s*(?:名|位|个|人|家|户)").unwrap().captures(body).and_then(|c| c.get(1)).map(|m| m.as_str().to_string()));
 
     // Handle clerical exclusion note (`南洋名录中误将一位...列入（他从未去过天津卫）...应将其剔除`)
     if body.contains("误将一位") && body.contains("剔除") {
         let wrong_pos = body.find("误将一位").unwrap_or(0);
-        let prefix = &body[wrong_pos.saturating_sub(24)..wrong_pos];
+        // Look back up to 24 *characters*, not bytes: the surrounding prompt can mix
+        // ASCII and CJK text, so `wrong_pos - 24` may land inside a UTF-8 code point.
+        let prefix_start = body[..wrong_pos]
+            .char_indices()
+            .rev()
+            .nth(23)
+            .map(|(idx, _)| idx)
+            .unwrap_or(0);
+        let prefix = &body[prefix_start..wrong_pos];
         if prefix.contains(&name_b) {
             count_b -= 1;
         } else {

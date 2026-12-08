@@ -243,6 +243,9 @@ pub fn read_json_file(path: &Path) -> Option<Value> {
 
 /// Tail-read at most `tail_bytes` from a `.jsonl` file and parse up to the last `max_lines` valid JSON values.
 pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Value> {
+    if tail_bytes == 0 || max_lines == 0 {
+        return Vec::new();
+    }
     let Ok(mut file) = File::open(path) else {
         return Vec::new();
     };
@@ -250,14 +253,28 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
     if size == 0 {
         return Vec::new();
     }
+    let mut discard_partial = false;
     if size > tail_bytes {
-        if file.seek(SeekFrom::Start(size - tail_bytes)).is_err() {
+        let start = size - tail_bytes;
+        if start > 0 {
+            // Peek the byte just before the window. If it is a newline, `start` is an
+            // exact record boundary and the first line must NOT be discarded.
+            if file.seek(SeekFrom::Start(start - 1)).is_err() {
+                return Vec::new();
+            }
+            let mut prev = [0u8; 1];
+            if file.read_exact(&mut prev).is_err() {
+                return Vec::new();
+            }
+            discard_partial = prev[0] != b'\n';
+        }
+        if file.seek(SeekFrom::Start(start)).is_err() {
             return Vec::new();
         }
     }
     let mut reader = BufReader::new(file);
-    if size > tail_bytes {
-        // Discard potentially truncated first line
+    if discard_partial {
+        // Discard only the truncated first line.
         let mut discard = Vec::new();
         let _ = reader.read_until(b'\n', &mut discard);
     }
@@ -425,6 +442,27 @@ mod tests {
         assert_eq!(seqs, vec![2, 3]);
 
         assert!(read_tail_jsonl(&path, 4096, 0).is_empty());
+
+        let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn read_tail_jsonl_keeps_valid_record_when_window_starts_on_a_boundary() {
+        let path = temp_jsonl("boundary", "{\"seq\":1}\n{\"seq\":2}\n{\"seq\":3}\n");
+        let seqs = |vals: Vec<Value>| -> Vec<u64> {
+            vals.iter()
+                .filter_map(|v| v.get("seq").and_then(Value::as_u64))
+                .collect()
+        };
+
+        // Exactly 20 bytes starts at record #2's first byte; #2 must be kept.
+        assert_eq!(seqs(read_tail_jsonl(&path, 20, 10)), vec![2, 3]);
+        // Exactly 10 bytes starts at record #3; only #3 is in the window.
+        assert_eq!(seqs(read_tail_jsonl(&path, 10, 10)), vec![3]);
+        // A 9-byte window starts mid-record, so it yields no complete record.
+        assert!(read_tail_jsonl(&path, 9, 10).is_empty());
+        // Zero-byte windows are empty rather than silently skipping the first record.
+        assert!(read_tail_jsonl(&path, 0, 10).is_empty());
 
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
