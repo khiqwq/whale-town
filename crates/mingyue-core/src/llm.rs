@@ -812,10 +812,11 @@ mod tests {
         ])
         .await;
         let c = client_for(&mock, json!({"max_tokens": 5000}));
-        let err = c.chat(&msgs(), &[], None, None, None).await.unwrap_err();
-        assert!(err.0.contains("length"), "错误应说明截断: {}", err.0);
+        // 第二次请求已封顶 8192，不再翻倍；随后走「空正文重试一次」路径拿到正文（不应报错）。
+        let (msg, _) = c.chat(&msgs(), &[], None, None, None).await.unwrap();
+        assert_eq!(msg.get("content").and_then(Value::as_str), Some("正文"));
         let cap = mock.captured().await;
-        assert_eq!(cap.len(), 2, "只升级一次预算");
+        assert_eq!(cap.len(), 3, "升级一次 + 空正文重试一次，绝不无限翻倍");
         assert_eq!(cap[1].body["max_tokens"], json!(8192), "封顶 8192");
     }
 

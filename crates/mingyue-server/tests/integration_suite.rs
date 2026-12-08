@@ -1284,7 +1284,7 @@ async fn empty_request_body_post_returns_400() {
     assert_eq!(mcp_err["error"]["code"], json!(-32700));
     assert_eq!(mcp_err["error"]["message"], json!("Parse error"));
 
-    // 1b. Unauthenticated empty `POST /mcp` -> `403` (loopback viewer is admin, but no token)
+    // 1b. Unauthenticated empty `POST /mcp` -> `401` (loopback viewer is admin, but no Bearer token)
     let r_mcp_empty_noauth = http
         .post(&mcp_url)
         .header("Content-Type", "application/json")
@@ -1294,7 +1294,7 @@ async fn empty_request_body_post_returns_400() {
         .unwrap();
     assert_eq!(r_mcp_empty_noauth.status().as_u16(), 401);
 
-    // 2. `POST /team/control` with an EMPTY body -> coerced to `{}` -> `200 {"ok": false, ...}`
+    // 2. `POST /team/control` with an EMPTY body -> coerced to `{}` -> `200 {"ok": false, "error": "未知操作 "}`
     let r_ctrl_empty = http
         .post(format!("{base}/team/control"))
         .header("X-Mingyue", "1")

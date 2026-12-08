@@ -247,6 +247,32 @@ impl MingyueApp {
             .with_base_url(&town_url)
             .with_backoff_scale(if opts.demo { 0.05 } else { 1.0 })
             .with_spawn_block(spawn_block);
+
+        // Startup recovery for leftover `state/exams/*.q.json` snapshots: verify the
+        // recorded sha256, roll back corrupt ones to the previous stable copy, and
+        // mark still-live unfinished exams as `recovery` so they can be resumed
+        // instead of silently expiring.  Never fatal: a broken exams dir must not
+        // stop the app from booting.
+        {
+            let _ = fs::create_dir_all(&wo_cfg.paths.exams_dir);
+            let stats = wt_wo::recover_at_startup(&wo_cfg.paths.exams_dir, wt_wo::now_epoch_f64() as i64);
+            if stats.marked_recovery > 0
+                || stats.rolled_back > 0
+                || stats.quarantined > 0
+                || stats.unreadable > 0
+            {
+                eprintln!(
+                    "exam-recovery: scanned={} recovery={} rolled_back={} quarantined={} expired={} unreadable={}",
+                    stats.scanned,
+                    stats.marked_recovery,
+                    stats.rolled_back,
+                    stats.quarantined,
+                    stats.expired,
+                    stats.unreadable
+                );
+            }
+        }
+
         let wo_executor = WoExecutor::with_shared(wo_cfg, client.clone(), cred_store.clone());
 
         let engine = Engine::new(
