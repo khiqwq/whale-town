@@ -405,7 +405,7 @@ while (( runs < MAX_RUNS )); do
   # 2) Retry the SAME session once on a transient model error: a completed
   #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
   #    gets one continuation instead of a fresh, contextless prompt.
-  if [[ "$rc" -ne 124 && -n "${DSH_RETRY_ON_ERROR:-1}" && "$DSH_RETRY_ON_ERROR" != 0 ]]; then
+  if [[ "$rc" -ne 124 && "${DSH_RETRY_ON_ERROR:-1}" != 0 ]]; then
     if printf '%s' "$RUN_OUT" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
        ! printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL'; then
       SID=$(printf '%s' "$RUN_OUT" | sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' | tail -n 1)
