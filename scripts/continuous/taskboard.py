@@ -98,13 +98,16 @@ def _iter_jsonl(path: str):
         return
 
 
-def iter_responses():
+def iter_responses(sources: dict | None = None):
     """Yield answers from the advisories queue, then the response log.
 
     advisories.jsonl is the hammer's intended work queue (one row per unique
     usable answer, written live).  responses.jsonl is the full log and is only
     a fallback for rows written before the queue existed or after a rotation.
     Both are deduped by content key in main(), so overlap is harmless.
+
+    When ``sources`` is given, it is filled with ``{path: rows_read}`` so main()
+    can distinguish "no answers yet" from "answers are being read but dropped".
     """
     seen_files = set()
     for path in (ADVISORIES, RESPONSES):
@@ -112,7 +115,12 @@ def iter_responses():
         if key in seen_files:
             continue
         seen_files.add(key)
-        yield from _iter_jsonl(path)
+        n = 0
+        for row in _iter_jsonl(path):
+            n += 1
+            yield row
+        if sources is not None:
+            sources[path] = n
 
 
 def main(argv: list[str]) -> int:
@@ -126,7 +134,8 @@ def main(argv: list[str]) -> int:
     done = board.get("done") if isinstance(board.get("done"), dict) else {}
     known = {row.get("id") for row in pending} | set(done)
     added = 0
-    for row in iter_responses():
+    sources: dict = {}
+    for row in iter_responses(sources):
         text = " ".join(row["content"].split()).strip()
         if len(text) < MIN_LEN or _STOPWORDS.match(text):
             continue
@@ -150,10 +159,31 @@ def main(argv: list[str]) -> int:
     pending = pending[:MAX_ITEMS]
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
+    # A zero queue is only healthy when the source files exist: with no
+    # state/rpm/ at all (hammer never unpaused, or a fresh checkout) "+0" would
+    # otherwise look like "all caught up" while nothing is ever consumed.
+    sources_present = any(os.path.exists(p) for p in sources)
+    if not sources_present:
+        print(
+            "taskboard: WARN no RPM sources found "
+            f"({ADVISORIES} / {RESPONSES}); queue is empty because no answers were "
+            "ever persisted, not because they were consumed",
+            file=sys.stderr,
+        )
     if "--json" in argv:
-        print(json.dumps({"added": added, "pending": len(pending)}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {
+                    "added": added,
+                    "pending": len(pending),
+                    "sources": sources,
+                    "sources_present": sources_present,
+                },
+                ensure_ascii=False,
+            )
+        )
     else:
-        print(f"taskboard: +{added} pending={len(pending)}")
+        print(f"taskboard: +{added} pending={len(pending)} sources={len(sources)}")
     return 0
 
 
