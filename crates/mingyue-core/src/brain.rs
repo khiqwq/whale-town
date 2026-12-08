@@ -24,6 +24,25 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::{watch, Notify};
 use wt_wo::atomic_write_str;
 
+/// Default `parallel_thinkers` when `brain.json` has no saved value (`0` = unlimited, see `state()`).
+pub const DEFAULT_PARALLEL_THINKERS: usize = 3;
+/// Upper bound applied to a `parallel_thinkers` value loaded from `brain.json`.
+pub const MAX_PARALLEL_THINKERS: usize = 8;
+/// `0` = no hourly cycle cap (the scheduler only rate-limits when `max_cycles_per_hour > 0`).
+pub const DEFAULT_MAX_CYCLES_PER_HOUR: usize = 0;
+/// Upper bound applied to a `max_cycles_per_hour` value loaded from `brain.json`.
+pub const MAX_CYCLES_PER_HOUR: usize = 500;
+
+/// Normalize a persisted `parallel_thinkers` value into `1..=MAX_PARALLEL_THINKERS`.
+pub fn clamp_parallel_thinkers(n: usize) -> usize {
+    n.clamp(1, MAX_PARALLEL_THINKERS)
+}
+
+/// Normalize a persisted `max_cycles_per_hour` value into `0..=MAX_CYCLES_PER_HOUR`.
+pub fn clamp_max_cycles_per_hour(n: usize) -> usize {
+    n.clamp(0, MAX_CYCLES_PER_HOUR)
+}
+
 struct LaneSchedule {
     next_run: f64,
     wake_reasons: Vec<String>,
@@ -62,16 +81,18 @@ impl Brains {
     pub fn new(ctx: Arc<HubContext>, tools: Arc<ToolRegistry>, no_llm: bool) -> Arc<Self> {
         let brain_file = ctx.state_dir.join("brain.json");
         let saved = read_json_file(&brain_file).unwrap_or_else(|| json!({}));
-        let parallel_thinkers = saved
-            .get("parallel_thinkers")
-            .and_then(Value::as_u64)
-            .unwrap_or(3)
-            .clamp(1, 8) as usize;
-        let max_cycles_per_hour = saved
-            .get("max_cycles_per_hour")
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-            .clamp(0, 500) as usize;
+        let parallel_thinkers = clamp_parallel_thinkers(
+            saved
+                .get("parallel_thinkers")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_PARALLEL_THINKERS as u64) as usize,
+        );
+        let max_cycles_per_hour = clamp_max_cycles_per_hour(
+            saved
+                .get("max_cycles_per_hour")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_MAX_CYCLES_PER_HOUR as u64) as usize,
+        );
         let global_paused = saved
             .get("paused")
             .and_then(Value::as_bool)
@@ -217,7 +238,7 @@ impl Brains {
                 g.parallel_thinkers = p.min(16);
             }
             if let Some(m) = max_cycles_per_hour {
-                g.max_cycles_per_hour = m.min(500);
+                g.max_cycles_per_hour = m.min(MAX_CYCLES_PER_HOUR);
             }
         }
         self.save_brain_file();
