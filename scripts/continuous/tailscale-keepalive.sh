@@ -218,7 +218,7 @@ if (( ONCE )); then
   fi
   log "once: online=$online backend=$state (read-only)"
   if [[ "$online" == "online" ]]; then
-    if serve_present; then
+    if mingyue_serve_present && dsh_serve_present; then
       log "once: serve present"
     else
       log "once: serve missing (not modifying)"

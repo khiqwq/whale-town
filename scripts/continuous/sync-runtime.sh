@@ -29,6 +29,7 @@ FILES=(
   write-status.py
   whale-guard.md
   tailscale-keepalive.sh
+  dsh-web.sh
 )
 # Optional extras: copied when present, never fatal.
 OPTIONAL_FILES=(
@@ -56,7 +57,10 @@ for name in "${FILES[@]}" "${OPTIONAL_FILES[@]}"; do
   dst="$RUNTIME/$name"
   tmp="$dst.tmp.$$"
   cp -f "$src" "$tmp"
-  chmod +x "$tmp" 2>/dev/null || true
+  # a+rx, not +x: `+x` keeps the source's read bits, so a git-tracked 0644
+  # env-lib.sh/git-env.sh (sourced by every worker) became 0711 in .runtime/
+  # and `source` died with "Permission denied" under a non-root user.
+  chmod a+rx "$tmp" 2>/dev/null || true
   mv -f "$tmp" "$dst"
   copied=$((copied + 1))
 done

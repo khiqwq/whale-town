@@ -416,7 +416,6 @@ ensure_tailscale() {
 
 # Durable dsh browser UI on 127.0.0.1:8788 (exposed on the tailnet by the
 # keepalive's TCP forward on 8788).  The loop itself restarts dsh web.
-# (Restored: a git-sync merge that kept only main's side had dropped this.)
 ensure_dsh_web() {
   command -v dsh >/dev/null 2>&1 || return 0
   local web_script
@@ -474,7 +473,7 @@ dsh_credential_ok() {
 }
 
 # ---------------------------------------------------------------------------
-# Wait-for-work gate
+# Wait-for-work gate (we1)
 # ---------------------------------------------------------------------------
 # A dsh run costs one model turn and ~20k prompt tokens.  Spawning it when the
 # insight queue is empty only produces "答完即丢" spin (and 空转 when the model
@@ -547,6 +546,11 @@ ensure_workers() {
     return 0
   fi
   DSH_CRED_MISSING_LOGGED=0
+  # we1: wait-for-work gate (DSH_GATE=1).  A dsh run costs a model turn, so a
+  # worker is only spawned when rpm-consumer.py --peek says it could claim
+  # work right now; a live worker is never gated.  DSH_GATE=0 restores main's
+  # "always start the loop" behaviour (the loop itself still idles when it
+  # finds nothing, so this only avoids a needless process start).
   while [[ $i -lt $N_ANALYZE ]]; do
     wid="a$i"
     if worker_should_start "$wid" "dsh-analyze-$i"; then

@@ -78,23 +78,6 @@ Every link must exist or the answer is "答完即丢":
   `RPM_INSIGHT_REUSE_SEC`.  A heartbeat ticker keeps long runs marked alive.
 * `rpm-ctl.sh pause|resume|status|smoke` — one-key control. Pause is the safe
   default; resume only after `status` shows persisted > 0 and a fresh focus.
-* **No request is spawned for an insight that cannot be consumed.** The
-  supervisor asks `rpm-consumer.py --peek --wid <w>` before starting a worker
-  and skips the start when `claimable == 0` (or when another worker already
-  holds the only claim). A running worker that finds nothing idles without
-  spending a model turn (`DSH_PAUSED_IDLE_SEC`, 120s while `RPM_PAUSED`).
-* **Claims and verdicts settle each answer.** The worker claims its keys
-  (`--claim`, idempotent) before the run, then commits a verdict: `applied`
-  (edit run changed its worktree), `rejected` (answer said 「不成立」/NO-WORK) or
-  `no-work`. `applied`/`rejected` also close the matching taskboard row, and
-  `rejected` insights are never re-fed — the old loop re-asked disproved
-  answers every reuse window (pure 空转). `rpm-consumer.py --status` shows the
-  verdict histogram; `--peek` shows claimable/pending/done for orchestration.
-* Edit runs compare worktree dirtiness before/after (git-sync snapshots make
-  a worktree dirty anyway, so "clean at the end" used to mean nothing).
-* `git-sync-loop.sh` resolves `scripts/continuous/*` merge conflicts with a
-  **union** merge (both sides kept). The previous "main wins" rule silently
-  dropped branch fixes, which is why the same bugs had to be re-fixed.
 
 ## Verification
 
