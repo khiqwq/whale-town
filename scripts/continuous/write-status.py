@@ -166,12 +166,14 @@ try:
 except Exception:
     rpm = None
 
-used = first_num(rpm_stats, ('used_responses',))
+# Key names must match build_stats_payload() in rpm-hammer.py exactly; the
+# older aliases are kept last so an older stats file still reads.
+used = first_num(rpm_stats, ('useful', 'used_responses'))
 ok = first_num(rpm_stats, ('ok',))
 err = first_num(rpm_stats, ('err',))
-unique_outputs = first_num(rpm_stats, ('unique_outputs',))
-discarded = first_num(rpm_stats, ('discarded_responses',))
-empty = first_num(rpm_stats, ('empty_responses', 'empty_content'))
+unique_outputs = first_num(rpm_stats, ('unique', 'unique_outputs'))
+discarded = first_num(rpm_stats, ('discarded', 'discarded_responses'))
+empty = first_num(rpm_stats, ('empty', 'empty_responses', 'empty_content'))
 length_share = first_num(rpm_stats, ('finish_length_share',))
 if length_share is None:
     stop_share = first_num(rpm_stats, ('finish_stop_share',))
@@ -202,7 +204,7 @@ if err is not None and ok is not None and ok + err > 0:
     waste = max(waste, err / (ok + err))
 rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
 
-advisories = first_num(rpm_stats, ('advisories_unique',))
+advisories = first_num(rpm_stats, ('advisories_unique', 'advisories_written'))
 rpm_insights_unique = int(advisories) if advisories is not None else insights_unique()
 
 target_rpm = first_num(rpm_stats, ('target_rpm',), 5000.0)

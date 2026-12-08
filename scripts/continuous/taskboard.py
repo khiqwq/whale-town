@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Turn consumed CodeFlow answers into a reviewed, bounded work queue.
 
-Reads state/rpm/responses.jsonl (written by rpm-hammer.py), classifies each
-unique answer as a concrete task candidate and maintains .runtime/taskboard.json:
+Reads state/rpm/advisories.jsonl (the hammer's durable work queue) and
+state/rpm/responses.jsonl (full response log, used as a fallback), classifies
+each unique answer as a concrete task candidate and maintains
+.runtime/taskboard.json:
 
     {"ts":..., "pending":[{"id","tag","title","status","ts"}...], "done":{id:ts}}
 
@@ -27,6 +29,9 @@ ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
 RUNTIME = os.path.join(ROOT, ".runtime")
 RESPONSES = os.environ.get(
     "RPM_RESPONSES_PATH", os.path.join(ROOT, "state", "rpm", "responses.jsonl")
+)
+ADVISORIES = os.environ.get(
+    "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
 )
 BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.json"))
 MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
@@ -73,9 +78,10 @@ def write_board(board: dict) -> None:
         raise
 
 
-def iter_responses():
+def _iter_jsonl(path: str):
+    """Yield dict rows with string content; a missing file is not an error."""
     try:
-        with open(RESPONSES, encoding="utf-8", errors="replace") as handle:
+        with open(path, encoding="utf-8", errors="replace") as handle:
             for line in handle:
                 line = line.strip()
                 if not line:
@@ -88,6 +94,25 @@ def iter_responses():
                     yield row
     except FileNotFoundError:
         return
+    except OSError:
+        return
+
+
+def iter_responses():
+    """Yield answers from the advisories queue, then the response log.
+
+    advisories.jsonl is the hammer's intended work queue (one row per unique
+    usable answer, written live).  responses.jsonl is the full log and is only
+    a fallback for rows written before the queue existed or after a rotation.
+    Both are deduped by content key in main(), so overlap is harmless.
+    """
+    seen_files = set()
+    for path in (ADVISORIES, RESPONSES):
+        key = os.path.abspath(path)
+        if key in seen_files:
+            continue
+        seen_files.add(key)
+        yield from _iter_jsonl(path)
 
 
 def main(argv: list[str]) -> int:

@@ -31,6 +31,14 @@ if ! flock -n 8; then
   echo "$(date -Is) another supervisor holds $RUNTIME/supervisor.lock; exiting" >>"$RUNTIME/logs/supervisor.log"
   exit 0
 fi
+# We own the lock: a pidfile left by a dead/replaced supervisor is stale and
+# would make start-all/status point at the wrong process.
+if [[ -f "$RUNTIME/supervisor.pid" ]]; then
+  old_pid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+  if [[ "$old_pid" != "$$" ]] && ! { [[ "$old_pid" =~ ^[0-9]+$ ]] && kill -0 "$old_pid" 2>/dev/null; }; then
+    rm -f "$RUNTIME/supervisor.pid" 2>/dev/null || true
+  fi
+fi
 echo $$ >"$RUNTIME/supervisor.pid"
 
 N_ANALYZE="${DSH_ANALYZE_WORKERS:-6}"
@@ -460,6 +468,15 @@ ensure_workers() {
     if (( DSH_CRED_MISSING_LOGGED == 0 )); then
       logf "[supervisor] dsh model credential missing (CODEFLOW_API_KEY); not spawning dsh workers"
       DSH_CRED_MISSING_LOGGED=1
+    fi
+    # Loops started by an older supervisor (e.g. from the main workspace) would
+    # otherwise keep idling/erroring forever; they are ours to stop.
+    local stale
+    stale=$(pids_with_cmd "$ROOT/scripts/continuous/dsh-worker-loop.sh" "$RUNTIME/dsh-worker-loop.sh" | tr '\n' ' ')
+    if [[ -n "${stale// /}" ]]; then
+      logf "[supervisor] stopping stale dsh worker loops (no credential): $stale"
+      for wid_pid in $stale; do kill_tree "$wid_pid"; done
+      rm -f "$RUNTIME"/workers/dsh-*.pid 2>/dev/null || true
     fi
     ensure_rpm_hammer
     start_bg git-sync "$git" bash "$git"

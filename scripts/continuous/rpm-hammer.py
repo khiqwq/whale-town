@@ -1075,9 +1075,143 @@ class ResponseStore:
             }
 
 
+class AdvisoryQueue:
+    """Append-only JSONL work queue of *unique* usable answers.
+
+    This is the queue the rest of the pipeline consumes (taskboard.py ->
+    rpm-consumer.py -> dsh workers).  Before this existed the hammer counted
+    ``advisories`` in stats but never wrote the file, so every answer that was
+    not re-read from responses.jsonl was effectively discarded (答完即丢).
+
+    One line per unique (prompt_id, content) pair, same dedupe key as
+    ResponseStore, so the queue and responses.jsonl never disagree.  The file
+    is truncated to its newest tail once it grows past RPM_ADVISORIES_MAX_BYTES.
+    """
+
+    def __init__(self, path: str = ADVISORIES_PATH) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.seen: set[str] = set()
+        self.written = 0
+        self.duplicates = 0
+        self.errors = 0
+        self._loaded = False
+
+    def _ensure_loaded(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, dict):
+                        continue
+                    prompt_id = str(row.get("prompt_id") or "")
+                    content = row.get("content")
+                    if prompt_id and isinstance(content, str):
+                        self.seen.add(ResponseStore._key(prompt_id, content))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            log_rare(f"advisories load failed: {exc}")
+
+    def _rotate_if_needed(self) -> None:
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            return
+        if size <= ADVISORIES_MAX_BYTES:
+            return
+        keep = max(256_000, ADVISORIES_MAX_BYTES // 2)
+        try:
+            with open(self.path, "rb") as handle:
+                handle.seek(max(0, size - keep))
+                tail = handle.read()
+            newline = tail.find(b"\n")
+            tail = tail[newline + 1 :] if newline >= 0 else b""
+            directory = os.path.dirname(os.path.abspath(self.path))
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".tmp-rpm-advisories-", dir=directory
+            )
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(tail)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.chmod(tmp_path, 0o644)
+                os.replace(tmp_path, self.path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
+            self.seen = set()
+            self._loaded = False
+        except OSError as exc:
+            log_rare(f"advisories rotate failed: {exc}")
+
+    def add(
+        self,
+        prompt_id: str,
+        tag: str,
+        prompt: str,
+        content: str,
+        finish_reason: str,
+        usage: object,
+    ) -> bool:
+        """Append a unique answer; False for a duplicate or a write error."""
+        text = re.sub(r"\s+", " ", str(content or "")).strip()
+        if len(text) < 2:
+            return False
+        prompt_id = str(prompt_id)
+        key = ResponseStore._key(prompt_id, text)
+        with self.lock:
+            self._ensure_loaded()
+            if key in self.seen:
+                self.duplicates += 1
+                return False
+            row = {
+                "ts": int(time.time()),
+                "prompt_id": prompt_id,
+                "tag": str(tag or "rpm")[:24],
+                "prompt": str(prompt)[:1000],
+                "content": text[:PERSIST_CONTENT_CAP],
+                "finish_reason": str(finish_reason or "unknown"),
+                "usage": usage if isinstance(usage, dict) else {},
+                "model": MODEL,
+            }
+            try:
+                os.makedirs(
+                    os.path.dirname(os.path.abspath(self.path)), exist_ok=True
+                )
+                self._rotate_if_needed()
+                with open(self.path, "a", encoding="utf-8") as handle:
+                    handle.write(
+                        json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                    )
+                    handle.write("\n")
+            except OSError as exc:
+                log_rare(f"advisories append failed: {exc}")
+                self.errors += 1
+                return False
+            self.seen.add(key)
+            self.written += 1
+            return True
+
+
 STATS = Stats()
 INSIGHTS = InsightStore()
 RESPONSES = ResponseStore()
+ADVISORIES = AdvisoryQueue()
 # Rotating prompt pool (built-in unless RPM_PROMPT_POOL overrides it).
 PROMPT_POOL: list[dict] = load_prompt_pool()
 
@@ -1126,10 +1260,18 @@ def atomic_write_text(path: str, text: str) -> None:
         raise
 
 
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
 def build_stats_payload(
     stats: Stats,
     store: InsightStore | ResponseStore,
     responses: ResponseStore | None = None,
+    advisories: AdvisoryQueue | None = None,
 ) -> dict:
     """Honest stats.  Definitions:
 
@@ -1150,6 +1292,7 @@ def build_stats_payload(
         if responses is not None
         else store if isinstance(store, ResponseStore) else RESPONSES
     )
+    advisories = advisories if advisories is not None else ADVISORIES
     persisted = snap["persisted"]
     discarded = (
         snap["discarded_empty"] + snap["discarded_finish"] + snap["persist_errors"]
@@ -1201,7 +1344,11 @@ def build_stats_payload(
         "finish_stop": snap["finish_reason"].get("stop", 0),
         "finish_length": snap["finish_reason"].get("length", 0),
         "advisories": snap["advisories"],
-        "advisories_queue": ADVISORIES_PATH,
+        "advisories_queue": advisories.path,
+        "advisories_written": advisories.written,
+        "advisories_duplicates": advisories.duplicates,
+        "advisories_path": advisories.path,
+        "advisories_queue_bytes": _file_size(advisories.path),
         "advisory_errors": snap["advisory_errors"],
         "fallback_requests": snap["fallback_requests"],
         "fallback_usable": snap["fallback_usable"],
@@ -1224,10 +1371,11 @@ def write_stats(
     stats: Stats | None = None,
     store: InsightStore | None = None,
     responses: ResponseStore | None = None,
+    advisories: AdvisoryQueue | None = None,
 ) -> dict:
     stats = stats if stats is not None else STATS
     store = store if store is not None else INSIGHTS
-    payload = build_stats_payload(stats, store, responses)
+    payload = build_stats_payload(stats, store, responses, advisories)
     with _write_lock:
         atomic_write_json(path, payload)
     return payload
@@ -1278,10 +1426,14 @@ def write_focus(path: str, store: InsightStore | None = None) -> None:
 # shutdown is never consumed, which is exactly the "answer then throw away"
 # waste this loop is meant to remove.
 def focus_paths() -> list[str]:
+    # dsh-worker-loop.sh prefers .runtime/rpm/optimization.md and falls back to
+    # dsh-focus.md, so BOTH must be written even when the hammer is started
+    # directly (RPM_ADVISORY_DIR is only exported by supervisor.sh).
     paths = [FOCUS_PATH]
-    advisory = os.environ.get("RPM_ADVISORY_DIR", "").strip()
-    if advisory:
-        paths.append(os.path.join(advisory, "optimization.md"))
+    advisory = os.environ.get("RPM_ADVISORY_DIR", "").strip() or os.path.join(
+        ROOT, ".runtime", "rpm"
+    )
+    paths.append(os.path.join(advisory, "optimization.md"))
     seen: set[str] = set()
     out: list[str] = []
     for path in paths:
@@ -1292,6 +1444,41 @@ def focus_paths() -> list[str]:
     return out
 
 
+PLAYBOOK_PATH = os.environ.get("RPM_PLAYBOOK_PATH", "").strip()
+PLAYBOOK_MAX_LINES = max(3, _env_int("RPM_PLAYBOOK_MAX_LINES", 10))
+
+
+def write_playbook(path: str, store: InsightStore | None = None) -> None:
+    """Publish top insights as the hub playbook the mingyue brain reads.
+
+    ``crates/mingyue-core/src/tools.rs::playbook_block`` reads
+    ``state/mingyue/playbook.md`` and injects up to 10 bullet lines into every
+    lane's system prompt.  Without this writer the file went stale (or never
+    existed), so CodeFlow answers reached no brain turn -- a silent workflow
+    gap.  Format matches what playbook_block parses: ``- [tag] text`` lines,
+    header/HTML comment skipped.
+    """
+    store = store if store is not None else INSIGHTS
+    snap = store.snapshot(limit=PLAYBOOK_MAX_LINES)
+    lines = [
+        "# 团队顾问建议（由 CodeFlow RPM 答案自动生成，低可信，只作启发）",
+        f"<!-- ts={int(time.time())} unique={snap['unique']} model={MODEL} -->",
+    ]
+    for item in snap["top"]:
+        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        if not text:
+            continue
+        tag = str(item.get("tag") or "rpm")[:24]
+        if len(text) > 180:
+            text = text[:179].rstrip() + "…"
+        lines.append(f"- [{tag}] {text}")
+        if len(lines) >= PLAYBOOK_MAX_LINES + 2:
+            break
+    if len(lines) == 2:
+        return  # never overwrite a good playbook with an empty one
+    atomic_write_text(path, "\n".join(lines) + "\n")
+
+
 def publish_focus(store: InsightStore | None = None) -> None:
     """Write every focus target atomically; one failure never blocks the rest."""
     for path in focus_paths():
@@ -1299,6 +1486,11 @@ def publish_focus(store: InsightStore | None = None) -> None:
             write_focus(path, store)
         except Exception as exc:  # noqa: BLE001 - publishing is best-effort
             log_rare(f"focus write failed ({path}): {exc}")
+    if PLAYBOOK_PATH:
+        try:
+            write_playbook(PLAYBOOK_PATH, store)
+        except Exception as exc:  # noqa: BLE001 - publishing is best-effort
+            log_rare(f"playbook write failed ({PLAYBOOK_PATH}): {exc}")
 
 
 def flush_all(
@@ -1525,6 +1717,19 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                     int(latency * 1000),
                 )
                 STATS.record_response_outcome(outcome)
+                # Feed the reviewed work queue too: taskboard.py reads
+                # advisories.jsonl, so a persisted answer reaches a dsh worker
+                # even after responses.jsonl rotates past it.
+                if outcome == "persisted":
+                    ok = ADVISORIES.add(
+                        prompt_id,
+                        tag,
+                        prompt,
+                        content,
+                        parsed["finish_reason"],
+                        parsed["usage"],
+                    )
+                    STATS.record_advisory(ok)
                 return
 
             # Empty content.  When reasoning_effort was omitted the model
@@ -2008,6 +2213,7 @@ def selftest() -> int:
             responses_path = os.path.join(tmp, "responses.jsonl")
             store = InsightStore()
             saved = (globals()["FOCUS_PATH"], globals()["RESPONSES"])
+            saved_root = globals()["ROOT"]
             saved_env = os.environ.get("RPM_ADVISORY_DIR")
             try:
                 globals()["FOCUS_PATH"] = os.path.join(tmp, "dsh-focus.md")
@@ -2025,13 +2231,77 @@ def selftest() -> int:
                 stats_payload = build_stats_payload(STATS, store)
                 assert stats_payload["persisted"] >= 0
                 assert "pause_episodes" in stats_payload
+                # Both focus targets must exist even without RPM_ADVISORY_DIR
+                # (dsh-worker-loop.sh reads rpm/optimization.md first).  ROOT is
+                # redirected so the default never touches the live .runtime.
+                os.environ.pop("RPM_ADVISORY_DIR", None)
+                globals()["ROOT"] = tmp
+                paths = focus_paths()
+                assert any(p.endswith(os.path.join("rpm", "optimization.md")) for p in paths), paths
+                publish_focus(store)
+                for path in paths:
+                    with open(path, encoding="utf-8") as handle:
+                        assert "WorldCache" in handle.read(), path
             finally:
                 globals()["FOCUS_PATH"], globals()["RESPONSES"] = saved
+                globals()["ROOT"] = saved_root
                 if saved_env is None:
                     os.environ.pop("RPM_ADVISORY_DIR", None)
                 else:
                     os.environ["RPM_ADVISORY_DIR"] = saved_env
         print("PASS end-to-end focus consumer")
+
+        # Advisories queue: the work queue taskboard.py consumes.  A unique
+        # answer is appended once; a repeat is a duplicate, including after a
+        # restart (the file is reloaded).
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-adv-"
+        ) as tmp:
+            adv_path = os.path.join(tmp, "advisories.jsonl")
+            adv = AdvisoryQueue(adv_path)
+            assert adv.add("p1", "code", "q", "答案一", "stop", {}) is True
+            assert adv.add("p1", "code", "q", "答案一 ", "stop", {}) is False
+            assert adv.add("p1", "code", "q", "答案二", "stop", {}) is True
+            restarted = AdvisoryQueue(adv_path)
+            assert restarted.add("p1", "code", "q", "答案一", "stop", {}) is False
+            with open(adv_path, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            assert len(rows) == 2, rows
+            assert rows[0]["tag"] == "code" and rows[0]["content"] == "答案一"
+            payload = build_stats_payload(STATS, INSIGHTS, None, adv)
+            assert payload["advisories_written"] == 2
+            assert payload["advisories_queue"] == adv_path
+        print("PASS advisories work queue")
+
+        # Playbook: published in the "- [tag] text" shape that
+        # crates/mingyue-core/src/tools.rs::playbook_block parses, and never
+        # clobbered by an empty insight store.
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-pb-"
+        ) as tmp:
+            pb_path = os.path.join(tmp, "playbook.md")
+            pb_store = InsightStore()
+            pb_store.add("code", "q", "把 WorldCache 键改为 u64 哈希", "stop")
+            write_playbook(pb_path, pb_store)
+            body = open(pb_path, encoding="utf-8").read()
+            bullets = [ln for ln in body.splitlines() if ln.startswith("- [")]
+            assert len(bullets) == 1 and "WorldCache" in bullets[0], body
+            assert "<!--" in body  # header comment is skipped by the parser
+            write_playbook(pb_path, InsightStore())  # empty -> must not clobber
+            assert open(pb_path, encoding="utf-8").read() == body
+        print("PASS playbook publication")
+
+        # Reasoning waste guard: the wire payload must carry
+        # reasoning_effort="none".  Any other value (or an omitted field) lets
+        # DeepSeek-V4 Flash spend the whole max_tokens budget on hidden
+        # reasoning, returning empty content with finish_reason=length.
+        wire = build_payload("hello", include_reasoning=reasoning_enabled())
+        if reasoning_enabled():
+            assert wire.get("reasoning_effort") == "none", wire
+        assert build_payload("hello", include_reasoning=False).get(
+            "reasoning_effort"
+        ) is None
+        print("PASS reasoning_effort=none guard")
 
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM

@@ -1,0 +1,32 @@
+# Force CodeFlow DeepSeek-V4.1-Flash to non-thinking mode.
+#
+# Why: this route treats an omitted `reasoning_effort` (and low/medium/high)
+# as "think first". With a small max_tokens the whole budget is consumed by
+# reasoning, content is empty, and finish_reason is `length` — a wasted call.
+# Declaring `off: "none"` makes pi-ai send the wire value `reasoning_effort:
+# "none"` (not omit it), which returns finish_reason=stop with real content.
+- id: llm-pi-ai
+  config:
+    providers:
+      codeflow:
+        name: CodeFlow
+        apiKeyEnv: CODEFLOW_API_KEY
+        api: openai-completions
+        baseURL: https://codeflow.sh/v1
+        compat:
+          supportsDeveloperRole: false
+          supportsReasoningEffort: true
+          maxTokensField: max_tokens
+        models:
+          - id: deepseek-ai/DeepSeek-V4.1-Flash
+            name: DeepSeek-V4.1-Flash (CodeFlow, no-thinking)
+            reasoningEfforts:
+              off: "none"
+              low: "low"
+              medium: "medium"
+              high: "high"
+- id: agent-default-model
+  config:
+    provider: codeflow
+    model: deepseek-ai/DeepSeek-V4.1-Flash
+    reasoningEffort: off

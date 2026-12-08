@@ -42,21 +42,40 @@ Deadline: through **2026-12-13 Asia/Tokyo**. Target: ~5000 RPM via CodeFlow
 ## Workflow: how a CodeFlow answer gets consumed
 
 ```
-rpm-hammer.py ──persist──▶ state/rpm/responses.jsonl   (deduped, bounded 32MB)
+rpm-hammer.py ──persist──▶ state/rpm/advisories.jsonl  (work queue, 1 row/unique answer)
+      │               │    state/rpm/responses.jsonl    (full log, bounded 32MB)
+      │               └──▶ state/mingyue/playbook.md    (read by brain playbook_block)
       │                    .runtime/rpm-insights.json   (top hits by tag)
       └─publish (5s)─────▶ .runtime/rpm/optimization.md + .runtime/dsh-focus.md
                                    │
-dsh-worker-loop.sh build_task() ───┴─▶ every dsh run (analyze: read-only,
-  + .runtime/workers/sections/<wid>.md   edit: worktree) gets the focus lines,
-  + taskboard pending                    the top insights and evidence paths
+taskboard.py ──▶ .runtime/taskboard.json (pending) ─┐
+rpm-consumer.py ──▶ .runtime/workers/sections/<wid>.md ─┤
+                                                        ▼
+dsh-worker-loop.sh build_task() ─▶ every dsh run (analyze: read-only,
+  edit: worktree) gets its claimed work item, focus lines, top insights
 ```
 
+Every link must exist or the answer is "答完即丢":
+
+* `advisories.jsonl` is written by the hammer (`AdvisoryQueue`, deduped by
+  `(prompt_id, content)`, bounded by `RPM_ADVISORIES_MAX_BYTES`) and is the
+  **primary** source for `taskboard.py`; `responses.jsonl` is only a fallback.
+  Before this the hammer counted `advisories` in stats but never wrote the file,
+  so answers that left `responses.jsonl` (rotation) reached no worker.
+* `state/mingyue/playbook.md` is rewritten on every publish tick
+  (`RPM_PLAYBOOK_PATH`, default under the state dir).  The mingyue brain injects
+  its `- [tag] text` lines into every lane prompt, so CodeFlow advice reaches
+  game decisions, not just dsh tasks.  An empty insight store never clobbers it.
 * `reasoning_effort=none` everywhere: hammer payload, mingyue `llm.rs`, dsh
   `dsh-codeflow.patch.yml` overlay and `RPM_REASONING_EFFORT=none` in env.
   `rpm-stats.json.reasoning_tokens` must stay 0; an empty `finish_reason=length`
   answer is retried once with `RPM_FALLBACK_MAX_TOKENS` instead of being wasted.
+  `--selftest` asserts the wire payload carries `reasoning_effort: "none"`.
 * The hammer never spends a request that cannot be used: saturated prompts and
   duplicates are skipped/idle, `RPM_PAUSED` makes it wait at 0 requests.
+* A dsh run that times out or whose resume fails does **not** commit its keys,
+  so the work item stays claimable instead of being blocked for
+  `RPM_INSIGHT_REUSE_SEC`.  A heartbeat ticker keeps long runs marked alive.
 * `rpm-ctl.sh pause|resume|status|smoke` — one-key control. Pause is the safe
   default; resume only after `status` shows persisted > 0 and a fresh focus.
 

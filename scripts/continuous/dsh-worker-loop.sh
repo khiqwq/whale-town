@@ -209,28 +209,46 @@ while (( runs < MAX_RUNS )); do
 
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
   rc=0
+  # Capture only THIS run's output: grepping the tail of the whole log let a
+  # previous run's error trigger a bogus resume and, worse, commit keys for a
+  # run that never answered.
+  RUN_START_LINE=$(( $(wc -l <"$LOG" 2>/dev/null || echo 0) + 1 ))
   {
     echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
+    # A run can legitimately last up to RUN_TIMEOUT; without this ticker the
+    # heartbeat freezes and status/supervisor mistake a busy worker for a dead
+    # one (then respawn it into a second, redundant request).
+    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
+    HB_TICKER=$!
     timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --approval-policy never --permission-mode danger-full-access \
       "${PATCH_ARGS[@]}" \
       --add-dir "$ROOT" --add-dir "$WORKDIR" \
       "$(build_task)" || rc=$?
+    kill "$HB_TICKER" 2>/dev/null || true
+    wait "$HB_TICKER" 2>/dev/null || true
     echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
+  # Bounded slice of this run's output (a long run must not fill memory).
+  RUN_OUT=$(tail -n +"$RUN_START_LINE" "$LOG" 2>/dev/null | tail -n 2000 || true)
   # 2) Retry the SAME session once on a transient model error: a completed
   #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
   #    gets one continuation instead of a fresh, contextless prompt.
   if [[ "$rc" -ne 124 && -n "${DSH_RETRY_ON_ERROR:-1}" && "$DSH_RETRY_ON_ERROR" != 0 ]]; then
-    if tail -n 400 "$LOG" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
-       ! tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL'; then
-      SID=$(sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' "$LOG" | tail -n 1)
+    if printf '%s' "$RUN_OUT" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
+       ! printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL'; then
+      SID=$(printf '%s' "$RUN_OUT" | sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' | tail -n 1)
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
+        resume_rc=0
         timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --session-id "$SID" --approval-policy never \
           --permission-mode danger-full-access "${PATCH_ARGS[@]}" \
           --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
-          || echo "dsh_resume_exit:$?" >>"$LOG"
+          || resume_rc=$?
+        echo "dsh_resume_exit:$resume_rc" >>"$LOG"
+        # A failed resume must not count as "finished": keep the keys
+        # claimable instead of blocking them for RPM_INSIGHT_REUSE_SEC.
+        if [[ "$resume_rc" -ne 0 ]]; then rc=124; fi
       fi
     fi
   fi
@@ -240,7 +258,7 @@ while (( runs < MAX_RUNS )); do
   # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
   #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
   if [[ -f "$LOG" ]]; then
-    tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL' \
+    printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL' \
       && echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
     if [[ "$MODE" == "edit" ]]; then
       if git -C "$WORKDIR" status --porcelain 2>/dev/null | grep -q .; then
