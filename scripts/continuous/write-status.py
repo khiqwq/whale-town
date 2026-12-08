@@ -1,10 +1,34 @@
 #!/usr/bin/env python3
-import json, os, re, time, pathlib
+import json, os, re, sys, time, pathlib
 from datetime import datetime, timedelta, timezone
 
 R = pathlib.Path('/workspace/whale-town/.runtime')
 W = R / 'workers'
 JST = timezone(timedelta(hours=9))
+
+
+def warn(msg):
+    """A corrupt state file must be visible, not silently reported as zero."""
+    print(f'write-status: WARN {msg}', file=sys.stderr)
+
+
+def load_json(path, default):
+    """Parse a state file; only 'absent' and 'corrupt' fall back to default.
+
+    Permission/IO errors are re-raised (a status report built from an unreadable
+    file would claim 0 instead of failing loudly), and a corrupt file is
+    reported on stderr before falling back.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return default
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        warn(f'{path.name} is not valid JSON ({exc}); using default')
+        return default
+    return data if isinstance(data, dict) else default
 
 
 def read_pid(p):
@@ -150,16 +174,10 @@ if W.exists():
             if pid_matches(pid, 'git-sync-loop.sh'):
                 gitp = pid
 
-rpm_stats = {}
+rpm_stats = load_json(R / 'rpm-stats.json', {})
 rpm = None
 rpm_usable = 0
 rpm_waste_share = 0.0
-try:
-    rpm_stats = json.loads((R / 'rpm-stats.json').read_text())
-    if not isinstance(rpm_stats, dict):
-        rpm_stats = {}
-except Exception:
-    rpm_stats = {}
 
 try:
     rpm = rpm_stats.get('approx_rpm')
@@ -249,11 +267,8 @@ resp_rows, resp_bytes = responses_rows()
 section_dir = W / 'sections'
 section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else 0
 task_files = list(W.glob('dsh-worker-*.task'))
-try:
-    board = json.loads((R / 'taskboard.json').read_text())
-    board_pending = len(board.get('pending') or []) if isinstance(board, dict) else 0
-except Exception:
-    board_pending = 0
+board = load_json(R / 'taskboard.json', {})
+board_pending = len(board.get('pending') or [])
 task_age = min(
     (file_age(p) for p in task_files if file_age(p) is not None), default=None)
 

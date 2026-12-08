@@ -40,6 +40,9 @@ BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.js
 MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
 TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
 MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
+# Pending titles are re-injected into every dsh prompt; keep them short enough
+# that MAX_ITEMS of them cannot dominate the task text.
+TITLE_MAX = max(40, int(os.environ.get("RPM_TASKBOARD_TITLE_MAX", "200")))
 
 # Answers that only restate the question or contain no actionable verb are not
 # tasks; they stay in responses.jsonl/insights but never reach the queue.
@@ -175,11 +178,20 @@ def main(argv: list[str]) -> int:
         item_id = content_key(text)
         if item_id in known:
             continue
+        # Titles are capped at TITLE_MAX, not 200: 24 long consults in one file
+        # bloat every dsh prompt.  TITLE_MAX == 200 is byte-for-byte the old
+        # behaviour; a smaller value truncates on a word boundary.
+        if len(text) > TITLE_MAX:
+            cut = text[:TITLE_MAX]
+            space = cut.rfind(" ")
+            if space >= TITLE_MAX // 2:
+                cut = cut[:space]
+            text = cut.rstrip(" ,;:.") + "…"
         pending.append(
             {
                 "id": item_id,
                 "tag": str(row.get("tag") or row.get("prompt_id") or "rpm")[:24],
-                "title": text[:200],
+                "title": text,
                 "status": "pending",
                 "ts": int(row.get("ts") or now),
             }
@@ -188,10 +200,13 @@ def main(argv: list[str]) -> int:
         added += 1
     # TTL + bound: keep the newest.  Age is clamped at 0 so a row stamped in
     # the future (clock skew / a hammer running ahead) is never evicted.
+    before_ttl = len(pending)
     pending = [
         row for row in pending if max(0, now - int(row.get("ts") or now)) <= TTL_SEC
     ]
+    expired = before_ttl - len(pending)
     pending.sort(key=lambda row: -int(row.get("ts") or 0))
+    overflow = max(0, len(pending) - MAX_ITEMS)
     pending = pending[:MAX_ITEMS]
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
@@ -212,6 +227,8 @@ def main(argv: list[str]) -> int:
                 {
                     "added": added,
                     "skipped_synthetic": skipped_synthetic,
+                    "expired": expired,
+                    "overflow": overflow,
                     "pending": len(pending),
                     "sources": sources,
                     "sources_present": sources_present,
@@ -222,7 +239,8 @@ def main(argv: list[str]) -> int:
     else:
         print(
             f"taskboard: +{added} pending={len(pending)} sources={len(sources)} "
-            f"skipped_synthetic={skipped_synthetic}"
+            f"skipped_synthetic={skipped_synthetic} expired={expired} "
+            f"overflow={overflow}"
         )
     return 0
 
