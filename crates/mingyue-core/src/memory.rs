@@ -431,8 +431,7 @@ mod tests {
 
     #[test]
     fn memory_path_stays_inside_memory_dir_for_untrusted_lanes() {
-        let root =
-            std::env::temp_dir().join(format!("mingyue_memory_path_{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("mingyue_memory_path_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
 
