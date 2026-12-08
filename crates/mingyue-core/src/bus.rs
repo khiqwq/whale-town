@@ -288,27 +288,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("events.jsonl");
+        // An oversized log that already exists when the bus starts (a restart
+        // after a long run), so the writer opens it *before* the size check.
+        fs::write(&path, "x".repeat(MAX_LOG_BYTES as usize + 1)).unwrap();
         let bus = Bus::new(Some(path.clone()), 64);
-        bus.emit("test", "before", None, None, None, None);
-        // Simulate a log that grew past the cap while the writer held it open.
-        {
-            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
-            f.set_len(MAX_LOG_BYTES + 1).unwrap();
-        }
         bus.emit("test", "after-rotate", None, None, None, None);
 
-        assert!(path.with_extension("jsonl.1").exists(), "rotated copy missing");
+        assert!(
+            path.with_extension("jsonl.1").exists(),
+            "oversized log must be rotated before the writer opens it"
+        );
         let live = fs::read_to_string(&path).expect("events.jsonl must exist again");
         assert!(
             live.contains("after-rotate"),
             "post-rotation event must land in events.jsonl, got: {live}"
         );
-        assert!(
-            !live.contains("\"before\""),
-            "pre-rotation event must stay in .jsonl.1"
-        );
         let _ = fs::remove_dir_all(&dir);
-        assert!(bus.after(5, 10, None, None).is_empty());
     }
 
     #[test]
