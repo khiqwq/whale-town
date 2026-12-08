@@ -1344,10 +1344,11 @@ def build_stats_payload(
         "finish_stop": snap["finish_reason"].get("stop", 0),
         "finish_length": snap["finish_reason"].get("length", 0),
         "advisories": snap["advisories"],
-        "advisories_queue": ADVISORIES_PATH,
+        "advisories_queue": advisories.path,
         "advisories_written": advisories.written,
         "advisories_duplicates": advisories.duplicates,
-        "advisories_queue_bytes": _file_size(ADVISORIES_PATH),
+        "advisories_path": advisories.path,
+        "advisories_queue_bytes": _file_size(advisories.path),
         "advisory_errors": snap["advisory_errors"],
         "fallback_requests": snap["fallback_requests"],
         "fallback_usable": snap["fallback_usable"],
@@ -1425,10 +1426,14 @@ def write_focus(path: str, store: InsightStore | None = None) -> None:
 # shutdown is never consumed, which is exactly the "answer then throw away"
 # waste this loop is meant to remove.
 def focus_paths() -> list[str]:
+    # dsh-worker-loop.sh prefers .runtime/rpm/optimization.md and falls back to
+    # dsh-focus.md, so BOTH must be written even when the hammer is started
+    # directly (RPM_ADVISORY_DIR is only exported by supervisor.sh).
     paths = [FOCUS_PATH]
-    advisory = os.environ.get("RPM_ADVISORY_DIR", "").strip()
-    if advisory:
-        paths.append(os.path.join(advisory, "optimization.md"))
+    advisory = os.environ.get("RPM_ADVISORY_DIR", "").strip() or os.path.join(
+        ROOT, ".runtime", "rpm"
+    )
+    paths.append(os.path.join(advisory, "optimization.md"))
     seen: set[str] = set()
     out: list[str] = []
     for path in paths:
@@ -2208,6 +2213,7 @@ def selftest() -> int:
             responses_path = os.path.join(tmp, "responses.jsonl")
             store = InsightStore()
             saved = (globals()["FOCUS_PATH"], globals()["RESPONSES"])
+            saved_root = globals()["ROOT"]
             saved_env = os.environ.get("RPM_ADVISORY_DIR")
             try:
                 globals()["FOCUS_PATH"] = os.path.join(tmp, "dsh-focus.md")
@@ -2225,13 +2231,77 @@ def selftest() -> int:
                 stats_payload = build_stats_payload(STATS, store)
                 assert stats_payload["persisted"] >= 0
                 assert "pause_episodes" in stats_payload
+                # Both focus targets must exist even without RPM_ADVISORY_DIR
+                # (dsh-worker-loop.sh reads rpm/optimization.md first).  ROOT is
+                # redirected so the default never touches the live .runtime.
+                os.environ.pop("RPM_ADVISORY_DIR", None)
+                globals()["ROOT"] = tmp
+                paths = focus_paths()
+                assert any(p.endswith(os.path.join("rpm", "optimization.md")) for p in paths), paths
+                publish_focus(store)
+                for path in paths:
+                    with open(path, encoding="utf-8") as handle:
+                        assert "WorldCache" in handle.read(), path
             finally:
                 globals()["FOCUS_PATH"], globals()["RESPONSES"] = saved
+                globals()["ROOT"] = saved_root
                 if saved_env is None:
                     os.environ.pop("RPM_ADVISORY_DIR", None)
                 else:
                     os.environ["RPM_ADVISORY_DIR"] = saved_env
         print("PASS end-to-end focus consumer")
+
+        # Advisories queue: the work queue taskboard.py consumes.  A unique
+        # answer is appended once; a repeat is a duplicate, including after a
+        # restart (the file is reloaded).
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-adv-"
+        ) as tmp:
+            adv_path = os.path.join(tmp, "advisories.jsonl")
+            adv = AdvisoryQueue(adv_path)
+            assert adv.add("p1", "code", "q", "答案一", "stop", {}) is True
+            assert adv.add("p1", "code", "q", "答案一 ", "stop", {}) is False
+            assert adv.add("p1", "code", "q", "答案二", "stop", {}) is True
+            restarted = AdvisoryQueue(adv_path)
+            assert restarted.add("p1", "code", "q", "答案一", "stop", {}) is False
+            with open(adv_path, encoding="utf-8") as handle:
+                rows = [json.loads(line) for line in handle if line.strip()]
+            assert len(rows) == 2, rows
+            assert rows[0]["tag"] == "code" and rows[0]["content"] == "答案一"
+            payload = build_stats_payload(STATS, INSIGHTS, None, adv)
+            assert payload["advisories_written"] == 2
+            assert payload["advisories_queue"] == adv_path
+        print("PASS advisories work queue")
+
+        # Playbook: published in the "- [tag] text" shape that
+        # crates/mingyue-core/src/tools.rs::playbook_block parses, and never
+        # clobbered by an empty insight store.
+        with tempfile.TemporaryDirectory(
+            prefix="rpm-hammer-pb-"
+        ) as tmp:
+            pb_path = os.path.join(tmp, "playbook.md")
+            pb_store = InsightStore()
+            pb_store.add("code", "q", "把 WorldCache 键改为 u64 哈希", "stop")
+            write_playbook(pb_path, pb_store)
+            body = open(pb_path, encoding="utf-8").read()
+            bullets = [ln for ln in body.splitlines() if ln.startswith("- [")]
+            assert len(bullets) == 1 and "WorldCache" in bullets[0], body
+            assert "<!--" in body  # header comment is skipped by the parser
+            write_playbook(pb_path, InsightStore())  # empty -> must not clobber
+            assert open(pb_path, encoding="utf-8").read() == body
+        print("PASS playbook publication")
+
+        # Reasoning waste guard: the wire payload must carry
+        # reasoning_effort="none".  Any other value (or an omitted field) lets
+        # DeepSeek-V4 Flash spend the whole max_tokens budget on hidden
+        # reasoning, returning empty content with finish_reason=length.
+        wire = build_payload("hello", include_reasoning=reasoning_enabled())
+        if reasoning_enabled():
+            assert wire.get("reasoning_effort") == "none", wire
+        assert build_payload("hello", include_reasoning=False).get(
+            "reasoning_effort"
+        ) is None
+        print("PASS reasoning_effort=none guard")
 
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM
