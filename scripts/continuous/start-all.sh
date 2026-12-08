@@ -13,15 +13,19 @@ export WHALE_ROOT="$ROOT"
 cd "$ROOT"
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers"
 
+# shellcheck disable=SC1091
+if [[ -f "$ROOT/scripts/continuous/env-lib.sh" ]]; then
+  source "$ROOT/scripts/continuous/env-lib.sh"
+else
+  source "$RUNTIME/env-lib.sh"
+fi
+whale_load_env "$ROOT"
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+
 if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
   echo "past deadline 2026-12-13 Asia/Tokyo; refusing start" >&2
   exit 0
 fi
-
-# shellcheck disable=SC1091
-set -a; source "$RUNTIME/env"; set +a
-export PATH="/home/box/.cargo/bin:/home/box/.local/bin:${PATH_EXTRA:-}:$PATH"
-export DSH_PERMISSION_MODE=danger-full-access
 
 pid_matches() {
   local pid="${1:-}" marker="${2:-}"
@@ -53,9 +57,14 @@ start_tailscale_keepalive() {
     echo "[start-all] tailscale present but sudo -n unavailable; keepalive not started"
     return 0
   fi
-  nohup bash "$ts_script" >>"$RUNTIME/logs/tailscale-keepalive.out" 2>&1 &
+  local log="$RUNTIME/logs/tailscale-keepalive.out"
+  if [[ -e "$log" && ! -w "$log" ]]; then
+    chmod u+w "$log" 2>/dev/null || true
+    [[ -w "$log" ]] || log="$log.alternate"
+  fi
+  nohup bash "$ts_script" >>"$log" 2>&1 &
   echo $! >"$pidfile"
-  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile")"
+  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile") log=$log"
 }
 
 # build mingyue if missing
@@ -75,13 +84,18 @@ if [[ -f "$RUNTIME/supervisor.pid" ]]; then
   rm -f "$RUNTIME/supervisor.pid" 2>/dev/null || true
 fi
 
-nohup "$RUNTIME/supervisor.sh" >>"$RUNTIME/logs/supervisor.log" 2>&1 &
+# Prefer the durable supervisor so a stale .runtime copy can never pin old code.
+SUP="$ROOT/scripts/continuous/supervisor.sh"
+[[ -f "$SUP" ]] || SUP="$RUNTIME/supervisor.sh"
+sup_log="$RUNTIME/logs/supervisor.log"
+if [[ -e "$sup_log" && ! -w "$sup_log" ]]; then
+  chmod u+w "$sup_log" 2>/dev/null || true
+  [[ -w "$sup_log" ]] || sup_log="$sup_log.alternate"
+fi
+nohup bash "$SUP" >>"$sup_log" 2>&1 &
 echo $! >"$RUNTIME/supervisor.pid"
 sleep 2
-echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid")"
+echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid") log=$sup_log"
+echo "[start-all] rpm_paused=$(whale_rpm_paused && echo 1 || echo 0)"
 # nudge status
-python3 - <<'PY' >"$RUNTIME/status.json" || true
-import json,time,pathlib
-p=pathlib.Path('/workspace/whale-town/.runtime/status.json')
-print(json.dumps({"ok":True,"phase":"starting","ts":int(time.time())}))
-PY
+python3 "$(if [[ -f "$ROOT/scripts/continuous/write-status.py" ]]; then printf '%s' "$ROOT/scripts/continuous/write-status.py"; else printf '%s' "$RUNTIME/write-status.py"; fi)" >/dev/null 2>&1 || true

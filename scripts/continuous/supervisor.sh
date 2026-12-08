@@ -1,16 +1,26 @@
 #!/usr/bin/env bash
+# WHA-1 supervisor: 20s cycle, single instance (flock), restarts any worker
+# whose pid/cmdline no longer validates.
+#
+# Safety rules:
+#  * Never crash on unset variables (env-lib.sh + ${X:-default} everywhere).
+#  * Only ever signals processes whose /proc/<pid>/cmdline contains a script
+#    path under $ROOT/scripts/continuous or $RUNTIME, and that are not one of
+#    this supervisor's live workers.
+#  * Never touches interactive `dsh` agents (their cmdline has no
+#    dsh-worker-loop.sh), the sandbox supervisor ("sand-supervisor") or any
+#    "dsh"-named harness helper.
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
 # shellcheck disable=SC1091
-set -a; source "$RUNTIME/env"; set +a
-export PATH="/home/box/.cargo/bin:/home/box/.local/bin:${PATH_EXTRA:-}:$PATH"
-export DSH_PERMISSION_MODE=danger-full-access
-case "${DSH_TELEMETRY_MODE:-DISABLED}" in
-  OFF|off|0|"") export DSH_TELEMETRY_MODE=DISABLED ;;
-  *) export DSH_TELEMETRY_MODE="${DSH_TELEMETRY_MODE:-DISABLED}" ;;
-esac
-export CODEFLOW_UA="${CODEFLOW_UA:-Mozilla/5.0 (compatible; whale-supervisor/1.0)}"
+if [[ -f "$ROOT/scripts/continuous/env-lib.sh" ]]; then
+  source "$ROOT/scripts/continuous/env-lib.sh"
+else
+  source "$RUNTIME/env-lib.sh"
+fi
+whale_load_env "$ROOT"
+export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
 
@@ -27,10 +37,48 @@ N_ANALYZE="${DSH_ANALYZE_WORKERS:-6}"
 N_EDIT="${DSH_EDIT_WORKERS:-2}"
 export RPM_HAMMER_CONCURRENCY="${RPM_HAMMER_CONCURRENCY:-220}"
 export RPM_TARGET="${RPM_TARGET:-5000}"
-export RPM_STATS_PATH="$RUNTIME/rpm-stats.json"
-export RPM_ADVISORY_DIR="$RUNTIME/rpm"
-export RPM_PLAYBOOK_PATH="$ROOT/state/mingyue/playbook.md"
-export RPM_FOCUS_PATH="$RUNTIME/dsh-focus.md"
+export RPM_STATS_PATH="${RPM_STATS_PATH:-$RUNTIME/rpm-stats.json}"
+export RPM_INSIGHTS_PATH="${RPM_INSIGHTS_PATH:-$RUNTIME/rpm-insights.json}"
+export RPM_ADVISORY_DIR="${RPM_ADVISORY_DIR:-$RUNTIME/rpm}"
+export RPM_PLAYBOOK_PATH="${RPM_PLAYBOOK_PATH:-$ROOT/state/mingyue/playbook.md}"
+export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
+SELF_PID="$$"
+STRAY_REAP="${DSH_STRAY_REAP:-1}"
+RPM_QUARTERS="${RPM_HAMMER_QUARTERS:-16}"
+
+LOGF="$RUNTIME/logs/supervisor.log"
+logf() {
+  local f="$LOGF" tmp
+  if [[ -e "$f" && ! -w "$f" ]]; then
+    chmod u+w "$f" 2>/dev/null || true
+  fi
+  if [[ -e "$f" && ! -w "$f" ]]; then
+    f="$LOGF.alternate"
+    if [[ ! -f "$LOGF.alternate-note" ]]; then
+      echo "$(date -Is) supervisor.log not writable; logging to $f" >>"$f" 2>/dev/null || true
+      : >"$LOGF.alternate-note" 2>/dev/null || true
+    fi
+  fi
+  printf '%s %s\n' "$(date -Is)" "$*" >>"$f" 2>/dev/null || true
+}
+
+# pick a writable log path for a background worker: $log, else $log.alternate
+log_target() {
+  local log="$1"
+  if [[ -e "$log" && ! -w "$log" ]]; then chmod u+w "$log" 2>/dev/null || true; fi
+  if [[ ! -e "$log" ]] || [[ -w "$log" ]]; then
+    printf '%s' "$log"; return 0
+  fi
+  printf '%s' "$log.alternate"
+}
+
+log_writable() {
+  local log="$1"
+  if [[ -e "$log" && ! -w "$log" ]]; then return 1; fi
+  local dir; dir=$(dirname "$log")
+  [[ -w "$dir" ]] || return 1
+  return 0
+}
 
 pid_matches() {
   local pid="${1:-}" marker="${2:-}"
@@ -42,6 +90,70 @@ pid_matches() {
 }
 
 alive() { pid_matches "${1:-}" "${2:-}"; }
+
+# The two accepted spellings of a loop script (durable tree, runtime copy).
+loop_paths() {
+  local name="$1"
+  printf '%s\n%s\n' "$ROOT/scripts/continuous/$name" "$RUNTIME/$name"
+}
+
+# All pids whose cmdline contains one of $@ as a substring (self excluded).
+pids_with_cmd() {
+  local marker pid cmdline
+  for pid in /proc/[0-9]*; do
+    pid="${pid#/proc/}"
+    [[ "$pid" == "$SELF_PID" ]] && continue
+    cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || continue
+    [[ -n "$cmdline" ]] || continue
+    # Never touch the sandbox/harness supervisor tree.
+    [[ "$cmdline" == *sand-supervisor* ]] && continue
+    for marker in "$@"; do
+      [[ -n "$marker" ]] || continue
+      if [[ "$cmdline" == *"$marker"* ]]; then
+        printf '%s\n' "$pid"
+        break
+      fi
+    done
+  done
+}
+
+# Is $1 one of this supervisor's live workers (by pid file or descendant)?
+is_supervised() {
+  local pid="$1" f p
+  [[ -n "$pid" ]] || return 1
+  if [[ -f "$RUNTIME/supervisor.pid" ]]; then
+    p=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+    [[ "$p" == "$SELF_PID" ]] || return 1
+  fi
+  for f in "$RUNTIME"/workers/*.pid; do
+    [[ -f "$f" ]] || continue
+    p=$(cat "$f" 2>/dev/null || true)
+    if [[ "$p" == "$pid" ]]; then return 0; fi
+  done
+  # Descendant of this supervisor?  (children close fd 8 but stay in our tree
+  # until they are re-parented; ppid check covers the normal case)
+  p=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+  if [[ "$p" == "$SELF_PID" ]]; then return 0; fi
+  return 1
+}
+
+# Recursively terminate a pid and its descendants (e.g. the `dsh` child of a
+# worker loop).  SIGTERM first, then SIGKILL after a short grace period.
+kill_tree() {
+  local pid="$1" child i
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 0
+  [[ "$pid" == "$SELF_PID" || "$pid" == "1" ]] && return 0
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_tree "$child"
+  done
+  kill -TERM "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.2
+  done
+  kill -KILL "$pid" 2>/dev/null || true
+  return 0
+}
 
 script_path() {
   local name="$1"
@@ -81,14 +193,28 @@ backoff_delay() {
   printf '%s' "$delay"
 }
 
+# Recover the pid of an already-running instance of a loop script (e.g. after
+# the supervisor itself was restarted and pid files were lost).  Prints the
+# pid or nothing.
+recover_pid() {
+  local marker="$1" pid
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    printf '%s' "$pid"
+    return 0
+  done < <(pids_with_cmd "$marker")
+  return 0
+}
+
 # Start a named background worker unless a live process with the expected
 # cmdline marker already exists.  Quick repeated exits get exponential backoff.
+# Extra arguments after `--` are passed to the child.
 start_bg() {
   local name="$1" marker="$2"; shift 2
   local pidfile="$RUNTIME/workers/${name}.pid"
   local state="$RUNTIME/workers/${name}.state"
   local log="$RUNTIME/logs/${name}.log"
-  local now pid failures last_start next_start delay
+  local now pid failures last_start next_start delay target
   now=$(date +%s)
   pid=""
   if [[ -f "$pidfile" ]]; then pid=$(cat "$pidfile" 2>/dev/null || true); fi
@@ -105,6 +231,22 @@ start_bg() {
     return 0
   fi
 
+  # Lost pid file / stale pid: adopt a running instance whose cmdline matches
+  # the exact marker (never a bare "dsh-worker-loop.sh" substring, which would
+  # make every worker adopt the same pid).
+  if [[ -z "$pid" || ! -d "/proc/$pid" ]]; then
+    local found
+    found=$(recover_pid "$marker")
+    if [[ -n "$found" ]] && pid_matches "$found" "$marker"; then
+      echo "$found" >"$pidfile"
+      logf "[supervisor] $name already running pid=$found (recovered from cmdline)"
+      if (( last_start == 0 )); then
+        state_put "$state" "failures=0" "last_start=$((now - 3600))" "next_start=0"
+      fi
+      return 0
+    fi
+  fi
+
   rm -f "$pidfile" 2>/dev/null || true
 
   if (( next_start > 0 )); then
@@ -119,14 +261,23 @@ start_bg() {
     delay=$(backoff_delay "$failures" 30)
     next_start=$(( now + delay ))
     state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
-    echo "[supervisor] $name quick exit; backoff ${delay}s (failures=$failures)" >>"$RUNTIME/logs/supervisor.log"
+    logf "[supervisor] $name quick exit; backoff ${delay}s (failures=$failures)"
     return 0
   fi
 
-  nohup "$@" >>"$log" 2>&1 8>&- &
+  target=$(log_target "$log")
+  if [[ "$target" != "$log" ]]; then
+    logf "[supervisor] $log not writable; $name logging to $target"
+  fi
+  if ! log_writable "$target"; then
+    logf "[supervisor] $name: no writable log ($target); not starting"
+    return 0
+  fi
+  nohup "$@" >>"$target" 2>&1 8>&- 9>&- &
   pid=$!
   echo "$pid" >"$pidfile"
   state_put "$state" "failures=$failures" "last_start=$now" "next_start=0"
+  return 0
 }
 
 ensure_mingyue() {
@@ -134,10 +285,10 @@ ensure_mingyue() {
   local pidfile="$RUNTIME/mingyue.pid"
   local state="$RUNTIME/workers/mingyue.state"
   local log="$RUNTIME/logs/mingyue.log"
-  local now pid failures last_start next_start delay healthy stray
+  local now pid failures last_start next_start delay healthy stray target
 
   if [[ ! -x "$bin" ]]; then
-    echo "[supervisor] building mingyue..." >>"$RUNTIME/logs/supervisor.log"
+    logf "[supervisor] building mingyue..."
     (cd "$ROOT" && cargo build --release -p mingyue-server --bin mingyue) >>"$RUNTIME/logs/build-mingyue.log" 2>&1 || true
   fi
   [[ -x "$bin" ]] || return 0
@@ -181,7 +332,7 @@ ensure_mingyue() {
 
     # Give a fresh process time to bind before treating a probe as fatal.
     if (( now - last_start < 60 )); then
-      echo "[supervisor] mingyue health probe failed during startup grace" >>"$RUNTIME/logs/supervisor.log"
+      logf "[supervisor] mingyue health probe failed during startup grace"
       return 0
     fi
 
@@ -191,7 +342,7 @@ ensure_mingyue() {
     delay=$(backoff_delay "$failures" 30)
     next_start=$(( now + delay ))
     state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
-    echo "[supervisor] mingyue unhealthy; restart in ${delay}s (failures=$failures)" >>"$RUNTIME/logs/supervisor.log"
+    logf "[supervisor] mingyue unhealthy; restart in ${delay}s (failures=$failures)"
     kill "$pid" 2>/dev/null || true
     sleep 1
     kill -9 "$pid" 2>/dev/null || true
@@ -210,15 +361,20 @@ ensure_mingyue() {
     delay=$(backoff_delay "$failures" 30)
     next_start=$(( now + delay ))
     state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
-    echo "[supervisor] mingyue quick exit; backoff ${delay}s (failures=$failures)" >>"$RUNTIME/logs/supervisor.log"
+    logf "[supervisor] mingyue quick exit; backoff ${delay}s (failures=$failures)"
     return 0
   fi
 
-  nohup "$bin" --live --no-browser >>"$log" 2>&1 8>&- &
+  target=$(log_target "$log")
+  if ! log_writable "$target"; then
+    logf "[supervisor] mingyue: no writable log ($target); not starting"
+    return 0
+  fi
+  nohup "$bin" --live --no-browser >>"$target" 2>&1 8>&- 9>&- &
   pid=$!
   echo "$pid" >"$pidfile"
   state_put "$state" "failures=$failures" "last_start=$now" "next_start=0"
-  echo "[supervisor] started mingyue pid=$pid" >>"$RUNTIME/logs/supervisor.log"
+  logf "[supervisor] started mingyue pid=$pid"
 }
 
 ensure_tailscale() {
@@ -234,41 +390,140 @@ ensure_tailscale() {
   # The keepalive may need sudo for up/serve/daemon restart; don't start it
   # where sudo would prompt interactively.
   if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
-    echo "[supervisor] tailscale present but sudo -n unavailable; keepalive not started" >>"$RUNTIME/logs/supervisor.log"
+    logf "[supervisor] tailscale present but sudo -n unavailable; keepalive not started"
     return 0
   fi
-  start_bg "tailscale-keepalive" "tailscale-keepalive.sh" bash "$ts_script"
+  start_bg "tailscale-keepalive" "$ts_script" bash "$ts_script"
+}
+
+# Pause-aware RPM hammer.  While $RUNTIME/RPM_PAUSED exists (or RPM_PAUSED=1)
+# the hammer is not (re)started; the pause is logged once per quarter-hour and
+# again on resume, not every cycle.
+RPM_PAUSE_LAST=0
+RPM_PAUSE_STATE=""
+ensure_rpm_hammer() {
+  local rpm pidfile pid now
+  rpm=$(script_path rpm-hammer.py)
+  pidfile="$RUNTIME/workers/rpm-hammer.pid"
+  now=$(date +%s)
+  if whale_rpm_paused; then
+    if [[ "$RPM_PAUSE_STATE" != "paused" ]]; then
+      logf "[supervisor] RPM hammer paused ($RUNTIME/RPM_PAUSED); not starting"
+      RPM_PAUSE_STATE="paused"
+      RPM_PAUSE_LAST=$now
+    elif (( now - RPM_PAUSE_LAST >= RPM_QUARTERS * 60 )); then
+      logf "[supervisor] RPM hammer still paused ($RUNTIME/RPM_PAUSED)"
+      RPM_PAUSE_LAST=$now
+    fi
+    pid=""
+    if [[ -f "$pidfile" ]]; then pid=$(cat "$pidfile" 2>/dev/null || true); fi
+    if [[ -n "$pid" ]] && pid_matches "$pid" "rpm-hammer.py"; then
+      logf "[supervisor] stopping rpm-hammer pid=$pid: paused"
+      kill_tree "$pid"
+    fi
+    rm -f "$pidfile" 2>/dev/null || true
+    return 0
+  fi
+  if [[ "$RPM_PAUSE_STATE" == "paused" ]]; then
+    logf "[supervisor] RPM hammer resumed (no $RUNTIME/RPM_PAUSED)"
+    RPM_PAUSE_STATE=""
+  fi
+  start_bg rpm-hammer "$rpm" python3 "$rpm"
 }
 
 ensure_workers() {
-  local i=0 dsh rpm git
+  local i=0 dsh git wid
   dsh=$(script_path dsh-worker-loop.sh)
-  rpm=$(script_path rpm-hammer.py)
   git=$(script_path git-sync-loop.sh)
   while [[ $i -lt $N_ANALYZE ]]; do
-    start_bg "dsh-analyze-$i" "dsh-worker-loop.sh" bash "$dsh" "a$i" analyze
+    wid="a$i"
+    start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
     i=$((i+1))
   done
   i=0
   while [[ $i -lt $N_EDIT ]]; do
-    start_bg "dsh-edit-$i" "dsh-worker-loop.sh" bash "$dsh" "e$i" edit
+    wid="e$i"
+    start_bg "dsh-edit-$i" "$dsh $wid" bash "$dsh" "$wid" edit "$RUNTIME/logs/dsh-worker-$wid.log"
     i=$((i+1))
   done
-  start_bg rpm-hammer "rpm-hammer.py" python3 "$rpm"
-  start_bg git-sync "git-sync-loop.sh" bash "$git"
+  ensure_rpm_hammer
+  start_bg git-sync "$git" bash "$git"
 }
 
-echo "$(date -Is) supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY" >>"$RUNTIME/logs/supervisor.log"
+# Kill worker loops (and their dsh children) that are not supervised by us.
+# A process qualifies only if its cmdline contains
+#   $ROOT/scripts/continuous/dsh-worker-loop.sh  or  $RUNTIME/dsh-worker-loop.sh
+# and it is not one of our live workers (pid files / our descendants).
+reap_stray_workers() {
+  [[ "$STRAY_REAP" == "1" ]] || return 0
+  local pid ppid cmd killed=0
+  while IFS= read -r pid; do
+    [[ -n "$pid" ]] || continue
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [[ "$pid" == "$SELF_PID" ]] && continue
+    if is_supervised "$pid"; then continue; fi
+    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+    if [[ -n "$ppid" ]] && is_supervised "$ppid"; then continue; fi
+    cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+    # Belt and braces: re-check both markers right before signalling.
+    if [[ "$cmd" != *"$ROOT/scripts/continuous/dsh-worker-loop.sh"* && \
+          "$cmd" != *"$RUNTIME/dsh-worker-loop.sh"* ]]; then
+      continue
+    fi
+    if [[ "$cmd" == *sand-supervisor* || "$cmd" == *supervisor.sh* ]]; then
+      continue
+    fi
+    logf "[supervisor] reaping stray worker pid=$pid ppid=${ppid:-?} cmd=$(printf '%s' "$cmd" | cut -c1-200)"
+    kill_tree "$pid"
+    # pkill -P recursion already covered by kill_tree; make sure nothing of the
+    # worker's own group survives (the worker may have setsid'd children).
+    local g
+    g=$(awk '{print $5}' "/proc/$pid/stat" 2>/dev/null || true)
+    if [[ -n "$g" && "$g" != "$pid" ]] && pgrep -g "$g" -f "$ROOT/scripts/continuous/dsh-worker-loop.sh" >/dev/null 2>&1; then
+      pkill -g "$g" -f "$ROOT/scripts/continuous/dsh-worker-loop.sh" 2>/dev/null || true
+    fi
+    killed=$(( killed + 1 ))
+  done < <(pids_with_cmd "$ROOT/scripts/continuous/dsh-worker-loop.sh" "$RUNTIME/dsh-worker-loop.sh")
+  if (( killed > 0 )); then
+    logf "[supervisor] reaped $killed stray worker(s)"
+  fi
+  return 0
+}
+
+# Drop pid files whose process is gone or no longer matches, so status and
+# recovery never trust a reused pid.
+prune_pidfiles() {
+  local f pid base marker
+  for f in "$RUNTIME"/workers/*.pid; do
+    [[ -f "$f" ]] || continue
+    pid=$(cat "$f" 2>/dev/null || true)
+    base=$(basename "$f" .pid)
+    [[ -n "$pid" ]] || { rm -f "$f" 2>/dev/null || true; continue; }
+    case "$base" in
+      dsh-analyze-*) marker="dsh-worker-loop.sh a${base##*-} " ;;
+      dsh-edit-*) marker="dsh-worker-loop.sh e${base##*-} " ;;
+      rpm-hammer) marker="rpm-hammer.py" ;;
+      git-sync) marker="git-sync-loop.sh" ;;
+      tailscale-keepalive) marker="tailscale-keepalive.sh" ;;
+      *) continue ;;
+    esac
+    if ! pid_matches "$pid" "$marker"; then rm -f "$f" 2>/dev/null || true; fi
+  done
+}
+
+logf "supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY rpm_target=$RPM_TARGET telemetry=$DSH_TELEMETRY_MODE rpm_paused=$(whale_rpm_paused && echo 1 || echo 0) root=$ROOT"
 while true; do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     python3 "$(script_path write-status.py)" >/dev/null || true
-    echo "$(date -Is) deadline reached; stopping" >>"$RUNTIME/logs/supervisor.log"
+    logf "deadline reached; stopping"
     bash "$(script_path stop-all.sh)" || true
     exit 0
   fi
   ensure_mingyue || true
   ensure_tailscale || true
   ensure_workers || true
+  prune_pidfiles || true
+  reap_stray_workers || true
   python3 "$(script_path write-status.py)" >/dev/null || true
   sleep 20
 done

@@ -9,10 +9,20 @@ else
 fi
 ROOT="${WHALE_ROOT:-$ROOT}"
 RUNTIME="$ROOT/.runtime"
+export WHALE_ROOT="$ROOT"
 mkdir -p "$RUNTIME"
+
+# shellcheck disable=SC1091
+if [[ -f "$ROOT/scripts/continuous/env-lib.sh" ]]; then
+  source "$ROOT/scripts/continuous/env-lib.sh"
+else
+  source "$RUNTIME/env-lib.sh"
+fi
+whale_load_env "$ROOT"
 
 kill_tree() {
   local pid="$1" child
+  [[ -n "$pid" && "$pid" =~ ^[0-9]+$ && "$pid" != "1" && "$pid" != "$$" ]] || return 0
   for child in $(pgrep -P "$pid" 2>/dev/null || true); do
     kill_tree "$child"
   done
@@ -44,9 +54,13 @@ for f in "$RUNTIME"/workers/*.pid; do
 done
 # stray patterns (never touch the interactive dsh agent, only .runtime loops)
 pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true
+pkill -f "$ROOT/scripts/continuous/supervisor.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/dsh-worker-loop.sh" 2>/dev/null || true
+pkill -f "$ROOT/scripts/continuous/dsh-worker-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/rpm-hammer.py" 2>/dev/null || true
+pkill -f "$ROOT/scripts/continuous/rpm-hammer.py" 2>/dev/null || true
 pkill -f "$RUNTIME/git-sync-loop.sh" 2>/dev/null || true
+pkill -f "$ROOT/scripts/continuous/git-sync-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/tailscale-keepalive.sh" 2>/dev/null || true
 pkill -f "$ROOT/scripts/continuous/tailscale-keepalive.sh" 2>/dev/null || true
 # Catch relative invocations such as `sudo bash .runtime/tailscale-keepalive.sh`.
