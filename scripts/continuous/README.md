@@ -38,3 +38,37 @@ python3 scripts/continuous/write-status.py         # valid JSON + new fields
 
 Deadline: through **2026-12-13 Asia/Tokyo**. Target: ~5000 RPM via CodeFlow
 `deepseek-ai/DeepSeek-V4.1-Flash`.
+
+## Workflow: how a CodeFlow answer gets consumed
+
+```
+rpm-hammer.py ──persist──▶ state/rpm/responses.jsonl   (deduped, bounded 32MB)
+      │                    .runtime/rpm-insights.json   (top hits by tag)
+      └─publish (5s)─────▶ .runtime/rpm/optimization.md + .runtime/dsh-focus.md
+                                   │
+dsh-worker-loop.sh build_task() ───┴─▶ every dsh run (analyze: read-only,
+  + .runtime/workers/sections/<wid>.md   edit: worktree) gets the focus lines,
+  + taskboard pending                    the top insights and evidence paths
+```
+
+* `reasoning_effort=none` everywhere: hammer payload, mingyue `llm.rs`, dsh
+  `dsh-codeflow.patch.yml` overlay and `RPM_REASONING_EFFORT=none` in env.
+  `rpm-stats.json.reasoning_tokens` must stay 0; an empty `finish_reason=length`
+  answer is retried once with `RPM_FALLBACK_MAX_TOKENS` instead of being wasted.
+* The hammer never spends a request that cannot be used: saturated prompts and
+  duplicates are skipped/idle, `RPM_PAUSED` makes it wait at 0 requests.
+* `rpm-ctl.sh pause|resume|status|smoke` — one-key control. Pause is the safe
+  default; resume only after `status` shows persisted > 0 and a fresh focus.
+
+## Verification
+
+```bash
+bash -n scripts/continuous/*.sh
+python3 -m py_compile scripts/continuous/*.py
+python3 scripts/continuous/rpm-hammer.py --selftest      # offline, no key
+scripts/continuous/rpm-ctl.sh smoke                      # all of the above + dry-run
+scripts/continuous/rpm-ctl.sh status                     # paused, persisted, focus age
+```
+
+Deadline: through **2026-12-13 Asia/Tokyo**. Target: `RPM_TARGET` (100000)
+via CodeFlow `deepseek-ai/DeepSeek-V4.1-Flash`.

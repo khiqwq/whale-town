@@ -202,6 +202,20 @@ while (( runs < MAX_RUNS )); do
   echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
 
+  # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
+  #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
+  if [[ -f "$LOG" ]]; then
+    tail -n 400 "$LOG" | grep -q 'MISSING_CREDENTIAL' \
+      && echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
+    if [[ "$MODE" == "edit" ]]; then
+      if git -C "$WORKDIR" status --porcelain 2>/dev/null | grep -q .; then
+        echo "$(date -Is) worker $WID run=$runs produced worktree changes (git-sync snapshots)" >>"$LOG"
+      else
+        echo "$(date -Is) worker $WID run=$runs made no changes" >>"$LOG"
+      fi
+    fi
+  fi
+
   # 2) Mark consumed only when the run actually finished (timeout 124 = no).
   if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
