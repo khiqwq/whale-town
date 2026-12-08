@@ -19,6 +19,7 @@ use wt_wo::atomic_write_str;
 const MAX_SETTINGS: usize = 24;
 const MAX_OPTIONS: usize = 24;
 const EFFORT_VALUES: &[(&str, &str)] = &[
+    ("none", "none · 零思考"),
     ("low", "low · 快、省"),
     ("medium", "medium"),
     ("high", "high · 更仔细"),

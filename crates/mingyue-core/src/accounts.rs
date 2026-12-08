@@ -813,7 +813,7 @@ impl Accounts {
         }
 
         let (msg, _) = llm
-            .chat(&msgs, &[], None, Some("high"), Some("开号"))
+            .chat(&msgs, &[], None, Some(crate::llm::EFFORT_NONE), Some("开号"))
             .await
             .ok()?;
         let content = msg.get("content").and_then(Value::as_str)?.trim();

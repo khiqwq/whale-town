@@ -1121,7 +1121,7 @@ impl MingyueApp {
                         } else if k == "reasoning_effort" {
                             let ok = v
                                 .as_str()
-                                .map_or(false, |s| matches!(s, "low" | "medium" | "high" | "max"));
+                                .map_or(false, |s| matches!(s, "none" | "low" | "medium" | "high" | "max"));
                             if !ok {
                                 val = Value::Null;
                             }

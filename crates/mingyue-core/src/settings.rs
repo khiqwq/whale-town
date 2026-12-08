@@ -501,33 +501,51 @@ impl MingyueApp {
         } else {
             api_key
         };
+        // Probe with reasoning disabled: a connectivity test must measure a real
+        // content token, not burn the whole 32-token budget on hidden reasoning.
         let probe_client = LlmClient::from_config(&json!({
             "base_url": base_url,
             "api_key": eff_key,
             "model": model,
             "temperature": 0.0,
             "max_tokens": 32,
+            "reasoning_effort": "none",
             "timeout_sec": 25,
         }));
         let t0 = Instant::now();
         let msgs = vec![json!({"role": "user", "content": "Reply with the single word: OK"})];
-        match probe_client.chat(&msgs, &[], None, None, None).await {
+        match probe_client.chat(&msgs, &[], None, Some(crate::llm::EFFORT_NONE), None).await {
             Ok((msg, _usage)) => {
                 let latency_ms = t0.elapsed().as_millis() as u64;
+                let finish = msg
+                    .get("_finish")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
                 let reply = msg
                     .get("content")
                     .and_then(Value::as_str)
-                    .unwrap_or("OK")
+                    .unwrap_or("")
                     .trim()
                     .chars()
                     .take(80)
                     .collect::<String>();
-                json!({
-                    "ok": true,
-                    "latency_ms": latency_ms,
-                    "model": model,
-                    "reply": reply,
-                })
+                if reply.is_empty() {
+                    json!({
+                        "ok": false,
+                        "latency_ms": latency_ms,
+                        "model": model,
+                        "finish_reason": finish,
+                        "error": format!("模型返回空内容（finish_reason={finish}）；已强制 reasoning_effort=none，请检查 max_tokens 或网关兼容性"),
+                    })
+                } else {
+                    json!({
+                        "ok": true,
+                        "latency_ms": latency_ms,
+                        "model": model,
+                        "finish_reason": finish,
+                        "reply": reply,
+                    })
+                }
             }
             Err(err) => json!({
                 "ok": false,

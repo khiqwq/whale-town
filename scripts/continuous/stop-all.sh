@@ -1,38 +1,64 @@
 #!/usr/bin/env bash
+# Clean stop: supervisor first, then whole worker process trees.
 set -euo pipefail
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [[ "$(basename "$HERE")" == "continuous" ]]; then
+  ROOT="$(dirname "$(dirname "$HERE")")"
+else
+  ROOT="$(dirname "$HERE")"
+fi
+ROOT="${WHALE_ROOT:-$ROOT}"
 RUNTIME="$ROOT/.runtime"
 mkdir -p "$RUNTIME"
 
+kill_tree() {
+  local pid="$1" child
+  for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+    kill_tree "$child"
+  done
+  kill "$pid" 2>/dev/null || true
+}
+
 kill_pidfile() {
-  local f="$1"
+  local f="$1" pid
   [[ -f "$f" ]] || return 0
-  local pid
   pid=$(cat "$f" 2>/dev/null || true)
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-    kill "$pid" 2>/dev/null || true
-    sleep 0.5
+    kill_tree "$pid"
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.2
+    done
     kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$f"
 }
 
-# stop supervisor first
+# stop supervisor first so it cannot respawn workers
 kill_pidfile "$RUNTIME/supervisor.pid"
 kill_pidfile "$RUNTIME/mingyue.pid"
 for f in "$RUNTIME"/workers/*.pid; do
   [[ -f "$f" ]] || continue
   kill_pidfile "$f"
 done
-# stray patterns
-pkill -f '/workspace/whale-town/.runtime/supervisor.sh' 2>/dev/null || true
-pkill -f '/workspace/whale-town/.runtime/dsh-worker-loop.sh' 2>/dev/null || true
-pkill -f '/workspace/whale-town/.runtime/rpm-hammer.py' 2>/dev/null || true
-pkill -f '/workspace/whale-town/.runtime/git-sync-loop.sh' 2>/dev/null || true
+# stray patterns (never touch the interactive dsh agent, only .runtime loops)
+pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true
+pkill -f "$RUNTIME/dsh-worker-loop.sh" 2>/dev/null || true
+pkill -f "$RUNTIME/rpm-hammer.py" 2>/dev/null || true
+pkill -f "$RUNTIME/git-sync-loop.sh" 2>/dev/null || true
+pkill -f "$RUNTIME/tailscale-keepalive.sh" 2>/dev/null || true
 pkill -f 'target/release/mingyue' 2>/dev/null || true
 
-python3 - <<'PY' >"$RUNTIME/status.json"
-import json,time
-print(json.dumps({"ok":True,"phase":"stopped","ts":int(time.time()),"note":"stop-all"}))
+WHALE_ROOT="$ROOT" timeout 10 python3 - <<'PY' >"$RUNTIME/status.json" || true
+import json, os, time
+print(json.dumps({
+    "ok": True,
+    "phase": "stopped",
+    "health": "stopped",
+    "ts": int(time.time()),
+    "note": "stop-all",
+    "root": os.environ.get("WHALE_ROOT", ""),
+}))
 PY
 echo "[stop-all] done"

@@ -116,7 +116,7 @@ pub async fn llm_answer(llm: Option<&LlmClient>, prompt: &str, kind: &str) -> Op
         }),
     ];
     let (msg, _) = client
-        .chat(&msgs, &[], None, None, Some("考务台"))
+        .chat(&msgs, &[], None, Some(crate::llm::EFFORT_NONE), Some("考务台"))
         .await
         .ok()?;
     let raw = msg.get("content").and_then(Value::as_str)?.trim();

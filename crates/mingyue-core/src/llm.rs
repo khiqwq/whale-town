@@ -2,6 +2,11 @@
 //!
 //! Supports DeepSeek / OpenAI / vLLM / Ollama / Magpie gateway (`X-Magpie-Session`),
 //! `reasoning_effort` auto-fallback on 400/422, prompt-cache token accounting, and transient retries.
+//!
+//! Waste control: for CodeFlow / DeepSeek-V4 Flash models the default effort is
+//! `none`; a successful but empty `finish_reason=length` answer is retried once
+//! with effort `none` (or a larger `max_tokens` when it already was `none`).
+//! Finish-reason / empty-answer counters are exposed in `LlmUsage`.
 
 use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -24,6 +29,15 @@ pub struct LlmUsage {
     pub calls: u64,
     pub cache_hit: u64,
     pub cache_miss: u64,
+    /// 2xx completions whose `content` was empty and had no tool calls (wasted turn).
+    #[serde(default)]
+    pub empty_completions: u64,
+    /// 2xx completions that stopped at `finish_reason=length` (reasoning/token waste).
+    #[serde(default)]
+    pub length_finishes: u64,
+    /// Extra calls spent auto-recovering from empty/truncated completions.
+    #[serde(default)]
+    pub quality_retries: u64,
 }
 
 impl LlmUsage {
@@ -33,6 +47,9 @@ impl LlmUsage {
         self.calls += other.calls;
         self.cache_hit += other.cache_hit;
         self.cache_miss += other.cache_miss;
+        self.empty_completions += other.empty_completions;
+        self.length_finishes += other.length_finishes;
+        self.quality_retries += other.quality_retries;
     }
 
     pub fn to_json(&self) -> Value {
@@ -42,7 +59,57 @@ impl LlmUsage {
             "calls": self.calls,
             "cache_hit": self.cache_hit,
             "cache_miss": self.cache_miss,
+            "empty_completions": self.empty_completions,
+            "length_finishes": self.length_finishes,
+            "quality_retries": self.quality_retries,
         })
+    }
+}
+
+/// Preferred reasoning setting for latency/token-sensitive calls: no hidden reasoning
+/// tokens, so the model can finish with `finish_reason=stop` inside the token budget.
+pub const EFFORT_NONE: &str = "none";
+const MAX_QUALITY_RETRIES: usize = 2;
+const MAX_RETRY_TOKENS: u64 = 16_384;
+
+/// Normalize a configured effort value. Empty/`default` means "let the provider decide";
+/// `off`/`disabled` are accepted as aliases for [`EFFORT_NONE`].
+pub fn normalize_effort(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("off")
+        || s.eq_ignore_ascii_case("disabled")
+    {
+        return Some(EFFORT_NONE.to_string());
+    }
+    Some(s.to_string())
+}
+
+fn msg_content_empty(msg: &Map<String, Value>) -> bool {
+    msg.get("content")
+        .and_then(Value::as_str)
+        .map_or(true, |s| s.trim().is_empty())
+}
+
+fn msg_has_tool_calls(msg: &Map<String, Value>) -> bool {
+    msg.get("tool_calls")
+        .and_then(Value::as_array)
+        .map_or(false, |a| !a.is_empty())
+}
+
+/// Project default: CodeFlow / DeepSeek-V4 Flash turns hidden reasoning into
+/// `finish_reason=length` waste, so when the operator leaves the field unset we
+/// send `none`. Other providers keep their own default.
+fn default_effort_for(base_url: &str, model: &str) -> Option<String> {
+    let b = base_url.to_ascii_lowercase();
+    let m = model.to_ascii_lowercase();
+    if b.contains("codeflow") || m.contains("v4.1-flash") || m.contains("deepseek-v4") {
+        Some(EFFORT_NONE.to_string())
+    } else {
+        None
     }
 }
 
@@ -103,8 +170,8 @@ impl LlmClient {
         let effort = obj
             .and_then(|o| o.get("reasoning_effort"))
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+            .and_then(normalize_effort)
+            .or_else(|| default_effort_for(&base_url, &model));
         let timeout_sec = obj
             .and_then(|o| o.get("timeout_sec"))
             .and_then(Value::as_f64)
@@ -198,6 +265,8 @@ impl LlmClient {
 
         let url = format!("{}/chat/completions", self.base_url);
         let mut attempt = 0usize;
+        let mut quality_retry = 0usize;
+        let mut bumped_tokens = false;
 
         loop {
             let mut req = self
@@ -216,6 +285,11 @@ impl LlmClient {
             match req.json(&body).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
+                    let retry_after = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse::<u64>().ok());
                     let raw = resp.text().await.unwrap_or_default();
                     if (200..300).contains(&status) {
                         let out: Value = serde_json::from_str(&raw)
@@ -243,15 +317,6 @@ impl LlmClient {
                             .and_then(Value::as_u64)
                             .unwrap_or_else(|| pt.saturating_sub(hit));
 
-                        let call_usage = LlmUsage {
-                            prompt_tokens: pt,
-                            completion_tokens: ct,
-                            calls: 1,
-                            cache_hit: hit,
-                            cache_miss: miss,
-                        };
-                        self.usage.lock().add_assign(&call_usage);
-
                         let choice = out
                             .get("choices")
                             .and_then(Value::as_array)
@@ -263,8 +328,86 @@ impl LlmClient {
                             .and_then(Value::as_object)
                             .cloned()
                             .ok_or_else(|| LlmError("响应缺少 message".to_string()))?;
-                        if let Some(fin) = choice.get("finish_reason") {
-                            msg.insert("_finish".into(), fin.clone());
+                        let finish = choice
+                            .get("finish_reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if !finish.is_empty() {
+                            msg.insert("_finish".into(), json!(finish));
+                        }
+
+                        let empty = msg_content_empty(&msg);
+                        let has_tools = msg_has_tool_calls(&msg);
+                        let truncated = finish == "length";
+                        let reasoning_on = body
+                            .get("reasoning_effort")
+                            .and_then(Value::as_str)
+                            .map_or(false, |e| !e.eq_ignore_ascii_case(EFFORT_NONE));
+
+                        // Empty/truncated completions are wasted turns. Recover once or twice:
+                        // first disable hidden reasoning, then (if still truncated) grow the budget.
+                        // `1` = force reasoning off, `2` = grow max_tokens, `3` = plain retry.
+                        let mut retry_kind = 0u8;
+                        if (truncated || (empty && !has_tools))
+                            && quality_retry < MAX_QUALITY_RETRIES
+                        {
+                            if reasoning_on {
+                                retry_kind = 1;
+                            } else if truncated && !bumped_tokens {
+                                let cur = body
+                                    .get("max_tokens")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(self.max_tokens);
+                                let next = cur.saturating_mul(2).min(MAX_RETRY_TOKENS);
+                                if next > cur {
+                                    retry_kind = 2;
+                                } else if empty && !has_tools {
+                                    retry_kind = 3;
+                                }
+                            } else if empty && !has_tools {
+                                retry_kind = 3;
+                            }
+                        }
+
+                        let call_usage = LlmUsage {
+                            prompt_tokens: pt,
+                            completion_tokens: ct,
+                            calls: 1,
+                            cache_hit: hit,
+                            cache_miss: miss,
+                            empty_completions: u64::from(empty),
+                            length_finishes: u64::from(truncated),
+                            quality_retries: u64::from(retry_kind != 0),
+                        };
+                        self.usage.lock().add_assign(&call_usage);
+
+                        if retry_kind != 0 {
+                            quality_retry += 1;
+                            match retry_kind {
+                                1 => {
+                                    body["reasoning_effort"] = json!(EFFORT_NONE);
+                                }
+                                2 => {
+                                    let cur = body
+                                        .get("max_tokens")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(self.max_tokens);
+                                    body["max_tokens"] =
+                                        json!(cur.saturating_mul(2).min(MAX_RETRY_TOKENS));
+                                    bumped_tokens = true;
+                                }
+                                _ => {
+                                    tokio::time::sleep(Duration::from_millis(250)).await;
+                                }
+                            }
+                            continue;
+                        }
+
+                        if empty && !has_tools {
+                            return Err(LlmError(
+                                "LLM 返回空内容（已关闭 reasoning/扩容重试）".to_string(),
+                            ));
                         }
                         return Ok((msg, call_usage));
                     }
@@ -283,7 +426,10 @@ impl LlmClient {
                     }
                     if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_secs((3 * attempt) as u64)).await;
+                        let wait = retry_after
+                            .unwrap_or((3 * attempt) as u64)
+                            .clamp(1, 30);
+                        tokio::time::sleep(Duration::from_secs(wait)).await;
                         continue;
                     }
                     return Err(LlmError(last));
@@ -299,5 +445,74 @@ impl LlmClient {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod quality_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_effort_handles_default_off_and_none() {
+        assert_eq!(normalize_effort(""), None);
+        assert_eq!(normalize_effort(" default "), None);
+        assert_eq!(normalize_effort("off").as_deref(), Some(EFFORT_NONE));
+        assert_eq!(normalize_effort("NONE").as_deref(), Some(EFFORT_NONE));
+        assert_eq!(normalize_effort("low").as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn flash_defaults_to_no_reasoning_but_explicit_wins() {
+        let auto = LlmClient::from_config(&json!({
+            "base_url": "https://codeflow.sh/v1",
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "api_key": "test-key"
+        }));
+        assert_eq!(auto.effort.as_deref(), Some(EFFORT_NONE));
+
+        let explicit = LlmClient::from_config(&json!({
+            "base_url": "https://codeflow.sh/v1",
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "api_key": "test-key",
+            "reasoning_effort": "low"
+        }));
+        assert_eq!(explicit.effort.as_deref(), Some("low"));
+
+        let generic = LlmClient::from_config(&json!({
+            "base_url": "https://api.example.com/v1",
+            "model": "some-chat-model",
+            "api_key": "test-key"
+        }));
+        assert_eq!(generic.effort, None);
+    }
+
+    #[test]
+    fn empty_content_detection_keeps_tool_calls_usable() {
+        let mut msg = Map::new();
+        msg.insert("content".into(), json!("  "));
+        assert!(msg_content_empty(&msg));
+        assert!(!msg_has_tool_calls(&msg));
+
+        msg.insert("tool_calls".into(), json!([{"id": "c1"}]));
+        assert!(msg_has_tool_calls(&msg));
+
+        msg.insert("content".into(), json!("done"));
+        assert!(!msg_content_empty(&msg));
+    }
+
+    #[test]
+    fn usage_accumulates_quality_counters() {
+        let a = LlmUsage {
+            empty_completions: 1,
+            length_finishes: 2,
+            quality_retries: 1,
+            ..LlmUsage::default()
+        };
+        let mut total = LlmUsage::default();
+        total.add_assign(&a);
+        assert_eq!(total.empty_completions, 1);
+        assert_eq!(total.length_finishes, 2);
+        assert_eq!(total.quality_retries, 1);
+        assert_eq!(total.to_json()["length_finishes"], 2);
     }
 }

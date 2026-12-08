@@ -7,7 +7,7 @@
 
 use crate::config::{default_magpie_file, read_magpie, MagpieOverlay};
 use crate::context::HubContext;
-use crate::llm::{LlmClient, LlmUsage};
+use crate::llm::{normalize_effort, LlmClient, LlmUsage, EFFORT_NONE};
 use crate::magpie::{magpie_slug, model_options, sync_magpie_settings};
 use crate::memory::{fold_old_tool_results, tool_text, TOOL_RESULT_MAX, TURN_BUDGET};
 use crate::tools::{render_context, system_prompt_for, ToolRegistry};
@@ -246,9 +246,7 @@ impl Brains {
         let lane_effort = ln
             .get("reasoning_effort")
             .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "default")
-            .map(str::to_string);
+            .and_then(normalize_effort);
 
         let g = self.inner.read();
         if let Some(ref mg) = g.magpie_cfg {
@@ -860,6 +858,11 @@ impl Brains {
 
             self.inner.write().total_usage.add_assign(&call_usage);
 
+            let finish = assistant_msg
+                .get("_finish")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             assistant_msg.remove("_finish");
             let content_str = assistant_msg
                 .get("content")
@@ -871,11 +874,17 @@ impl Brains {
                 final_text = content_str.clone();
             }
 
-            let tool_calls = assistant_msg
-                .get("tool_calls")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            // Never execute a partial tool call from a `finish_reason=length` response:
+            // the JSON arguments may be truncated. Keep any visible text and end the turn.
+            let tool_calls = if finish == "length" {
+                Vec::new()
+            } else {
+                assistant_msg
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            };
 
             let mut stored_assistant = Map::new();
             stored_assistant.insert("role".into(), json!("assistant"));
@@ -1198,7 +1207,7 @@ async fn compress_journal_with_llm(
         json!({"role": "system", "content": "你是简练的团队档案员，只输出合并后的摘要正文。"}),
         json!({"role": "user", "content": prompt}),
     ];
-    let (resp, _) = llm.chat(&msgs, &[], None, Some("low"), None).await.ok()?;
+    let (resp, _) = llm.chat(&msgs, &[], None, Some(EFFORT_NONE), None).await.ok()?;
     resp.get("content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())

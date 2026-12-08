@@ -21,7 +21,7 @@
     "max_tokens": 8000,
     "timeout_sec": 180,
     "max_tool_rounds": 8,
-    "reasoning_effort": "low"
+    "reasoning_effort": "none"
   },
   "lanes": [
     {
