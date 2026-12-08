@@ -133,7 +133,8 @@ while (( runs < MAX_RUNS )); do
   else
     printf '## 本次工单\n- 无消费者（rpm-consumer.py 缺失）；只做只读分析。\n' >"$MY_SECTION"
   fi
-  if [[ ! -s "$MY_SECTION" ]] || grep -q '^KEYS:\s*$' "$MY_SECTION" && ! grep -q '^## ' "$MY_SECTION"; then
+  # An empty section (or one without a "## " work block) == nothing to do.
+  if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
     echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
     sleep "$SLEEP_SEC"
     continue
