@@ -102,9 +102,16 @@ def as_count(value):
 
 def insights_unique():
     p = R / 'rpm-insights.json'
+    # Same contract as load_json(): absent = 0 (normal), corrupt = 0 + warning,
+    # unreadable = fail loudly instead of reporting "0 unique insights".
     try:
-        data = json.loads(p.read_text())
-    except Exception:
+        text = p.read_text()
+    except FileNotFoundError:
+        return 0
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        warn(f'{p.name} is not valid JSON ({exc}); reporting 0 insights')
         return 0
     items = data.get('top') if isinstance(data, dict) else data
     if not isinstance(items, list):

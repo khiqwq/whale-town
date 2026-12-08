@@ -89,10 +89,17 @@ def _warn(msg: str) -> None:
     print(f"taskboard: WARN {msg}", file=sys.stderr)
 
 
-def read_board() -> dict:
+def _is_board_row(row: object) -> bool:
+    return isinstance(row, dict) and isinstance(row.get("id"), str)
+
+
+def read_board() -> tuple[dict, bool]:
     """Load the board.  Returns (board, ok): ``ok`` is False when BOARD exists
     but cannot be read/parsed, so main() can refuse to overwrite real data with
-    the empty board it was forced to return."""
+    the empty board it was forced to return.  ``ok`` is also False when the
+    object is readable but its ``pending``/``done`` have the wrong shape: main()
+    writes back a rebuilt board, so a string ``pending`` would be silently
+    replaced by "no pending items" and every queue row lost."""
     try:
         with open(BOARD, encoding="utf-8") as handle:
             data = json.load(handle)
@@ -107,6 +114,22 @@ def read_board() -> dict:
     if not isinstance(data, dict):
         _warn(f"board {BOARD} is not a JSON object; not overwriting it")
         return {"pending": [], "done": {}}, False
+    # Only the two keys main() reads are required; anything else is preserved.
+    # Rows lacking a string ``id`` are dropped by main()'s isinstance() filter,
+    # so they cannot be completed and would be re-queued with a fresh ts.
+    pending = data.get("pending", [])
+    done = data.get("done", {})
+    if not isinstance(pending, list) or not isinstance(done, dict):
+        _warn(
+            f"board {BOARD} has wrong shape "
+            f"(pending={type(pending).__name__}, done={type(done).__name__}); "
+            "not overwriting it"
+        )
+        return {"pending": [], "done": {}}, False
+    bad = [row for row in pending if not _is_board_row(row)]
+    if bad:
+        _warn(f"board {BOARD}: dropping {len(bad)} pending row(s) without a string id")
+    data["pending"] = [row for row in pending if _is_board_row(row)]
     return data, True
 
 
