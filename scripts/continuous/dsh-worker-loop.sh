@@ -71,7 +71,41 @@ fi
 
 TASK="【Whale】子代理可无限创建、尽快完成；CodeFlow RPM 可达 100000，随便打有用请求。优化 whale-town@$WORKDIR：消除答完即丢的空转、reasoning 浪费(reasoning_effort=none)、打通工作流。修好前保持 RPM_PAUSED=1。勿碰 secrets/credentials/.runtime/env/mingyue.secrets.json。自由使用 subagent/team/workflow。改完短总结。"
 
-echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s ====" >>"$LOG"
+# --- reasoning waste guard -------------------------------------------------
+# Never inherit a "think first" profile: CodeFlow DeepSeek-V4.1-Flash burns the
+# whole max_tokens budget on hidden reasoning when reasoning_effort is omitted
+# or anything but "none", which turns every call into an empty/length waste.
+# The overlay is a no-op if the profile already forces off -> "none".
+PATCH_FILE="${DSH_PATCH_FILE:-$ROOT/scripts/continuous/dsh-codeflow.patch.yml}"
+PATCH_ARGS=()
+if [[ -f "$PATCH_FILE" ]]; then PATCH_ARGS=(--patch "$PATCH_FILE"); fi
+RUN_ENV_FILE="${DSH_RUN_ENV_FILE:-$RUNTIME/env}"
+if [[ -z "${CODEFLOW_API_KEY:-}" && -r "$RUN_ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  set +u; source "$RUN_ENV_FILE"; set -u
+fi
+export RPM_REASONING_EFFORT="${RPM_REASONING_EFFORT:-none}"
+export DSH_MODEL_REASONING_EFFORT="${DSH_MODEL_REASONING_EFFORT:-none}"
+GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
+
+# Run-local work list (written by rpm-consumer.py --once): reviewed CodeFlow
+# insights are consumed at most once, by exactly one worker.
+SECTIONS="$RUNTIME/workers/sections"
+mkdir -p "$SECTIONS"
+MY_SECTION="$SECTIONS/$WID.md"
+
+build_task() {
+  local task="$TASK"
+  if [[ -f "$GUARD_FILE" ]]; then
+    task+=$'\n\n'"$(cat "$GUARD_FILE")"
+  fi
+  if [[ -s "$MY_SECTION" ]]; then
+    task+=$'\n\n'"$(cat "$MY_SECTION")"
+  fi
+  printf '%s' "$task"
+}
+
+echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s patch=${PATCH_ARGS[*]:-none} ====" >>"$LOG"
 
 runs=0
 while (( runs < MAX_RUNS )); do
@@ -87,18 +121,44 @@ while (( runs < MAX_RUNS )); do
     fi
   fi
   runs=$(( runs + 1 ))
+
+  # 1) Claim a reviewed work item for THIS run (disjoint per worker, at most
+  #    once per insight).  No item -> no request: an ungrounded "go optimize
+  #    something" run would only answer and be discarded (空转).
+  rm -f "$MY_SECTION"
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
+    fi
+  else
+    printf '## 本次工单\n- 无消费者（rpm-consumer.py 缺失）；只做只读分析。\n' >"$MY_SECTION"
+  fi
+  if [[ ! -s "$MY_SECTION" ]] || grep -q '^KEYS:\s*$' "$MY_SECTION" && ! grep -q '^## ' "$MY_SECTION"; then
+    echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+    sleep "$SLEEP_SEC"
+    continue
+  fi
+  KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
+
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
   rc=0
   {
-    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR ===="
+    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
     timeout -k 30 "$RUN_TIMEOUT" dsh --profile whale --approval-policy never --permission-mode danger-full-access \
+      "${PATCH_ARGS[@]}" \
       --add-dir "$ROOT" --add-dir "$WORKDIR" \
-      "$TASK" || rc=$?
+      "$(build_task)" || rc=$?
     echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
   echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
+
+  # 2) Mark consumed only when the run actually finished (timeout 124 = no).
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+    python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
+  fi
+  rm -f "$MY_SECTION"
 done
 rm -f "$CURRENT_RUN" 2>/dev/null || true
 echo "$(date -Is) worker $WID reached max_runs=$MAX_RUNS; exit for supervisor respawn" >>"$LOG"

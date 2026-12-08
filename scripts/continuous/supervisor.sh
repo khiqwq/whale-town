@@ -42,6 +42,14 @@ export RPM_INSIGHTS_PATH="${RPM_INSIGHTS_PATH:-$RUNTIME/rpm-insights.json}"
 export RPM_ADVISORY_DIR="${RPM_ADVISORY_DIR:-$RUNTIME/rpm}"
 export RPM_PLAYBOOK_PATH="${RPM_PLAYBOOK_PATH:-$ROOT/state/mingyue/playbook.md}"
 export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
+# RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
+# exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
+# also create the file so it survives this shell and is visible in status.
+if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
+  export RPM_PAUSED=1
+elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
+  printf 'paused_at=%s reason=supervisor:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+fi
 SELF_PID="$$"
 STRAY_REAP="${DSH_STRAY_REAP:-1}"
 RPM_QUARTERS="${RPM_HAMMER_QUARTERS:-16}"
@@ -454,38 +462,57 @@ ensure_workers() {
 # A process qualifies only if its cmdline contains
 #   $ROOT/scripts/continuous/dsh-worker-loop.sh  or  $RUNTIME/dsh-worker-loop.sh
 # and it is not one of our live workers (pid files / our descendants).
+# True if pid (or an ancestor within 4 hops) is a live supervised worker loop.
+is_worker_descendant() {
+  local pid="$1" hop=0
+  while [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && hop < 4 )); do
+    if is_supervised "$pid"; then return 0; fi
+    pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+    hop=$(( hop + 1 ))
+  done
+  return 1
+}
+
 reap_stray_workers() {
   [[ "$STRAY_REAP" == "1" ]] || return 0
-  local pid ppid cmd killed=0
-  while IFS= read -r pid; do
-    [[ -n "$pid" ]] || continue
-    [[ "$pid" =~ ^[0-9]+$ ]] || continue
-    [[ "$pid" == "$SELF_PID" ]] && continue
-    if is_supervised "$pid"; then continue; fi
-    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
-    if [[ -n "$ppid" ]] && is_supervised "$ppid"; then continue; fi
-    cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
-    # Belt and braces: re-check both markers right before signalling.
-    if [[ "$cmd" != *"$ROOT/scripts/continuous/dsh-worker-loop.sh"* && \
-          "$cmd" != *"$RUNTIME/dsh-worker-loop.sh"* ]]; then
-      continue
-    fi
-    if [[ "$cmd" == *sand-supervisor* || "$cmd" == *supervisor.sh* ]]; then
-      continue
-    fi
-    logf "[supervisor] reaping stray worker pid=$pid ppid=${ppid:-?} cmd=$(printf '%s' "$cmd" | cut -c1-200)"
-    kill_tree "$pid"
-    # pkill -P recursion already covered by kill_tree; make sure nothing of the
-    # worker's own group survives (the worker may have setsid'd children).
-    local g
-    g=$(awk '{print $5}' "/proc/$pid/stat" 2>/dev/null || true)
-    if [[ -n "$g" && "$g" != "$pid" ]] && pgrep -g "$g" -f "$ROOT/scripts/continuous/dsh-worker-loop.sh" >/dev/null 2>&1; then
-      pkill -g "$g" -f "$ROOT/scripts/continuous/dsh-worker-loop.sh" 2>/dev/null || true
-    fi
-    killed=$(( killed + 1 ))
-  done < <(pids_with_cmd "$ROOT/scripts/continuous/dsh-worker-loop.sh" "$RUNTIME/dsh-worker-loop.sh")
+  local pid ppid cmd killed=0 round
+  # Two passes: kill orphan loops, then their orphaned `dsh` children (whose
+  # cmdline only contains the task text, never dsh-worker-loop.sh).  Never
+  # touches interactive dsh agents: those have no worker loop in their ancestry.
+  for round in 1 2; do
+    while IFS= read -r pid; do
+      [[ -n "$pid" ]] || continue
+      [[ "$pid" =~ ^[0-9]+$ ]] || continue
+      [[ "$pid" == "$SELF_PID" ]] && continue
+      if is_worker_descendant "$pid"; then continue; fi
+      ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+      cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+      if [[ "$round" == 1 ]]; then
+        # Belt and braces: re-check both loop markers right before signalling.
+        if [[ "$cmd" != *"$ROOT/scripts/continuous/dsh-worker-loop.sh"* && \
+              "$cmd" != *"$RUNTIME/dsh-worker-loop.sh"* ]]; then
+          continue
+        fi
+        if [[ "$cmd" == *sand-supervisor* || "$cmd" == *supervisor.sh* ]]; then
+          continue
+        fi
+      else
+        # Round 2: an orphaned dsh child (parent already reaped by round 1).
+        if [[ "$cmd" != *" /dsh "* && "$cmd" != */bin/dsh\ * ]]; then
+          continue
+        fi
+        if [[ "$cmd" == *sand-supervisor* || "$cmd" == *dsh-worker-loop.sh* ]]; then
+          continue
+        fi
+      fi
+      logf "[supervisor] reaping stray worker pid=$pid ppid=${ppid:-?} round=$round cmd=$(printf '%s' "$cmd" | cut -c1-160)"
+      kill_tree "$pid"
+      killed=$(( killed + 1 ))
+    done < <(pids_with_cmd "$ROOT/scripts/continuous/dsh-worker-loop.sh" "$RUNTIME/dsh-worker-loop.sh" "/dsh --profile whale")
+    sleep 1
+  done
   if (( killed > 0 )); then
-    logf "[supervisor] reaped $killed stray worker(s)"
+    logf "[supervisor] reaped $killed stray worker process(es)"
   fi
   return 0
 }
