@@ -29,11 +29,10 @@ else
   WORKDIR="$ROOT"
 fi
 
-TASK_ANALYZE="You are optimizing the whale-town (Mingyue) Rust project at $WORKDIR. Read README.md and crates/, identify one concrete improvement (perf, correctness, docs, DX). Do NOT modify secrets, .runtime/env, mingyue.secrets.json, or credentials. Prefer small safe code/docs changes. If you change code, keep builds green. Summarize what you did in <=10 lines."
-TASK_EDIT="You are a coding agent iterating on whale-town at $WORKDIR. Inspect recent commits and code; implement one small high-value improvement (bugfix, perf, test, or clearer docs). Never touch secrets/credentials/.runtime/env/mingyue.secrets.json. Commit is handled externally — just edit files. End with a short summary."
+TASK_ANALYZE="Lead optimizer for whale-town at $WORKDIR. Focus: eliminate wasted ping/discarded RPM responses, kill reasoning_effort waste (prefer none so finish_reason=stop), tighten continuous workflows (supervisor/dsh/git/tailscale). Use subagent/subagent_fork/agent-team/workflow freely (unlimited). Do NOT touch secrets/credentials/.runtime/env/mingyue.secrets.json. Prefer durable edits under scripts/continuous and crates. Summarize <=15 lines."
+TASK_EDIT="Implement one high-value whale-town improvement at $WORKDIR aimed at ping waste, reasoning waste, or workflow reliability. Spawn subagents freely (unlimited depth/concurrency). Never touch secrets/credentials/.runtime/env/mingyue.secrets.json. External git-sync commits — just edit. End with short summary."
 
 while true; do
-  # hard stop date Asia/Tokyo
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"
     exit 0
