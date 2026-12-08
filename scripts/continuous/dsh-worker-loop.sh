@@ -265,18 +265,29 @@ consult_step() {
     rm -f "$qf" "$rf"
     return 0
   fi
-  echo "$(date -Is) worker $wid consult -> $rel:${start}-$(( start + q - 1 )) ($lines lines)" >>"$LOG"
-  # Count the request *before* sending (under the same lock the check uses) so
-  # concurrent workers cannot overshoot the cap.
+  # Reserve the request under the counter lock *before* sending: concurrent
+  # workers can otherwise all pass the check above and overshoot the cap.
+  local reserved=0
   if (( CONSULT_MAX_TOTAL > 0 )) && command -v flock >/dev/null 2>&1; then
-    (
-      flock -w 5 8 || exit 0
-      local used=0
+    reserved=$( (
+      flock -w 5 8 || { echo 0; exit 0; }
+      used=0
       [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
       [[ "$used" =~ ^[0-9]+$ ]] || used=0
+      if (( used >= CONSULT_MAX_TOTAL )); then
+        echo 0
+        exit 0
+      fi
       printf '%s\n' "$(( used + 1 ))" >"$CONSULT_COUNT.tmp.$$" && mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
-    ) 8>>"$CONSULT_DIR/.total.lock" || true
+      echo 1
+    ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || echo 0)
+    if [[ "$reserved" != "1" ]]; then
+      rm -f "$qf" "$rf"
+      echo "$(date -Is) worker $wid consult skipped (global cap $CONSULT_MAX_TOTAL); 0 requests" >>"$LOG"
+      return 0
+    fi
   fi
+  echo "$(date -Is) worker $wid consult -> $rel:${start}-$(( start + q - 1 )) ($lines lines)" >>"$LOG"
   local code
   code=$(curl -sS --max-time "$CONSULT_TIMEOUT_SEC" -o "$rf.out" -w '%{http_code}' \
     -H "Authorization: Bearer ${CODEFLOW_API_KEY}" -H 'Content-Type: application/json' \

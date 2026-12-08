@@ -203,8 +203,7 @@ def rework_gap_sec(cycles: int) -> int:
     the flat reuse window (3600s) hands the same answer out again forever and
     the fleet spins on it (答完即丢).  Each completed cycle doubles the gap
     (cap ``RPM_REUSE_MAX_SEC``, default 24h) so the loop decays instead of
-    becoming a treadmill.  ``RPM_INSIGHT_REUSE_MAX`` (0 = off) restores the old
-    flat window.
+    becoming a treadmill.  ``RPM_REUSE_MAX_SEC=0`` restores the old flat window.
     """
     base = reuse_sec()
     cap = max(0, env_int("RPM_REUSE_MAX_SEC", REWORK_MAX_SEC))
@@ -549,7 +548,7 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
             break
         item = items[start]
         entry = consumed.get(item["key"])
-        if not is_available_for(entry, wid, now, item.get("src", "insights")):
+        if not is_workable(item, entry, now):
             continue
         if any(p["key"] == item["key"] for p in picked):
             continue
@@ -748,8 +747,23 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
             log(f"add-entries wid={wid}: nothing new")
             return 0
         data["top"] = fresh + top
-        if "ts" in data:
+        # Keep the hammer's counters truthful: they describe ``top``, and
+        # leaving them at 0 while ``top`` grows made every persisted answer
+        # look like "0 unique insights" (dsh-focus.md / status.json).
+        try:
+            prev_unique = int(data.get("unique") or 0)
+        except (TypeError, ValueError):
+            prev_unique = 0
+        try:
+            prev_accepted = int(data.get("accepted") or 0)
+        except (TypeError, ValueError):
+            prev_accepted = 0
+        data["unique"] = prev_unique + len(fresh)
+        data["accepted"] = prev_accepted + len(fresh)
+        try:
             data["ts"] = max(int(data.get("ts") or 0), now)
+        except (TypeError, ValueError):
+            data["ts"] = now
         directory = os.path.dirname(INSIGHTS_PATH) or "."
         os.makedirs(directory, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix=".insights.", suffix=".tmp", dir=directory)
