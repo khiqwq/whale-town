@@ -313,8 +313,17 @@ while (( runs < MAX_RUNS )); do
   if (( no_model == 1 )); then
     echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
   elif [[ "$rc" -ne 124 ]]; then
+    # 「不成立」is the worker's per-insight wording; NO-WORK is emitted by
+    # 7/8 of every run (guard rule 7), so it must not mark a batch rejected --
+    # that would close unrelated taskboard rows.  Use it only when nothing
+    # else was said (analyze runs with no per-insight verdict).
     rejected=0
-    printf '%s' "$RUN_OUT" | grep -q '不成立\|NO-WORK' && rejected=1
+    if printf '%s' "$RUN_OUT" | grep -q '不成立'; then
+      rejected=1
+    elif printf '%s' "$RUN_OUT" | grep -q 'NO-WORK' && \
+         ! printf '%s' "$RUN_OUT" | grep -q '已修复\|已落地\|applied\|已提交'; then
+      rejected=1
+    fi
     if [[ "$MODE" == "edit" ]]; then
       DIRTY_AFTER=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
       if [[ "${DIRTY_AFTER:-0}" -gt "${DIRTY_BEFORE:-0}" ]]; then
