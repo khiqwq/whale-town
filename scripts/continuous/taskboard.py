@@ -9,6 +9,9 @@ each unique answer as a concrete task candidate and maintains
     {"ts":..., "pending":[{"id","tag","title","status","ts"}...], "done":{id:ts}}
 
 * dedupe by content key (same answer never queued twice);
+* drop synthetic slogans (tag ``lane`` / "1. x 2. y" enumerations without a
+  file/function reference) — a worker can only answer "不成立", so queueing
+  them is 空转; ``RPM_SKIP_SYNTHETIC=0`` restores the old behaviour;
 * bounded (RPM_TASKBOARD_MAX, default 24) and TTL (RPM_TASKBOARD_TTL_SEC, 7d);
 * dsh-worker-loop.sh injects the newest pending titles into every task, so the
   queue is actually worked off instead of being an artifact nobody reads.
@@ -43,6 +46,30 @@ MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
 _STOPWORDS = re.compile(
     r"^(好的?|是的|可以|嗯|ok|no|yes|不知道|无|暂无|以上|如下)[。.!！]?$", re.I
 )
+
+
+SKIP_SYNTHETIC = str(os.environ.get("RPM_SKIP_SYNTHETIC", "1")).strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+# Kept byte-for-byte in sync with rpm-consumer.py (same env flag, same regexes).
+_LANE_ENUM = re.compile(r"(?:^|\s)\d{1,2}\s*[.、)）]\s*[^\d\s]")
+_TAG_LIKE = re.compile(r"^\s*\[[A-Za-z0-9_.-]{1,24}\]\s*")
+_CODE_REF = re.compile(r"[`/\\]|\.(?:rs|py|sh|toml|json|md|mjs|ts|js)\b|::|\w+\(\)")
+
+
+def is_synthetic_slogan(tag: str, text: str) -> bool:
+    """True for business-line slogans that cite no file/function (rpm-consumer.py)."""
+    if not SKIP_SYNTHETIC:
+        return False
+    body = _TAG_LIKE.sub("", str(text or "")).strip()
+    if not body or len(body) > 80:
+        return False
+    if tag == "lane" or _LANE_ENUM.search(body):
+        return not _CODE_REF.search(body)
+    return False
 
 
 def content_key(text: str) -> str:
@@ -133,11 +160,17 @@ def main(argv: list[str]) -> int:
     pending = [row for row in board.get("pending", []) if isinstance(row, dict)]
     done = board.get("done") if isinstance(board.get("done"), dict) else {}
     known = {row.get("id") for row in pending} | set(done)
-    added = 0
+    added = skipped_synthetic = 0
     sources: dict = {}
     for row in iter_responses(sources):
         text = " ".join(row["content"].split()).strip()
         if len(text) < MIN_LEN or _STOPWORDS.match(text):
+            continue
+        # Slogan answers ("1. 砍非核心开支 2. 加速回款催收") carry no evidence a
+        # worker could verify, so they can only be answered "不成立": queueing
+        # them is the same 空转 the consumer already refuses.  Same filter.
+        if SKIP_SYNTHETIC and is_synthetic_slogan(str(row.get("tag") or ""), text):
+            skipped_synthetic += 1
             continue
         item_id = content_key(text)
         if item_id in known:
@@ -153,8 +186,11 @@ def main(argv: list[str]) -> int:
         )
         known.add(item_id)
         added += 1
-    # TTL + bound: keep the newest.
-    pending = [row for row in pending if now - int(row.get("ts") or now) <= TTL_SEC]
+    # TTL + bound: keep the newest.  Age is clamped at 0 so a row stamped in
+    # the future (clock skew / a hammer running ahead) is never evicted.
+    pending = [
+        row for row in pending if max(0, now - int(row.get("ts") or now)) <= TTL_SEC
+    ]
     pending.sort(key=lambda row: -int(row.get("ts") or 0))
     pending = pending[:MAX_ITEMS]
     board = {"ts": now, "pending": pending, "done": done}
@@ -175,6 +211,7 @@ def main(argv: list[str]) -> int:
             json.dumps(
                 {
                     "added": added,
+                    "skipped_synthetic": skipped_synthetic,
                     "pending": len(pending),
                     "sources": sources,
                     "sources_present": sources_present,
@@ -183,7 +220,10 @@ def main(argv: list[str]) -> int:
             )
         )
     else:
-        print(f"taskboard: +{added} pending={len(pending)} sources={len(sources)}")
+        print(
+            f"taskboard: +{added} pending={len(pending)} sources={len(sources)} "
+            f"skipped_synthetic={skipped_synthetic}"
+        )
     return 0
 
 

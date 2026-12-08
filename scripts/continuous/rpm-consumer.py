@@ -43,6 +43,11 @@ Modes
 
 Selection
 ---------
+* source rows come from ``state/rpm/advisories.jsonl`` (the hammer's durable
+  queue, newest first, unique by text) followed by ``rpm-insights.json``;
+  ``RPM_CONSUMER_ADVISORIES=0`` disables the queue (old behaviour);
+* a row handed out but never committed is held for ``RPM_DISPATCH_HOLD_SEC``
+  (600) instead of being offered to every worker at once;
 * insights are sorted by ``(-hits, -ts, tag)``;
 * ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
 * worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
@@ -91,6 +96,9 @@ INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
 CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
     RUNTIME, "rpm", "consumed.json"
 )
+ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
+    ROOT, "state", "rpm", "advisories.jsonl"
+)
 def lock_path() -> str:
     """Lock lives next to the *current* consumed file (honours env overrides)."""
     return os.path.join(os.path.dirname(CONSUMED_PATH) or ".", "consumed.lock")
@@ -104,6 +112,7 @@ TEXT_CAP = 160
 TAG_CAP = 24
 MAX_ITEMS = 3
 CONSUMED_CAP = 5000
+DISPATCH_HOLD_SEC = max(0, int(os.environ.get("RPM_DISPATCH_HOLD_SEC", "600")))
 NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
 
 # Anything matching one of these is dropped (and redacted inside kept text).
@@ -223,6 +232,70 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
         return False
     # A real code insight names a symbol or path; a slogan never does.
     return len(body) <= 120 and not _CODE_REF.search(body)
+
+
+def load_advisories(now: float) -> list[dict[str, Any]]:
+    """Unique, unworked answers from the hammer's durable queue.
+
+    The hammer writes every usable answer to ``advisories.jsonl`` (one row per
+    unique ``(prompt_id, content)``).  Until this existed the consumer only read
+    ``rpm-insights.json`` -- which the hammer rewrites *from scratch* every time
+    it is paused, producing an empty ``top`` -- so a persisted answer reached
+    taskboard.py but never a worker (答完即丢 at the last hop).
+    """
+    if not env_flag("RPM_CONSUMER_ADVISORIES", True):
+        return []
+    try:
+        age = file_age_sec(ADVISORIES_PATH)
+        if age is None or age > MAX_AGE_SEC:
+            return []
+        fh = open(ADVISORIES_PATH, encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(row, dict):
+                continue
+            content = row.get("content")
+            if not isinstance(content, str):
+                continue
+            text = normalize_text(content)
+            if not text or looks_secret(text):
+                continue
+            tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
+            if is_synthetic_slogan(tag, text):
+                continue
+            key = insight_key(text)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                ts = int(row.get("ts") or 0)
+            except (TypeError, ValueError):
+                ts = 0
+            prompt = str(row.get("prompt") or "")[:200]
+            items.append(
+                {
+                    "tag": tag or "rpm",
+                    "text": text,
+                    "hits": 1,
+                    "ts": ts,
+                    "key": key,
+                    "src": "advisories",
+                    "ctx": prompt,
+                }
+            )
+    items.sort(key=lambda it: -it["ts"])
+    return items
 
 
 def env_flag(name: str, default: bool) -> bool:
@@ -375,6 +448,15 @@ def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool
         consumed = int(entry.get("ts_consumed") or 0)
     except (TypeError, ValueError):
         consumed = 0
+    # A row handed to a worker that did not commit it (no-op run, crash) is
+    # held for DISPATCH_HOLD_SEC, then offered again: long enough not to burn
+    # every worker on one stuck item, short enough that it is not lost.
+    try:
+        worked = int(entry.get("ts_worked") or 0)
+    except (TypeError, ValueError):
+        worked = 0
+    if consumed <= 0 and worked > 0 and (now - worked) < DISPATCH_HOLD_SEC:
+        return False
     return (now - consumed) >= reuse_sec()
 
 
@@ -390,7 +472,8 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
         log(f"cannot parse worker id {wid!r}; using offset 0")
         offset = 0
     total = n_workers()
-    items = load_insights(now)
+    # Fresh, unworked hammer answers first; the shared insight store after.
+    items = load_advisories(now) + load_insights(now)
     consumed = load_consumed()
     picked: list[dict[str, Any]] = []
     # Walk this worker's disjoint slice in order; fall back to the next slot
@@ -446,6 +529,8 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
         now = time.time()
         picked = select(wid, now)
         keys = [p["key"] for p in picked]
+        if picked:
+            mark_dispatched(wid, keys, int(now))
         lines = [f"KEYS:{','.join(keys)}"]
         if picked:
             lines.append(SECTION_HEADER)
@@ -454,6 +539,8 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
                     f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
                     f"{cap_text(item['text'])}"
                 )
+                if item.get("src") == "advisories" and item.get("ctx"):
+                    lines.append(f"   问题：{cap_text(item['ctx'], 120)}")
         elif NO_INSIGHT_LINE:
             lines.append(NO_INSIGHT_LINE)
         text = "\n".join(lines) + "\n"
@@ -471,6 +558,34 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
     return 0
 
 
+def mark_dispatched(wid: str, keys: list[str], now: int) -> None:
+    """Record that ``keys`` were handed to ``wid`` (see ``is_available_for``).
+
+    Never overwrites ``ts_consumed``: only rows that are not yet worked get a
+    ``ts_worked`` stamp, so a committed insight keeps its reuse window intact.
+    """
+    if not keys or DISPATCH_HOLD_SEC <= 0:
+        return
+    with ConsumedLock():
+        entries = load_consumed()
+        changed = False
+        for key in keys:
+            entry = entries.get(key)
+            if entry is None:
+                entries[key] = {
+                    "ts_first_seen": now,
+                    "ts_worked": now,
+                    "wid": wid,
+                    "cycles": 0,
+                }
+                changed = True
+            elif int(entry.get("ts_consumed") or 0) <= 0:
+                entry["ts_worked"] = now
+                changed = True
+        if changed:
+            write_consumed(entries)
+
+
 def cmd_commit(wid: str, keys: list[str]) -> int:
     keys = [k.strip() for k in keys if k and k.strip()]
     now = int(time.time())
@@ -486,12 +601,14 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
                 entries[key] = {
                     "ts_first_seen": now,
                     "ts_consumed": now,
+                    "ts_worked": now,
                     "wid": wid,
                     "cycles": 1,
                 }
                 n_new += 1
             else:
                 entry["ts_consumed"] = now
+                entry["ts_worked"] = now
                 entry["wid"] = wid
                 entry["cycles"] = int(entry.get("cycles") or 0) + 1
                 entry.setdefault("ts_first_seen", now)

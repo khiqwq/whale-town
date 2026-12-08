@@ -421,8 +421,9 @@ while (( runs < MAX_RUNS )); do
 
   # 2) Mark consumed only when the run actually finished (timeout 124 = no).
   #    A consult section is one-shot either way: reusing it would spend a run
-  #    on an answer this worker already acted on.
-  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+  #    on an answer this worker already acted on.  A run that answered NO-WORK
+  #    committed nothing, so it must not be recorded as worked either.
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]] && ! printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
   fi
   if (( FROM_CONSULT )); then
