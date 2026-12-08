@@ -754,7 +754,7 @@ fn test_brain_settings_clamp_persisted_values() {
     // `0` means "unlimited" (the scheduler resolves it to `UNLIMITED_PARALLEL_THINKERS`),
     // so it must survive the clamp instead of collapsing to a single worker.
     assert_eq!(clamp_parallel_thinkers(0), 0);
-    assert_eq!(clamp_parallel_thinkers(9), UNLIMITED_PARALLEL_THINKERS);
+    assert_eq!(clamp_parallel_thinkers(UNLIMITED_PARALLEL_THINKERS + 1), UNLIMITED_PARALLEL_THINKERS);
     assert_eq!(clamp_parallel_thinkers(MAX_PARALLEL_THINKERS), MAX_PARALLEL_THINKERS);
     assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
 

@@ -258,6 +258,18 @@ def main(argv: list[str]) -> int:
         )
         known.add(item_id)
         added += 1
+    # Evict stale synthetic rows: the filter above only applies to *new*
+    # answers, so a slogan queued before RPM_SKIP_SYNTHETIC existed
+    # ("[lane] 紧急补货下单") stayed pending forever and dsh-worker-loop.sh
+    # re-injected it into every prompt -- the 空转 this queue exists to stop.
+    if SKIP_SYNTHETIC:
+        kept = []
+        for row in pending:
+            if is_synthetic_slogan(str(row.get("tag") or ""), str(row.get("title") or "")):
+                skipped_synthetic += 1
+            else:
+                kept.append(row)
+        pending = kept
     # TTL + bound: keep the newest.  Age is clamped at 0 so a row stamped in
     # the future (clock skew / a hammer running ahead) is never evicted.
     before_ttl = len(pending)

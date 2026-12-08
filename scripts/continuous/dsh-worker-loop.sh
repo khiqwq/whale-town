@@ -462,7 +462,12 @@ while (( runs < MAX_RUNS )); do
   elif [[ "$rc" -eq 124 ]]; then
     echo "$(date -Is) worker $WID run=$runs timed out; claim released for re-dispatch" >>"$LOG"
   fi
-  if (( FROM_CONSULT )); then
+  # The consult section is one-shot whatever path consumed it: if it was fed
+  # through --section-file it is gone next round anyway, but a file left on
+  # disk gets re-offered on every later run (the same answer re-worked
+  # forever).  Only a run that actually read it may retire it, and only a
+  # *finished* one (rc != 124) may stamp CONSULT_TS.
+  if (( FROM_CONSULT )) || [[ -f "$CONSULT_FILE" ]]; then
     if [[ "$rc" -eq 0 ]] && (( NO_WORK == 1 )); then
       CONSULT_PARKED=$(( CONSULT_PARKED + 1 ))
       echo "$(date -Is) worker $WID consult answered NO-WORK; park ${CONSULT_BACKOFF_SEC}s after $CONSULT_PARKED empty consult(s)" >>"$LOG"
@@ -470,7 +475,7 @@ while (( runs < MAX_RUNS )); do
       CONSULT_PARKED=0
     fi
     rm -f "$CONSULT_FILE"
-    date +%s >"$CONSULT_TS" 2>/dev/null || true
+    if [[ "$rc" -ne 124 ]]; then date +%s >"$CONSULT_TS" 2>/dev/null || true; fi
     if (( CONSULT_PARKED >= CONSULT_PARK_MAX )); then
       CONSULT_PARK_UNTIL=$(( $(date +%s) + CONSULT_BACKOFF_SEC ))
       CONSULT_PARKED=0
