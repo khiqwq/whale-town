@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # Idempotent launcher for WHA-1 continuous run until 2026-12-13 Asia/Tokyo.
 set -euo pipefail
-ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+if [[ "$(basename "$HERE")" == "continuous" ]]; then
+  ROOT="$(dirname "$(dirname "$HERE")")"
+else
+  ROOT="$(dirname "$HERE")"
+fi
+ROOT="${WHALE_ROOT:-$ROOT}"
 RUNTIME="$ROOT/.runtime"
 export WHALE_ROOT="$ROOT"
 cd "$ROOT"

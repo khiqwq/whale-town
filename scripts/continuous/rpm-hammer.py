@@ -443,6 +443,9 @@ class Stats:
         self.requests_finished = 0
         self.reconnects = 0
         self.retries = 0
+        # Answers routed to a named consumer: advisory queue vs insight store.
+        self.advisories = 0
+        self.insight_routes = 0
         self.http_429 = 0
         self.http_5xx = 0
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
@@ -541,6 +544,13 @@ class Stats:
         with self.lock:
             self.retries += 1
 
+    def record_route(self, route: str) -> None:
+        with self.lock:
+            if route == "advisory":
+                self.advisories += 1
+            else:
+                self.insight_routes += 1
+
     def snapshot(self) -> dict:
         now = time.monotonic()
         with self.lock:
@@ -584,6 +594,8 @@ class Stats:
                 "finish_length_share": round(length_share, 4),
                 "reconnects": self.reconnects,
                 "retries": self.retries,
+                "advisories": self.advisories,
+                "insight_routes": self.insight_routes,
                 "http_429": self.http_429,
                 "http_5xx": self.http_5xx,
                 "last_error": self.last_error[:200],
@@ -904,6 +916,17 @@ def build_stats_payload(stats: Stats, store: InsightStore) -> dict:
         "useful_share": (
             round(snap["useful"] / snap["ok"], 4) if snap["ok"] else 0.0
         ),
+        "advisories": snap["advisories"],
+        "insight_routes": snap["insight_routes"],
+        "advisories_queue": ADVISORIES_PATH,
+        "gaps_queue": GAPS_PATH,
+        "live_prompts": LIVE_PROMPTS,
+        "live_state_ok": bool(LIVE.data),
+        "live_state_age_sec": (
+            round(time.monotonic() - LIVE.fetched_at, 1) if LIVE.fetched_at else None
+        ),
+        "live_state_error": LIVE.error,
+        "live_max_tokens": LIVE_MAX_TOKENS,
         "responses_path": RESPONSES_PATH,
         "responses_bytes": RESPONSES.bytes_on_disk(),
         "max_unique_per_prompt": MAX_UNIQUE_PER_PROMPT,
@@ -957,8 +980,42 @@ def write_focus(path: str, store: InsightStore | None = None) -> None:
             break
     if len(lines) == 2:
         lines.append("- (no usable insights yet)")
+    # Grounded answers already queued for taskboard.py: show the newest few so
+    # workers/status see that the live prompts are producing consumed work.
+    advisories = _queue_rows(ADVISORIES_PATH, 4)
+    if advisories:
+        lines.append("## 已入队待评审（advisories → taskboard）")
+        for row in advisories:
+            lines.append(f"- [{row.get('tag')}] {_clip(row.get('text'), 160)}")
+    gaps = _queue_rows(GAPS_PATH, 3)
+    if gaps:
+        lines.append("## 待追问（截断/过短）")
+        for row in gaps:
+            lines.append(f"- [{row.get('tag')}] {_clip(row.get('text'), 120)}")
     with _write_lock:
         atomic_write_text(path, "\n".join(lines) + "\n")
+
+
+def _queue_rows(path: str, limit: int) -> list[dict]:
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as handle:
+            handle.seek(max(0, size - 32768))
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return []
+    rows: list[dict] = []
+    for line in tail.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get("text"):
+            rows.append(row)
+    return rows[-max(0, int(limit)):]
 
 
 def flush_all(
@@ -1076,10 +1133,23 @@ def retry_after_seconds(headers: dict[str, str]) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
-    """Send one logical request with bounded transport/HTTP/reasoning retries."""
+def perform(endpoint: Endpoint, item: dict) -> None:
+    """Send one logical request with bounded transport/HTTP/reasoning retries.
+
+    A usable answer is never thrown away: it is normalized into INSIGHTS and
+    appended to the durable deduplicated RESPONSES store under a stable
+    prompt_id.  Answers to grounded (live) prompts are additionally routed to
+    the advisories queue that taskboard.py turns into reviewed work.
+    """
+    prompt = _prompt_text(item)
+    tag = str(item.get("tag") or "rpm")
+    prompt_id = str(item.get("prompt_id") or prompt_id_for(tag, prompt))
+    grounded = item.get("source") == "live"
+    system = item.get("system") or (SYSTEM_GROUNDED if grounded else SYSTEM_SHORT)
+    include_reasoning = reasoning_enabled()
+    max_tokens = LIVE_MAX_TOKENS if grounded else MAX_TOKENS
     body = json.dumps(
-        build_payload(prompt, include_reasoning=reasoning_enabled())
+        build_payload(prompt, include_reasoning, max_tokens, system)
     ).encode()
     headers = {
         "Authorization": "Bearer " + KEY,
@@ -1093,10 +1163,17 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
     transport_retried = False
     http_retried = False
     reasoning_retried = False
+    short_retried = False
+    # Fallback path = reasoning_effort omitted (server rejected it).  After a
+    # usable answer was already delivered on this logical request, any extra
+    # attempt only exists to salvage content -> only a LARGER budget helps.
+    fallback_salvage = False
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if stop.is_set():
             return
+        if not include_reasoning:
+            STATS.record_fallback("attempt")
         STATS.record_attempt()
         try:
             status, response_headers, data, will_close = exchange(
@@ -1119,7 +1196,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
 
         if status == 429 or 500 <= status <= 599:
             STATS.record_http(status)
-            if not http_retried and not stop.is_set():
+            if not http_retried and not fallback_salvage and not stop.is_set():
                 http_retried = True
                 STATS.record_retry()
                 delay = retry_after_seconds(response_headers)
@@ -1141,24 +1218,102 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
             except ResponseParseError as exc:
                 STATS.record_error("parse_err", f"HTTP {status}: {exc}")
                 return
+            latency = time.monotonic() - started
+            content = parsed["content"] or parsed["text"]
             if parsed["usable"]:
                 STATS.record_usable(
-                    time.monotonic() - started, parsed["finish_reason"]
+                    latency,
+                    parsed["finish_reason"],
+                    parsed["reasoning_tokens"],
+                    bool(parsed["reasoning_content"]),
                 )
                 INSIGHTS.add(
                     tag, prompt, parsed["text"], parsed["finish_reason"]
                 )
-            else:
-                STATS.record_empty(parsed["finish_reason"])
+                if not include_reasoning:
+                    STATS.record_fallback("usable")
+                if DEDUPE_MODE == "off":
+                    # Only reachable with RPM_ALLOW_DISCARD=1.
+                    STATS.record_response_outcome("finish")
+                    return
+                # A grounded answer that is obviously incomplete (cut off by
+                # the token budget, or a fragment) is regenerated once with a
+                # doubled budget instead of being persisted as junk.
+                if (
+                    grounded
+                    and not short_retried
+                    and (
+                        parsed["finish_reason"] == "length"
+                        or len(content.strip()) < LIVE_MIN_ANSWER
+                    )
+                    and not stop.is_set()
+                ):
+                    short_retried = True
+                    max_tokens = min(max_tokens * 2, 4096)
+                    STATS.record_retry()
+                    body = json.dumps(
+                        build_payload(prompt, include_reasoning, max_tokens, system)
+                    ).encode()
+                    continue
+                outcome = RESPONSES.record(
+                    prompt_id,
+                    prompt,
+                    content,
+                    parsed["finish_reason"],
+                    parsed["usage"],
+                    int(latency * 1000),
+                    extra={
+                        "tag": tag,
+                        "source": item.get("source") or "builtin",
+                        "state_ts": item.get("state_ts"),
+                    },
+                )
+                STATS.record_response_outcome(outcome)
+                if outcome in ("persisted", "duplicate", "cap"):
+                    route = QUEUE.route(
+                        item,
+                        prompt,
+                        content,
+                        {
+                            "ts": int(time.time()),
+                            "prompt_id": prompt_id,
+                            "finish_reason": parsed["finish_reason"],
+                        },
+                    )
+                    STATS.record_route(route)
+                return
+
+            # Empty content.  When reasoning_effort was omitted the model
+            # "thinks" into max_tokens and returns finish_reason=length with
+            # nothing; retry once with a bigger budget before giving up.
+            if (
+                not include_reasoning
+                and parsed["finish_reason"] == "length"
+                and max_tokens < FALLBACK_MAX_TOKENS
+                and not stop.is_set()
+            ):
+                max_tokens = FALLBACK_MAX_TOKENS
+                body = json.dumps(
+                    build_payload(prompt, False, max_tokens, system)
+                ).encode()
+                STATS.record_retry()
+                fallback_salvage = True
+                continue
+            STATS.record_empty(parsed["finish_reason"])
+            if not include_reasoning:
+                STATS.record_fallback("empty")
+            STATS.record_response_outcome("empty")
             return
 
         if status in (400, 422) and b"reasoning" in data.lower():
             if not reasoning_retried and not stop.is_set():
                 reasoning_retried = True
                 disable_reasoning()
+                include_reasoning = False
+                max_tokens = max(max_tokens, FALLBACK_MAX_TOKENS)
                 STATS.record_retry()
                 body = json.dumps(
-                    build_payload(prompt, include_reasoning=False)
+                    build_payload(prompt, False, max_tokens, system)
                 ).encode()
                 continue
 
@@ -1170,13 +1325,40 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
     STATS.record_error("retry_exhausted", "retry budget exhausted")
 
 
+
 # ---------------------------------------------------------------------------
 # Scheduling / workers
 # ---------------------------------------------------------------------------
 
 
-def next_prompt() -> dict:
-    return PROMPTS[next(_prompt_counter) % len(PROMPTS)]
+def next_prompt() -> dict | None:
+    """Pick the next question that can still produce a *new* used answer.
+
+    1. unanswered grounded (live-state) question -> advisories queue;
+    2. builtin pool item whose prompt still has room for a unique answer
+       (skipped entirely once MAX_UNIQUE_PER_PROMPT is reached -- asking a
+       saturated question again can only yield a duplicate = waste);
+    3. None when everything is saturated: the worker idles instead of spending
+       a request that cannot be used.
+    """
+    live = _next_live_prompt()
+    if live is not None:
+        return live
+    pool = PROMPT_POOL
+    if not pool:
+        return None
+    start = next(_prompt_counter)
+    for offset in range(len(pool)):
+        item = pool[(start + offset) % len(pool)]
+        pid = prompt_id_for(item["tag"], item["prompt"])
+        if RESPONSES.has_room(pid):
+            return {
+                "tag": item["tag"],
+                "prompt": item["prompt"],
+                "prompt_id": pid,
+                "source": item.get("source") or "builtin",
+            }
+    return None
 
 
 def schedule_slot() -> bool:
@@ -1208,7 +1390,13 @@ def worker(endpoint: Endpoint) -> None:
             break
         try:
             item = next_prompt()
-            perform(endpoint, item["prompt"], item["tag"])
+            if item is None:
+                # Everything is saturated: do not spend a request that can
+                # only come back as a duplicate.  Idle (and re-check) instead.
+                STATS.record_idle()
+                stop.wait(IDLE_POLL_SEC)
+                continue
+            perform(endpoint, item)
         except Exception as exc:  # noqa: BLE001 - a worker must not die
             STATS.record_error(
                 "worker_exception", f"{type(exc).__name__}: {exc}"
