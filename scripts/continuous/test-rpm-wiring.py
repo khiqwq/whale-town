@@ -30,6 +30,18 @@ HAMMER = HERE / "rpm-hammer.py"
 CONSUMER = HERE / "rpm-consumer.py"
 
 
+def _parse_keys(stdout: str) -> str:
+    """Claimed keys from a consumer render, asserting the ``KEYS:`` header.
+
+    Only the first render was header-checked; the other five call sites
+    sliced line 0 unconditionally, so a blank/garbled first line silently
+    yielded a shifted string (and for the "must be empty" checks, a *pass*).
+    """
+    first = stdout.splitlines()[0] if stdout.splitlines() else ""
+    assert first.startswith("KEYS:"), stdout
+    return first[len("KEYS:"):].strip()
+
+
 def _load_hammer():
     spec = importlib.util.spec_from_file_location("rpm_hammer", HAMMER)
     mod = importlib.util.module_from_spec(spec)
@@ -80,8 +92,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env, capture_output=True, text=True, check=True,
         ).stdout
-        assert out.startswith("KEYS:"), out
-        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        keys = _parse_keys(out)
         assert keys, f"answer in advisories.jsonl was not claimable:\n{out}"
         assert "verb_label" in out, out
 
@@ -96,7 +107,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env, capture_output=True, text=True, check=True,
         ).stdout
-        assert not again.splitlines()[0][len("KEYS:"):].strip(), (
+        assert not _parse_keys(again), (
             f"committed answer was re-fed immediately:\n{again}"
         )
 
@@ -113,7 +124,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
         ).stdout
-        assert not refed.splitlines()[0][len("KEYS:"):].strip(), (
+        assert not _parse_keys(refed), (
             f"committed advisory was re-fed after REUSE_SEC=0 (空转):\n{refed}"
         )
         # ... while a fresh, uncommitted advisory is still claimable.
@@ -123,7 +134,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
         ).stdout
-        keys2 = fresh.splitlines()[0][len("KEYS:"):].strip()
+        keys2 = _parse_keys(fresh)
         assert keys2 and "settle" in fresh, f"uncommitted advisory not claimable:\n{fresh}"
         assert keys not in keys2, fresh
 
@@ -161,7 +172,7 @@ def main() -> int:
                 [sys.executable, str(CONSUMER), "--wid", wid],
                 env=env_w, capture_output=True, text=True, check=True,
             ).stdout
-            assert got.splitlines()[0][len("KEYS:"):].strip(), (
+            assert _parse_keys(got), (
                 f"{wid} got an empty section while a claimable row existed:\n{got}"
             )
 
