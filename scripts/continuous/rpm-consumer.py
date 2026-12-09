@@ -120,7 +120,20 @@ TEXT_CAP = 160
 TAG_CAP = 24
 MAX_ITEMS = 3
 CONSUMED_CAP = 5000
-DISPATCH_HOLD_SEC = max(0, int(os.environ.get("RPM_DISPATCH_HOLD_SEC", "600")))
+def _env_sec(name: str, default: int) -> int:
+    """Seconds from the environment, falling back on a non-numeric value.
+
+    A bare ``int(os.environ[...])`` here raised ValueError at import time, so
+    one typo (``RPM_DISPATCH_HOLD_SEC=10m``) took down every worker's consumer
+    call -- the exact hop that carries CodeFlow answers to dsh workers.
+    """
+    try:
+        return max(0, int(str(os.environ.get(name, "")).strip()))
+    except (TypeError, ValueError):
+        return max(0, default)
+
+
+DISPATCH_HOLD_SEC = _env_sec("RPM_DISPATCH_HOLD_SEC", 600)
 REWORK_MAX_SEC = 24 * 3600  # cap for rework_gap_sec()
 NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
 

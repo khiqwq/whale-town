@@ -79,8 +79,12 @@ status_json() {
     (( rc == 124 )) && timed_out=1
   fi
   if (( rc != 0 )) || [[ -z "$out" ]]; then
+    # rc 124 (timeout) and a daemon error used to log the same line, so a
+    # hung `tailscale status` could not be told from an unreachable daemon.
     if (( timed_out )); then
-      log "tailscale status timed out"
+      log "tailscale status timed out (timeout rc=124)"
+    else
+      log "tailscale status failed (rc=$rc)"
     fi
     return 1
   fi

@@ -6,7 +6,7 @@ state/rpm/responses.jsonl (full response log, used as a fallback), classifies
 each unique answer as a concrete task candidate and maintains
 .runtime/taskboard.json:
 
-    {"ts":..., "pending":[{"id","tag","title","status","ts"}...], "done":{id:ts}}
+    {"ts":..., "pending":[{"id","key","tag","title","status","ts"}...], "done":{id:ts}}
 
 * items consumed by a worker (``rpm-consumer.py --commit``, i.e. present in
   .runtime/rpm/consumed.json with a ``ts_consumed``) are moved from ``pending``
@@ -273,6 +273,10 @@ def main(argv: list[str]) -> int:
         pending.append(
             {
                 "id": item_id,
+                # The insight key, not the id: rpm-consumer.py --commit matches
+                # `KEYS:` against this value, so a content-hash id never marked
+                # the insight consumed and it stayed pending until the 7d TTL.
+                "key": str(row.get("key") or item_id),
                 "tag": str(row.get("tag") or row.get("prompt_id") or "rpm")[:24],
                 "title": text,
                 "status": "pending",
