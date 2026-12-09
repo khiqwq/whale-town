@@ -475,8 +475,10 @@ while (( runs < MAX_RUNS )); do
   #    hammer paused nothing else fills the insight store, so the worker first
   #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
+  CONSUMER_RC=0
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
     if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      CONSUMER_RC=1
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
     if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
@@ -491,7 +493,15 @@ while (( runs < MAX_RUNS )); do
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
     # Honest label: "insight" implied the RPM pipeline was starved even when
     # the taskboard queue or the global consult cap was the real reason.
-    echo "$(date -Is) worker $WID no claimable work (insights/taskboard/consult); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+    _why="queue empty (insights/taskboard/consult)"
+    (( CONSUMER_RC )) && _why="consumer error (see log above)"
+    # consult_step logs its own precise reason (interval / park / global cap);
+    # label the round from that line instead of implying the queue was empty.
+    _cskip=$(grep -E "worker $WID consult skipped" "$LOG" 2>/dev/null | tail -n 1 || true)
+    if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
+      _why="no new claim; ${_cskip#*consult }"
+    fi
+    echo "$(date -Is) worker $WID no claimable work ($_why); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
     sleep "$SLEEP_SEC"
     continue
   fi

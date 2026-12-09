@@ -58,7 +58,9 @@ pub struct SolverRegistry {
 }
 
 impl SolverRegistry {
-    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order.
+    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order
+    /// (`logs`, `truth`, `lcm`, `snail`, `bundle`, `incl_excl`, `bin_packing`, `reverse`, `profit`,
+    /// `tiered_fee`, `shop`). This is the complete set: the list ends at `shop`, nothing follows.
     pub fn new_builtin() -> Self {
         let builtin = vec![
             RegisteredSolver {

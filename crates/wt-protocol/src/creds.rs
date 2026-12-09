@@ -44,9 +44,14 @@ pub enum CredError {
 
 /// Parsed account credential from `credentials/<slug>.json`.
 /// `Debug` redacts `permanent_token` to prevent accidental secret leakage.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct AccountCred {
     pub slug: String,
+    /// Write-only on the wire: `Debug` already redacts it, but `Serialize`
+    /// used to emit the plaintext, so any `to_value`/`to_string` of an
+    /// `AccountCred` (directly or nested) leaked the token. Deserialize keeps
+    /// reading it, so loading `credentials/<slug>.json` is unchanged.
+    #[serde(skip_serializing)]
     pub permanent_token: String,
     #[serde(default)]
     pub resident_id: Option<String>,
@@ -428,6 +433,35 @@ mod tests {
     }
 
     #[test]
+    fn test_serialize_never_emits_permanent_token() {
+        // `extra` is `#[serde(flatten)]`, so serializing the struct writes
+        // unknown keys back verbatim; the token must not ride along.
+        let mut extra = HashMap::new();
+        extra.insert("nested_secret".to_string(), Value::String("wt_extra".into()));
+        let acc = AccountCred {
+            slug: "mfarm".into(),
+            permanent_token: "wt_secret_token_do_not_leak_123456".into(),
+            resident_id: Some("res_aa00000001".into()),
+            nickname: None,
+            assigned_town: None,
+            base_url: None,
+            created_at: None,
+            extra,
+        };
+        let json = serde_json::to_string(&acc).expect("serialize");
+        assert!(!json.contains("wt_secret_token"), "{json}");
+        assert!(!json.contains("permanent_token"), "{json}");
+        assert!(json.contains("mfarm"), "{json}");
+        // Round-trip still reads the token back from disk.
+        let back: AccountCred = serde_json::from_str(
+            r#"{"slug":"m","permanent_token":"tok_roundtrip","extra_key":1}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(back.permanent_token, "tok_roundtrip");
+        assert!(back.extra.contains_key("extra_key"));
+    }
+
+    #[test]
     fn test_directory_mtime_cache_and_slug_validation() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "wt_cred_test_{}_{}",
@@ -466,6 +500,19 @@ mod tests {
 
         let c2 = store.get("my2").unwrap();
         assert_eq!(c2.resident_id.as_deref(), Some("res_222222"));
+        // `PartialEq` lets a load round-trip be asserted whole, not field by field.
+        let expected = AccountCred {
+            slug: "my2".into(),
+            permanent_token: "tok_two_secret".into(),
+            resident_id: Some("res_222222".into()),
+            nickname: Some("二".into()),
+            assigned_town: None,
+            base_url: None,
+            created_at: None,
+            extra: HashMap::new(),
+        };
+        assert_eq!(c2, expected);
+        assert_ne!(store.get("my1").unwrap(), expected);
         assert!(store.is_team_rid("res_222222"));
 
         let _ = fs::remove_dir_all(&tmp_dir);
