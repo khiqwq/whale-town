@@ -121,7 +121,8 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
     // Accept both `每隔 A 天` and `每 A 天`, including prompts that mix the two
     // wordings for different ships. A single optional-`隔` regex collects every
     // schedule in one pass instead of falling back only when the first pass is short.
-    let iv_re = Regex::new(r"每(?:隔)?\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)").unwrap();
+    let iv_re =
+        Regex::new(r"每(?:隔)?\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)").unwrap();
     let intervals: Vec<u64> = iv_re
         .captures_iter(&body)
         .filter_map(|c| parse_cn_or_int(c.get(1)?.as_str()))
