@@ -115,7 +115,10 @@ def insights_unique():
         return 0
     items = data.get('top') if isinstance(data, dict) else data
     if not isinstance(items, list):
-        return 0
+        # No usable `top` list: fall back to the writer's own counter (written
+        # by rpm-hammer write_insights) instead of reporting 0 unique insights.
+        u = data.get('unique') if isinstance(data, dict) else None
+        return u if isinstance(u, int) and not isinstance(u, bool) else 0
     seen = set()
     for item in items:
         if isinstance(item, dict):
