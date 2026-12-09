@@ -440,6 +440,31 @@ def file_anchors(text: str) -> list[str]:
     return anchors
 
 
+def unverified_paths(text: str) -> list[str]:
+    """Repo paths the answer names that do NOT exist (bounded, ordered).
+
+    The counterpart of ``file_anchors``: those are the paths a worker can read.
+    These are the ones it must disprove first, so a fabricated location in an
+    answer does not cost a run spent guessing where the code is.
+    """
+    found: list[str] = []
+    for m in _ANCHOR_RE.finditer(text or ""):
+        rel = _rel_path(m.group(1))
+        if not rel or rel in found:
+            continue
+        try:
+            exists = os.path.isfile(os.path.join(ROOT, rel)) or os.path.isfile(
+                os.path.join(_SCRIPT_REPO_ROOT, rel)
+            )
+        except OSError:
+            exists = False
+        if not exists:
+            found.append(rel)
+        if len(found) >= 3:
+            break
+    return found
+
+
 def answer_negates(content: str) -> bool:
     return bool(_NEGATION_RE.search(content))
 
@@ -725,6 +750,12 @@ SECTION_HEADER = (
 
 def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
     lines = [f"KEYS:{','.join(j['id'] for j in picked)}"]
+    # Board rows a relayed job stands for.  The worker loop reads this line and
+    # passes it back on --commit, so a row is closed exactly when its job is
+    # settled -- not when it merely left ``pending``.
+    boards = [str(j["board_id"]) for j in picked if j.get("board_id")]
+    if boards:
+        lines.append("BOARD:" + ",".join(boards))
     if not picked:
         return "\n".join(lines) + "\n"
     lines.append(SECTION_HEADER)
@@ -741,6 +772,19 @@ def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
             )
         if job.get("anchors"):
             lines.append("- 证据·涉及文件：" + ", ".join(job["anchors"]))
+        # `anchors` only holds paths that exist on disk, so a code answer that
+        # names a file is still unanchored when the file does not exist (the
+        # model invents paths routinely).  `build_job` never stores the raw
+        # `content`, only the redacted/capped `text`, so paths are read from
+        # `text`; an anchor regex match sits near the start of the answer, well
+        # inside TEXT_CAP, and a "[redacted]" marker is never a repo path.
+        source = job.get("text") or ""
+        unverified = [] if "[redacted]" in source else unverified_paths(source)
+        if unverified:
+            lines.append(
+                "- 证据·未核实路径（答案点名但仓库里不存在；先 `ls`/`grep` 确认，"
+                "确认不存在就是 rejected「不成立」）：" + ", ".join(unverified)
+            )
         lines.append(f"- 待核实答案：{cap(job.get('text') or '', TEXT_CAP)}")
         if job.get("scope") == "game":
             # No repo file:line exists for play advice; the evidence is the
@@ -759,7 +803,83 @@ def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_BOARD_CODE_RE = re.compile(r"[\w./-]+\.(?:rs|py|sh|toml|json|md|mjs|ts|yml)\b|`[^`]+`")
+_BOARD_GAME_RE = re.compile(r"基地|农田|作物|种植|烹饪|菜谱|鱼|矿|捕|采集|任务|订单|收获|扩建")
+
+
+def _board_job(row: dict[str, Any]) -> dict[str, Any]:
+    """One taskboard row -> one job row (same shape as ``build_job``).
+
+    A board row is an answer the pipeline already accepted (``text``), so it
+    carries its own evidence: ``text`` for ``parse_verdict``, ``anchors`` /
+    unverified paths for the worker, and ``board_id`` so ``--commit`` closes
+    the row.  ``ts``/``cycles``/``max_cycles`` are what make ``is_open`` true.
+    """
+    text = " ".join(str(row.get("title") or "").split()).strip()
+    tag = str(row.get("tag") or "rpm")[:24]
+    # ``ingested_ts`` is what ``is_expired`` measures: a row relayed today must
+    # not inherit the row's ``ts`` as its age (a row re-written by taskboard
+    # keeps its original ts, so the job would be born already stale).
+    scope = "game" if _BOARD_GAME_RE.search(text) and not _BOARD_CODE_RE.search(text) else "code"
+    return {
+        "id": "board-" + str(row.get("id") or board_id(text)),
+        "ts": int(row.get("ts") or time.time()),
+        "cycles": 0,
+        "max_cycles": max_cycles(),
+        "status": "open",
+        "tag": tag,
+        "source": "taskboard",
+        "prompt": "",
+        "text": text[:TEXT_CAP],
+        "anchors": [] if "[redacted]" in text else file_anchors(text),
+        "scope": scope,
+        "board_id": str(row.get("id") or board_id(text)),
+        "ingested_ts": int(time.time()),
+    }
+
+
+def relay_board() -> int:
+    """Materialize pending taskboard rows into the job store (idempotent).
+
+    Without this the board is a second queue nothing can claim: ``select``
+    reads ``jobs.jsonl`` only, so a ``[meals]``/``[farm]``/``[code]`` row sat
+    pending until its TTL while every worker idled -- the workflow was not
+    connected.  A row whose job is already settled stays settled (the job
+    store is authoritative; ``board_id`` dedupes).
+    """
+    try:
+        with open(TASKBOARD_PATH, encoding="utf-8") as fh:
+            board = json.load(fh)
+    except (OSError, ValueError):
+        return 0
+    rows = [r for r in (board.get("pending") or []) if isinstance(r, dict) and r.get("id")]
+    if not rows:
+        return 0
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        known = {str(j.get("board_id")) for j in jobs.values() if j.get("board_id")}
+        fresh: list[dict[str, Any]] = []
+        for row in rows:
+            if str(row["id"]) in known:
+                continue
+            job = _board_job(row)
+            known.add(str(row["id"]))
+            if job["id"] in jobs:
+                continue
+            jobs[job["id"]] = job
+            fresh.append(job)
+        if fresh:
+            _append_jobs(fresh)
+            compact_if_needed(jobs)
+    return len(fresh)
+
+
 def claim(wid: str) -> list[dict[str, Any]]:
+    # Cheap and idempotent: a row added by taskboard.py after the supervisor's
+    # last ingest is claimable on the next worker start instead of idling
+    # until the TTL (the [meals]/[farm]/[code] rows never left the board).
+    relay_board()
     lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
     with FileLock(os.path.join(lock_dir, "jobs.lock")):
         jobs = load_jobs()
@@ -831,26 +951,40 @@ def parse_verdict(text: str) -> tuple[str, str]:
     return verdict, evidence[:EVIDENCE_CAP]
 
 
-def _close_board(job: dict[str, Any], verdict: str, note: str, now: int) -> int:
-    try:
-        board = json.load(open(TASKBOARD_PATH, encoding="utf-8"))
-    except (OSError, ValueError):
+def _close_board(job: dict[str, Any], verdict: str, note: str, now: int,
+                 ids: Iterable[str] | None = None) -> int:
+    """Move a settled job's board rows from ``pending`` to ``done``.
+
+    ``ids`` are the rows the section listed on its ``BOARD:`` line (the loop
+    passes them back); without it the job's own ``board_id`` is closed.  The
+    lock is the one ``taskboard.py`` takes: a relay that adds a row while this
+    rewrite is in flight would otherwise be lost.
+    """
+    wanted = {str(i) for i in (ids if ids is not None else [job.get("board_id")]) if i}
+    if not wanted:
         return 0
-    if not isinstance(board, dict):
-        return 0
-    pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
-    done = board.get("done") if isinstance(board.get("done"), dict) else {}
-    keep = [row for row in pending if str(row.get("id")) != job.get("board_id")]
-    closed = len(pending) - len(keep)
-    if not closed:
-        return 0
-    done[str(job.get("board_id"))] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": job.get("tag")}
-    board.update({"pending": keep, "done": done, "ts": now})
-    atomic_write(TASKBOARD_PATH, json.dumps(board, ensure_ascii=False, separators=(",", ":")) + "\n")
+    with FileLock(os.path.join(os.path.dirname(os.path.abspath(TASKBOARD_PATH)) or ".", "taskboard.lock")):
+        try:
+            board = json.load(open(TASKBOARD_PATH, encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(board, dict):
+            return 0
+        pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+        done = board.get("done") if isinstance(board.get("done"), dict) else {}
+        keep = [row for row in pending if str(row.get("id")) not in wanted]
+        closed = len(pending) - len(keep)
+        if not closed:
+            return 0
+        for row_id in wanted:
+            done[row_id] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": job.get("tag")}
+        board.update({"pending": keep, "done": done, "ts": now})
+        atomic_write(TASKBOARD_PATH, json.dumps(board, ensure_ascii=False, separators=(",", ":")) + "\n")
     return closed
 
 
-def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: str = "") -> dict[str, Any]:
+def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: str = "",
+           board_ids: Iterable[str] | None = None) -> dict[str, Any]:
     """Settle jobs.  Returns a summary; ``released`` jobs go back to open."""
     now = int(time.time())
     effective = verdict if verdict in VERDICTS else "no-work"
@@ -900,7 +1034,7 @@ def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: st
                 }
             )
             summary["settled"] += 1
-            closed_board += _close_board(job, effective, evidence or note, now)
+            closed_board += _close_board(job, effective, evidence or note, now, board_ids)
         _append_jobs(rows)
         compact_if_needed(jobs)
     summary["board_closed"] = closed_board
@@ -1043,6 +1177,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--force", action="store_true", help="(with --ingest) re-read from offset 0")
     ap.add_argument("--json", action="store_true", help="JSON output where applicable")
     ap.add_argument("--id", action="append", default=[], help="taskboard row id (legacy --verdict)")
+    ap.add_argument("--board", default="", help="(with --commit) board row ids from the section's BOARD: line")
     args = ap.parse_args(argv)
 
     if args.status:
@@ -1050,7 +1185,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.peek:
         return cmd_peek((args.wid or "").strip() or None)
     if args.ingest:
-        print(json.dumps(ingest(force=args.force), ensure_ascii=False))
+        out = ingest(force=args.force)
+        # The board is the second work queue: its rows only become claimable
+        # once relayed into the job store (see relay_board).
+        out["board_relayed"] = relay_board()
+        print(json.dumps(out, ensure_ascii=False))
         return 0
     # Positional worker mode (documented, legacy-friendly): `--wid a3` without
     # --claim is the same claim (superset of the old read-only print), because
@@ -1074,7 +1213,8 @@ def main(argv: list[str] | None = None) -> int:
             log("nothing to commit")
             return 0
         verdict = args.verdict or "no-work"
-        out = commit(wid, keys, verdict, args.evidence, args.note)
+        boards = [b for b in re.split(r"[,\s]+", args.board or "") if b]
+        out = commit(wid, keys, verdict, args.evidence, args.note, boards)
         if args.json:
             print(json.dumps(out, ensure_ascii=False))
         return 0
