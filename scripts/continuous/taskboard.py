@@ -79,6 +79,8 @@ TITLE_MAX = _env_int("RPM_TASKBOARD_TITLE_MAX", 200, 40, 200)
 
 # Answers that only restate the question or contain no actionable verb are not
 # tasks; they stay in responses.jsonl/insights but never reach the queue.
+# Kept byte-for-byte in sync with rpm-consumer.py so both ends of the queue
+# drop the same rows (see is_synthetic_slogan below).
 _STOPWORDS = re.compile(
     r"^(好的?|是的|可以|嗯|ok|no|yes|不知道|无|暂无|以上|如下)[。.!！]?$", re.I
 )
@@ -345,7 +347,11 @@ def main(argv: list[str]) -> int:
         still_pending = []
         for row in pending:
             item_id = row.get("id")
-            if item_id in consumed:
+            # rpm-consumer.py keys consumed.json by insight_key(text), which it
+            # also writes into ``row["key"]``; ``id`` is a content hash of its
+            # own, so comparing ``id`` alone never completed a row (it stayed
+            # pending until the TTL).  Accept either.
+            if item_id in consumed or str(row.get("key") or "") in consumed:
                 # max() keeps a ts from a future-dated row instead of moving
                 # completion backwards in time.
                 done[item_id] = max(int(row.get("ts") or 0), now)
@@ -357,10 +363,12 @@ def main(argv: list[str]) -> int:
     # now in ``done`` and the scan below can never re-queue it.
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
-    # A zero queue is only healthy when the source files exist: with no
-    # state/rpm/ at all (hammer never unpaused, or a fresh checkout) "+0" would
-    # otherwise look like "all caught up" while nothing is ever consumed.
-    sources_present = any(os.path.exists(p) for p in sources)
+    # A zero queue is only healthy when a source file exists *and* holds rows:
+    # a zero-byte responses.jsonl (or an empty state/rpm/ after the hammer was
+    # paused, or a fresh checkout) would otherwise look like "all caught up"
+    # while nothing is ever consumed.  "source exists" alone warned on every
+    # 20s supervisor run once responses.jsonl was rotated to empty.
+    sources_present = any(count > 0 for count in sources.values())
     if not sources_present:
         print(
             "taskboard: WARN no RPM sources found "

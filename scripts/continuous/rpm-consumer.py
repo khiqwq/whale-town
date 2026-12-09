@@ -275,21 +275,27 @@ def file_age_sec(path: str) -> float | None:
 _LANE_ENUM = re.compile(r"(?:^|\s)\d{1,2}\s*[.、)）]\s*[^\d\s]")
 _TAG_LIKE = re.compile(r"^\s*\[[A-Za-z0-9_.-]{1,24}\]\s*")
 _CODE_REF = re.compile(r"[`/\\]|\.(?:rs|py|sh|toml|json|md|mjs|ts|js)\b|::|\w+\(\)")
+# Kept byte-for-byte in sync with taskboard.py.  These filters run at opposite
+# ends of the same queue, so a row that one side queues and the other side
+# refuses is never claimed: it stays pending (re-injected into every prompt)
+# until the 7d TTL and costs the worker a run that finds nothing to do.
+_STOPWORDS = re.compile(
+    r"^(好的?|是的|可以|嗯|ok|no|yes|不知道|无|暂无|以上|如下)[。.!！]?$", re.I
+)
 
 
 def is_synthetic_slogan(tag: str, text: str) -> bool:
-    """True for the ``lane`` slogan answers (see ``_LANE_ENUM``)."""
+    """True for business-line slogans that cite no file/function (see ``_LANE_ENUM``)."""
     if env_flag("RPM_SKIP_SYNTHETIC", True) is False:
         return False
-    if str(tag or "").strip().lower() != "lane":
-        return False
     body = _TAG_LIKE.sub("", normalize_text(text))
-    # "1. x 2. y" / "1、x 2、y": several enumerated slogans, each a few chars.
-    parts = _LANE_ENUM.findall(body)
-    if len(parts) < 2:
+    if not body or len(body) > 80:
         return False
-    # A real code insight names a symbol or path; a slogan never does.
-    return len(body) <= 120 and not _CODE_REF.search(body)
+    # "1. x 2. y" / "1、x 2、y": several enumerated slogans, each a few chars.
+    if str(tag or "").strip().lower() == "lane" or _LANE_ENUM.search(body):
+        # A real code insight names a symbol or path; a slogan never does.
+        return not _CODE_REF.search(body)
+    return False
 
 
 def load_advisories(now: float) -> list[dict[str, Any]]:

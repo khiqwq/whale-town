@@ -210,9 +210,18 @@ consult_step() {
     rm -f "$fsnap"
     return 0
   fi
+  # Same slot formula as rpm-consumer.py worker_offset(): `e<i>` sits *after*
+  # the analyze workers, so e0 is n_analyze and not the bare index (which made
+  # e0 read a0's file and e1 read a1's -- the edit workers never covered their
+  # own slice).  Both counts are guarded: `% 0` or `set -u` would kill the loop.
+  local n_an="${DSH_ANALYZE_WORKERS:-6}" n_ed="${DSH_EDIT_WORKERS:-2}"
+  [[ "$n_an" =~ ^[0-9]+$ ]] || n_an=6
+  [[ "$n_ed" =~ ^[0-9]+$ ]] || n_ed=2
+  (( n_an >= 1 )) || n_an=1
+  (( n_ed >= 1 )) || n_ed=1
   case "$wid" in
-    a*) i="${wid#a}"; i="${i:-0}" ;;
-    e*) i=$(( ${wid#e} + ${DSH_ANALYZE_WORKERS:-6} )) ;;
+    a*) i="${wid#a}"; i="${i:-0}"; i=$(( i % n_an )) ;;
+    e*) i="${wid#e}"; i="${i:-0}"; i=$(( n_an + i % n_ed )) ;;
     *) i=0 ;;
   esac
   idx=$(( (now / 600 + i) % n + 1 ))
