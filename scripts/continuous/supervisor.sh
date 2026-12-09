@@ -20,12 +20,11 @@ else
   source "$RUNTIME/env-lib.sh"
 fi
 whale_load_env "$ROOT"
-# Drop an inherited dsh web session id.  The nested-session guard in
-# dsh-worker-loop.sh refuses to start when DSH_SESSION_ID is set, and this
-# supervisor is often launched from inside a dsh web session, so every
-# worker it spawned exited immediately.
-unset DSH_SESSION_ID
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# A stack started from inside a dsh session inherits DSH_SESSION_ID / DSH_PROFILE
+# / DSH_WEB_URL.  Workers must not look like nested dsh sessions (the loop's
+# nested guard would refuse to run) and must not inherit the web profile.
+unset DSH_SESSION_ID DSH_PROFILE DSH_WEB_URL 2>/dev/null || true
 # Explicit, audited pause override: .runtime/env is a protected file, so the
 # operator cannot simply edit RPM_PAUSED there.  RPM_PAUSED_OVERRIDE=0|1 is an
 # environment-only escape hatch (never persisted): 0 removes the sentinel and

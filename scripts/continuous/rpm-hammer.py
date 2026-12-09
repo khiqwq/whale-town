@@ -1574,6 +1574,12 @@ class AdvisoryQueue:
 # we stop sending for an exponentially growing cooldown and reset on success.
 _block_lock = threading.Lock()
 _block_until = 0.0
+# Adaptive rate: TARGET_RPM is a ceiling, not a promise.  Bursting at 100k/min
+# got every request 403'd by the gateway (Cloudflare), i.e. zero useful answers
+# at maximum spend.  Start low, grow on sustained success, halve on a block.
+_rate_lock = threading.Lock()
+_effective_rpm = max(1.0, _env_float("RPM_START_RPM", min(TARGET_RPM, 600.0)))
+_ok_streak = 0
 _block_streak = 0
 _blocked_requests = 0
 _block_seconds = 0.0
@@ -1592,6 +1598,10 @@ def throttle_before_request() -> bool:
 
 def note_gateway_block() -> None:
     global _block_until, _block_streak, _blocked_requests, _block_seconds
+    global _effective_rpm, _ok_streak
+    with _rate_lock:
+        _effective_rpm = max(30.0, _effective_rpm * 0.5)
+        _ok_streak = 0
     with _block_lock:
         _block_streak = min(_block_streak + 1, 8)
         _blocked_requests += 1
@@ -1601,9 +1611,14 @@ def note_gateway_block() -> None:
 
 
 def note_gateway_ok() -> None:
-    global _block_streak
+    global _block_streak, _effective_rpm, _ok_streak
     with _block_lock:
         _block_streak = 0
+    with _rate_lock:
+        _ok_streak += 1
+        if _ok_streak >= 50 and _effective_rpm < TARGET_RPM:
+            _effective_rpm = min(TARGET_RPM, _effective_rpm * 1.15)
+            _ok_streak = 0
 
 
 STATS = Stats()
@@ -1727,6 +1742,7 @@ def build_stats_payload(
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
         "http_403": snap["http_403"],
+        "effective_rpm": round(_effective_rpm, 1),
         "gateway_blocked_requests": _blocked_requests,
         "gateway_cooldown_sec": round(_block_seconds, 1),
         "pause_episodes": snap["pause_episodes"],
@@ -2447,7 +2463,9 @@ def schedule_slot() -> bool:
     # Per-thread floor: at very high targets the global slot spacing is ~0, so
     # without a floor 220 threads would busy-spin.  The floor caps each thread
     # at 2000 req/s; the aggregate target is still honoured below it.
-    interval = max(60.0 / max(TARGET_RPM, 1.0), SLOT_FLOOR_SEC)
+    with _rate_lock:
+        rate = _effective_rpm
+    interval = max(60.0 / max(rate, 1.0), SLOT_FLOOR_SEC)
     with _slot_lock:
         now = time.monotonic()
         if _next_slot < now:
