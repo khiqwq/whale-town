@@ -280,6 +280,14 @@ recover_pid() {
 # Start a named background worker unless a live process with the expected
 # cmdline marker already exists.  Quick repeated exits get exponential backoff.
 # Extra arguments after `--` are passed to the child.
+worker_wid_from_name() {
+  case "$1" in
+    dsh-analyze-*) printf 'a%s' "${1##*-}" ;;
+    dsh-edit-*) printf 'e%s' "${1##*-}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
 start_bg() {
   local name="$1" marker="$2"; shift 2
   local pidfile="$RUNTIME/workers/${name}.pid"
@@ -329,6 +337,24 @@ start_bg() {
     next_start=0
     last_start=0
   elif (( last_start > 0 )); then
+    # A deliberate "nothing to do" exit (the loop writes an .idle marker) is
+    # not a crash: retry on the next cycle without exponential backoff.  Only
+    # a real quick exit (crash/MISSING_CREDENTIAL) backs off.
+    local idle_file idle_ts=0
+    idle_file="$RUNTIME/workers/dsh-worker-$(worker_wid_from_name "$name").idle"
+    if [[ -f "$idle_file" ]]; then
+      idle_ts=$(cat "$idle_file" 2>/dev/null || echo 0)
+      [[ "$idle_ts" =~ ^[0-9]+$ ]] || idle_ts=0
+    fi
+    if (( idle_ts > 0 && now - idle_ts < 300 )); then
+      rm -f "$idle_file" 2>/dev/null || true
+      state_put "$state" "failures=0" "last_start=$(( now - 3600 ))" "next_start=0"
+      if [[ "${DSH_IDLE_EXIT_LOGGED:-}" != "$name" ]]; then
+        logf "[supervisor] $name idle (no claimable work); will retry when work appears"
+        DSH_IDLE_EXIT_LOGGED="$name"
+      fi
+      return 0
+    fi
     failures=$(( failures + 1 ))
     if (( failures > 10 )); then failures=10; fi
     delay=$(backoff_delay "$failures" 30)
@@ -346,6 +372,7 @@ start_bg() {
     logf "[supervisor] $name: no writable log ($target); not starting"
     return 0
   fi
+  rm -f "$RUNTIME/workers/dsh-worker-$(worker_wid_from_name "$name").idle" 2>/dev/null || true
   nohup "$@" >>"$target" 2>&1 8>&- 9>&- &
   pid=$!
   echo "$pid" >"$pidfile"
