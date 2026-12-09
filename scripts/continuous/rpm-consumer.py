@@ -302,6 +302,24 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+# Business-line ("play") prompts -- farm/trade/meals/warehouse/purchase/
+# outreach/market/risk -- ask for a slogan or a price line.  Nothing in the
+# repo turns those into hub state: taskboard.py only reads advisories.jsonl,
+# and tools.rs::format_playbook only injects entries that name a file, so a
+# play answer can never reach a lane.  It stayed unspent in the queue until
+# TTL and, if claimed, cost a worker a run that could only answer NO-WORK.
+PLAY_TAGS = frozenset(
+    {"farm", "trade", "meals", "warehouse", "purchase", "outreach", "market", "risk"}
+)
+
+
+def is_play_lane(tag: str) -> bool:
+    """True for business-line prompts (env ``RPM_CONSUMER_PLAY_LANES=0`` to re-enable)."""
+    if env_flag("RPM_CONSUMER_PLAY_LANES", True):
+        return False
+    return str(tag or "").strip().lower() in PLAY_TAGS
+
+
 def load_advisories(now: float) -> list[dict[str, Any]]:
     """Unique, unworked answers from the hammer's durable queue.
 
@@ -340,7 +358,7 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
             if not text or looks_secret(text):
                 continue
             tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
-            if is_synthetic_slogan(tag, text):
+            if is_synthetic_slogan(tag, text) or is_play_lane(tag):
                 continue
             key = insight_key(text)
             if key in seen:
@@ -581,15 +599,23 @@ def is_workable(
     """
     src = str(item.get("src") or "insights")
     if entry and wid:
+        # Applies to advisories too: a freshly published row has no
+        # ts_worked yet, and once it is committed it is spent for everyone
+        # (``cycles >= max_cycles`` below), so the owner is never handed
+        # already-finished work.
         # A worker's OWN un-worked claim (consult answer it persisted this run,
         # or a section it never got to work) is still new work for that
         # worker.  ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the
         # worker that created it idled while the row sat unclaimed -- the
         # "answered then thrown away" 空转 this gate exists to stop.
         try:
+            # A rejected row (NO-WORK/不成立) is retired for everyone,
+            # including its owner: rescuing it would re-run a run that can
+            # only re-answer the same NO-WORK.
             own_unworked = (
                 int(entry.get("ts_consumed") or 0) <= 0
                 and int(entry.get("cycles") or 0) <= 0
+                and int(entry.get("rejects") or 0) <= 0
                 and str(entry.get("wid") or "") == wid
             )
         except (TypeError, ValueError):
@@ -678,7 +704,11 @@ def read_section_file(path: str) -> str:
     """Return a runner-supplied section, normalized; '' when absent/unusable.
 
     The runner already wrote ``KEYS:``/``##`` blocks, so the text is passed
-    through verbatim (only secret-looking lines are dropped).
+    through verbatim (only secret-looking lines are dropped).  A section that
+    carries entries but no ``KEYS:`` header gets one derived from its
+    ``(key=<hex>)`` markers: the loop reads the keys from line 1 alone, so
+    without it the run's work was committed with no key -- the claim was never
+    stamped and the same row came round again (答完即丢 空转).
     """
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -691,6 +721,12 @@ def read_section_file(path: str) -> str:
     text = "\n".join(kept).rstrip("\n") + "\n"
     if "\n## " not in "\n" + text:
         return ""
+    if not text.startswith("KEYS:"):
+        keys: list[str] = []
+        for found in re.findall(r"key=([0-9a-f]{8,64})", text):
+            if found not in keys:
+                keys.append(found)
+        text = f"KEYS:{','.join(keys)}\n" + text
     return text
 
 

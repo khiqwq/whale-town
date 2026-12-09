@@ -58,12 +58,15 @@ impl FromStr for QualityTier {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_uppercase().as_str() {
+        let trimmed = s.trim();
+        match trimmed.to_ascii_uppercase().as_str() {
             "NORMAL" => Ok(QualityTier::Normal),
             "FINE" => Ok(QualityTier::Fine),
             "RARE" => Ok(QualityTier::Rare),
-            other => Err(format!(
-                "invalid quality tier {other:?}, expected NORMAL/FINE/RARE"
+            // Report the caller's original input (trimmed), not the upper-cased
+            // temporary, so `" rare "`-style typos surface as typed.
+            _ => Err(format!(
+                "invalid quality tier {trimmed:?}, expected NORMAL/FINE/RARE"
             )),
         }
     }
@@ -969,6 +972,16 @@ mod tests {
         assert!(!is_base_resource("RUBBER"));
         assert!(!is_base_resource(""));
         assert!(!is_base_resource("  "));
+    }
+
+    #[test]
+    fn test_quality_tier_from_str_trims_and_reports_original_input() {
+        assert_eq!(" rare ".parse::<QualityTier>(), Ok(QualityTier::Rare));
+        assert_eq!("Fine".parse::<QualityTier>(), Ok(QualityTier::Fine));
+        let err = " nope ".parse::<QualityTier>().unwrap_err();
+        // Reports the caller's trimmed input, not the upper-cased temporary.
+        assert!(err.contains("\"nope\""), "{err}");
+        assert!(!err.contains("NOPE"), "{err}");
     }
 
     #[test]
