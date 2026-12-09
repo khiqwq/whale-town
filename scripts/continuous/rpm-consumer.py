@@ -30,6 +30,10 @@ Modes
         Mark those insights consumed by ``a3`` (call after a successful dsh
         run).  Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
 
+    rpm-consumer.py --reject --wid a3 --keys k1,k2
+        Mark those insights as answered NO-WORK/不成立 by ``a3``: they stay
+        unworked but are never offered again (no 600s re-offer loop).
+
     rpm-consumer.py --add-entries --wid a3 [--tag code] --texts-file PATH
         Turn answers a worker just got from CodeFlow into claimable insights:
         each line of PATH becomes ``{"tag", "text", "hits", "ts"}`` appended
@@ -462,9 +466,21 @@ def load_consumed() -> dict[str, dict[str, Any]]:
 
 def write_consumed(entries: dict[str, dict[str, Any]]) -> None:
     if len(entries) > CONSUMED_CAP:
-        ordered = sorted(
-            entries.items(), key=lambda kv: int(kv[1].get("ts_consumed") or 0)
-        )
+        # Evict by recency of *last activity*, not ts_consumed alone: a
+        # rejected row has ts_consumed=0 (it was never worked), so sorting by
+        # that alone dropped every reject tombstone first and the row became
+        # claimable again -- the NO-WORK loop this cap was meant not to cause.
+        def _last_activity(kv: tuple[str, dict[str, Any]]) -> int:
+            v = kv[1]
+            vals = []
+            for field in ("ts_consumed", "ts_worked", "ts_rejected", "ts_first_seen"):
+                try:
+                    vals.append(int(v.get(field) or 0))
+                except (TypeError, ValueError):
+                    continue
+            return max(vals or [0])
+
+        ordered = sorted(entries.items(), key=_last_activity)
         entries = dict(ordered[-CONSUMED_CAP:])
     payload = {
         "version": 1,
@@ -569,6 +585,17 @@ def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) 
             return False
         if cycles >= max_cycles:
             return False
+        # A run that answered NO-WORK/不成立 for this exact row (same key) must
+        # not get it back: with no reject stamp the only thing between it and
+        # every other worker was the 600s dispatch hold, so the same row came
+        # round again and every re-run could only re-answer NO-WORK (空转).
+        # One rejection is enough -- the answer text never changes.
+        try:
+            rejects = int(entry.get("rejects") or 0)
+        except (TypeError, ValueError):
+            rejects = 0
+        if rejects > 0:
+            return False
     return True
 
 
@@ -596,8 +623,11 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
     # workers with offset >= len(items) got NOTHING while their own items sat
     # claimable -- 5 of 8 workers idle, and a worker's own --add-entries
     # consult (which lands at index 0) was invisible to a3..e1.
-    for stride in range(0, max(1, len(items))):
-        start = (offset + stride * total) % max(1, len(items))
+    # An empty queue means "nothing to do", not a crash: range() still yields
+    # one stride and ``items[start]`` raised IndexError, so the consumer exited
+    # 1 with no section and the worker logged "consumer failed" on every round.
+    for stride in range(0, len(items)):
+        start = (offset + stride * total) % len(items)
         item = items[start]
         entry = consumed.get(item["key"])
         if not is_workable(item, entry, now):
@@ -652,7 +682,12 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
             lines.append(SECTION_HEADER)
             for i, item in enumerate(picked, 1):
                 lines.append(
-                    f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
+                    # The FULL key: dsh-worker-loop.sh decides per item whether
+                    # the run worked or rejected it by matching the commit key
+                    # against its entry.  A 10-char prefix never matched, so
+                    # every key looked worked and a rejected row was committed
+                    # anyway (and 不成立 rows were re-offered to everyone).
+                    f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key']}) "
                     f"{cap_text(item['text'])}"
                 )
                 if item.get("src") == "advisories" and item.get("ctx"):
@@ -704,6 +739,49 @@ def mark_dispatched(wid: str, keys: list[str], now: int) -> None:
             write_consumed(entries)
 
 
+def cmd_reject(wid: str, keys: list[str]) -> int:
+    """Record that ``wid`` answered NO-WORK/不成立 for ``keys``.
+
+    Unlike ``--commit`` this is not "worked": no cycle is counted and
+    ``ts_consumed`` is left alone, but ``is_workable`` stops re-offering the
+    row (see its docstring).  Rejecting an already committed row is a no-op so
+    a reject can never un-spend a real answer.
+    """
+    keys = [k.strip() for k in keys if k and k.strip()]
+    if not keys:
+        return 0
+    now = int(time.time())
+    with ConsumedLock():
+        entries = load_consumed()
+        n = 0
+        for key in keys:
+            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
+                log(f"ignoring malformed key {key[:16]!r}")
+                continue
+            entry = entries.get(key)
+            if entry is None:
+                entries[key] = {
+                    "ts_first_seen": now,
+                    "ts_worked": now,
+                    "wid": wid,
+                    "cycles": 0,
+                    "rejects": 1,
+                    "ts_rejected": now,
+                }
+                n += 1
+                continue
+            if int(entry.get("ts_consumed") or 0) > 0:
+                continue
+            entry["rejects"] = int(entry.get("rejects") or 0) + 1
+            entry["ts_rejected"] = now
+            entry["wid"] = wid
+            n += 1
+        if n:
+            write_consumed(entries)
+    log(f"reject wid={wid} n={n}")
+    return 0
+
+
 def cmd_commit(wid: str, keys: list[str]) -> int:
     keys = [k.strip() for k in keys if k and k.strip()]
     if not keys:
@@ -744,8 +822,17 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
     return 0
 
 
-def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
-    """Publish CodeFlow answers a worker persisted as claimable insights."""
+def cmd_add_entries(
+    wid: str, texts_path: str, tag: str, print_keys: bool = False
+) -> int:
+    """Publish CodeFlow answers a worker persisted as claimable insights.
+
+    With ``print_keys`` the sha1 keys of the rows actually added are written to
+    stdout, one per line (``log()`` goes to stderr).  A caller that publishes N
+    answers and then works only the first needs the keys to commit *that* one:
+    without them the loop committed nothing, so the worked row was re-offered
+    to every worker (答完即丢 空转).
+    """
     try:
         with open(texts_path, encoding="utf-8", errors="replace") as fh:
             raw_lines = fh.read().splitlines()
@@ -780,10 +867,12 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
             if isinstance(e, dict)
         }
         fresh: list[dict[str, Any]] = []
+        fresh_keys: list[str] = []
         for text in texts:
             key = insight_key(text)
             if key in entries or key in existing:
                 continue
+            fresh_keys.append(key)
             fresh.append(
                 {
                     "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
@@ -834,6 +923,9 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
             raise
         added = len(fresh)
     log(f"add-entries wid={wid} added={added}")
+    if print_keys and added:
+        sys.stdout.write("\n".join(fresh_keys) + "\n")
+        sys.stdout.flush()
     return 0
 
 
@@ -872,6 +964,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--wid", help="worker id, e.g. a0..a5, e0..e1")
     ap.add_argument("--mark", action="store_true", help="deprecated alias of --commit")
     ap.add_argument("--commit", action="store_true", help="mark keys consumed")
+    ap.add_argument(
+        "--reject",
+        action="store_true",
+        help="mark keys answered NO-WORK/不成立 so they are never re-offered",
+    )
     ap.add_argument("--keys", default="", help="comma separated insight keys")
     ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
     ap.add_argument("--status", action="store_true", help="print JSON status")
@@ -888,6 +985,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
     ap.add_argument("--texts-file", help="one answer per line for --add-entries")
+    ap.add_argument(
+        "--print-keys",
+        action="store_true",
+        help="--add-entries: print the sha1 keys of the rows added (one per line)",
+    )
     args = ap.parse_args(argv)
 
     if args.status:
@@ -897,10 +999,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.add_entries:
         if not args.texts_file:
             ap.error("--add-entries requires --texts-file")
-        return cmd_add_entries(wid or "runner", args.texts_file, args.tag)
-    if args.commit or args.mark:
+        return cmd_add_entries(
+            wid or "runner", args.texts_file, args.tag, args.print_keys
+        )
+    if args.commit or args.mark or args.reject:
         if not wid:
-            ap.error("--commit requires --wid")
+            ap.error("--commit/--reject requires --wid")
         keys = [k for k in re.split(r"[,\s]+", args.keys or "") if k]
         if args.keys_file:
             try:
@@ -911,6 +1015,8 @@ def main(argv: list[str] | None = None) -> int:
         if not keys:
             log("nothing to commit")
             return 0
+        if args.reject:
+            return cmd_reject(wid, keys)
         return cmd_commit(wid, keys)
 
     if not wid:

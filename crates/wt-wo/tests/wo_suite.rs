@@ -863,6 +863,30 @@ fn test_cross_platform_account_lock_and_pid_liveness() {
     let after_ttl = acquire_account_lock(&locks_dir, "mfarm", "WO-FRESH", 900).unwrap();
     drop(after_ttl);
 
+    // 6. Explicit `release()` removes the file and reports `true`; a guard no longer owning the
+    // file (peer replaced it) must not delete the peer's lock.
+    let g = acquire_account_lock(&locks_dir, "mfarm", "WO-REL-1", 900).unwrap();
+    assert!(g.release());
+    assert!(!locks_dir.join("mfarm.lock").exists());
+
+    let g = acquire_account_lock(&locks_dir, "mfarm", "WO-REL-2", 900).unwrap();
+    fs::write(
+        locks_dir.join("mfarm.lock"),
+        serde_json::to_string(&json!({
+            "pid": 99_999_991u32,
+            "wo_id": "WO-PEER",
+            "host": current_hostname(),
+            "since": now_epoch_f64(),
+            "ttl_sec": 900,
+            "by": "wt-wo/2.0"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(g.release(), "foreign lock counts as released, not retried");
+    assert!(locks_dir.join("mfarm.lock").exists(), "peer lock untouched");
+    let _ = fs::remove_file(locks_dir.join("mfarm.lock"));
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
