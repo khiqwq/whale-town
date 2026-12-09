@@ -131,7 +131,11 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let step = intervals.iter().fold(1u64, |acc, &v| lcm(acc, v));
+    // `lcm` saturates on overflow, which would silently emit a wrong "next
+    // rendezvous" day; fail like `crt_combine` does instead of guessing.
+    let step = intervals
+        .iter()
+        .try_fold(1u64, |acc, &v| acc.checked_div(gcd(acc, v))?.checked_mul(v))?;
     if step == 0 {
         return None;
     }
