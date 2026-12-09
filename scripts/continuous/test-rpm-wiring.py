@@ -74,7 +74,11 @@ def main() -> int:
         ):
             setattr(hammer, name, value)
         hammer.ADVISORIES = hammer.AdvisoryQueue(adv_path)
-        hammer.RESPONSES = hammer.ResponseStore(hammer.RESPONSES_PATH)
+        # No explicit path: ResponseStore must read RESPONSES_PATH at *call*
+        # time.  The old default arg bound the live path at def time, so a
+        # re-pointed RESPONSES_PATH left the store writing state/rpm.
+        hammer.RESPONSES = hammer.ResponseStore()
+        assert hammer.RESPONSES.path == hammer.RESPONSES_PATH
         adv = hammer.ADVISORIES
         text = ADVISORY_TEXT
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is True
