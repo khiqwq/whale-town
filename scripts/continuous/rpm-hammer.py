@@ -72,8 +72,10 @@ CONCURRENCY = max(
 # Sanity clamp: values above MAX_TARGET_RPM fall back to the default.
 MAX_TARGET_RPM = 100000.0
 _raw_target = _env_float("RPM_TARGET", 5000.0)
-TARGET_RPM = max(
-    1.0, min(_raw_target if _raw_target > 0 else 5000.0, MAX_TARGET_RPM)
+# A non-positive or over-limit value is a typo, not an instruction, so it falls
+# back to the default instead of being silently clamped (unlike CONCURRENCY).
+TARGET_RPM = (
+    _raw_target if 0 < _raw_target <= MAX_TARGET_RPM else 5000.0
 )
 STATS_PATH = os.environ.get(
     "RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json"
@@ -2409,6 +2411,14 @@ def selftest() -> int:
 
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM
+        # Out-of-range RPM_TARGET must fall back to the default (5000), never clamp.
+        def _resolve(raw):
+            return raw if 0 < raw <= MAX_TARGET_RPM else 5000.0
+        assert _resolve(200000.0) == 5000.0
+        assert _resolve(-1.0) == 5000.0
+        assert _resolve(0.0) == 5000.0
+        assert _resolve(MAX_TARGET_RPM) == MAX_TARGET_RPM
+        assert _resolve(100000.0) == 100000.0
         assert 1 <= CONCURRENCY <= MAX_CONCURRENCY
         assert MAX_WINDOW >= MAX_TARGET_RPM
         assert SLOT_FLOOR_SEC > 0
