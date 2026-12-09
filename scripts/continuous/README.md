@@ -8,7 +8,7 @@ Durable sources live here; deploy atomically with `bash scripts/continuous/sync-
 - `start-all.sh` — idempotent start: supervisor, mingyue, dsh workers, RPM hammer, git sync, tailscale keepalive (when available).
 - `stop-all.sh` — clean stop (also automatic on 2026-12-14 Asia/Tokyo).
 - `supervisor.sh` — single-instance (`flock`), PID/cmdline validation, per-worker crash backoff, mingyue HTTP health + backoff, tailscale ensure.
-- `dsh-worker-loop.sh` — analyze/edit loop: jitter, configurable timeout, quick-exit backoff, 10MB log rotation, CodeFlow insights.
+- `dsh-worker-loop.sh` — analyze/edit loop: claim one evidence-bearing job → one-shot `dsh --profile headless --json` (fresh session) → `VERDICT`/`EVIDENCE` → commit/release → cost line in `.runtime/rpm/runs.jsonl`; idles (no request) when nothing is claimable; quick-exit backoff when `dsh` never reaches the model.
 - `git-sync-loop.sh` — safe allowlist staging, `flock`, rebase-and-retry push (never force), 5MB log rotation.
 - `tailscale-keepalive.sh` — 30s status probe, offline `up` backoff, conditional `serve`, bounded daemon restart; `--once` is a read-only probe.
 - `write-status.py` — atomic `.runtime/status.json` (workers, RPM usable/waste, insights, git-sync, tailscale, supervisor age).
@@ -73,9 +73,30 @@ Every link must exist or the answer is "答完即丢":
   `--selftest` asserts the wire payload carries `reasoning_effort: "none"`.
 * The hammer never spends a request that cannot be used: saturated prompts and
   duplicates are skipped/idle, `RPM_PAUSED` makes it wait at 0 requests.
-* A dsh run that times out or whose resume fails does **not** commit its keys,
+* A dsh run that times out or states no verdict does **not** commit its keys,
   so the work item stays claimable instead of being blocked for
   `RPM_INSIGHT_REUSE_SEC`.  A heartbeat ticker keeps long runs marked alive.
+* Every run is a **fresh** dsh session.  `--session-id` resume only works from
+  the exact cwd the session was recorded in and is refused while the session is
+  live, and it re-sends the whole history each run; continuity comes from the
+  bounded previous conclusion (`$LAST_OUT`) in the task instead.
+* The `dsh --json` parser reads the real stream (`session.sessionId`, `text`,
+  `status.phase=turn_end.reason`, `status.phase=step_end.usage`, `final.text`,
+  `error.message`).  Parsing the wrong names left every run without a verdict,
+  so every finished run was released and re-run forever.
+* Ingest (`rpm-consumer.py --ingest`) runs in the supervisor cycle **before**
+  the wait-for-work gate; it compacts *before* appending (appending then
+  compacting rewrote the store from a stale snapshot and dropped new jobs).
+  Claims are global FIFO under `jobs.lock` (no per-slot hash sharding), so any
+  worker can take the next job; a newer answer to the same question supersedes
+  the older generations, and only the claim holder may commit/release.
+* The hammer skips questions whose answers were already settled
+  (`RPM_REASK_AFTER_SEC`, default 0 = never re-ask) and saturated prompts, so
+  it stops paying for answers that would be discarded as superseded.
+* The playbook (`state/mingyue/playbook.md`) is read by the Rust brain
+  (`tools::playbook_block`) and injected as a bounded, low-trust block in every
+  lane prompt; the Rust `LlmClient` always sends `reasoning_effort: "none"`
+  (regression test in `core_unit_suite.rs`).
 * `rpm-ctl.sh pause|resume|status|smoke` — one-key control. Pause is the safe
   default; resume only after `status` shows persisted > 0 and a fresh focus.
 
@@ -85,8 +106,10 @@ Every link must exist or the answer is "答完即丢":
 bash -n scripts/continuous/*.sh
 python3 -m py_compile scripts/continuous/*.py
 python3 scripts/continuous/rpm-hammer.py --selftest      # offline, no key
+python3 scripts/continuous/test-rpm-wiring.py            # advisories -> ingest -> claim -> commit
 scripts/continuous/rpm-ctl.sh smoke                      # all of the above + dry-run
 scripts/continuous/rpm-ctl.sh status                     # paused, persisted, focus age
+cargo test -p mingyue-core --offline --test core_unit_suite   # reasoning_effort/playbook
 ```
 
 Deadline: through **2026-12-13 Asia/Tokyo**. Target: `RPM_TARGET` (100000)

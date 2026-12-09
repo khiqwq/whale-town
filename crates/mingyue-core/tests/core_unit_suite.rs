@@ -893,3 +893,51 @@ fn request_body_always_sends_reasoning_effort_none() {
     assert_eq!(body["reasoning_effort"], json!("none"));
     assert_eq!(body["tool_choice"], json!("auto"));
 }
+
+// 5. CodeFlow advice published by the RPM hammer reaches the lane prompt.
+//
+// `state/mingyue/playbook.md` is written by scripts/continuous/rpm-hammer.py;
+// before `tools::playbook_block` existed nothing read it, so every advisor
+// answer was produced and dropped (答完即丢).  The block must be bounded and
+// must not appear at all when the file is missing/empty.
+#[tokio::test]
+async fn playbook_block_feeds_codeflow_advice_into_lane_prompt() {
+    let tmp = TempCoreDir::new("playbook");
+    let state_dir = tmp.path.join("state");
+    let app = MingyueApp::start(AppOptions {
+        repo_root: tmp.path.clone(),
+        data_dir: None,
+        config_file: Some(tmp.path.join("mingyue.json")),
+        secrets_file: Some(tmp.path.join("mingyue.secrets.json")),
+        state_dir: Some(state_dir.clone()),
+        cred_dir: Some(state_dir.join("credentials")),
+        mcp_token_file: Some(state_dir.join("mcp.json")),
+        demo: true,
+        demo_speed: 2.0,
+        mode_override: Some("observe".to_string()),
+        no_llm: true,
+        advertised_mcp_url: "http://127.0.0.1:0/mcp".to_string(),
+    })
+    .await
+    .unwrap();
+    app.ctx.engine.set_paused(true);
+
+    assert_eq!(mingyue_core::tools::playbook_block(&app.ctx, 10), "");
+
+    let dir = state_dir.join("mingyue");
+    fs::create_dir_all(&dir).unwrap();
+    let mut body = String::from("# 团队顾问建议\n<!-- ts=1 unique=2 -->\n- [code] 把 WorldCache 键改为 u64 哈希\n");
+    for i in 0..20 {
+        body.push_str(&format!("- [lint] 建议 {i}\n"));
+    }
+    fs::write(dir.join("playbook.md"), body).unwrap();
+
+    let block = mingyue_core::tools::playbook_block(&app.ctx, 10);
+    assert!(block.contains("[code] 把 WorldCache 键改为 u64 哈希"), "{block}");
+    assert!(!block.contains("<!--"), "{block}");
+    assert_eq!(block.lines().count(), 10, "{block}");
+
+    let prompt = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
+    assert!(prompt.contains("顾问建议"), "lane prompt lost the CodeFlow block");
+    assert!(prompt.contains("u64 哈希"));
+}

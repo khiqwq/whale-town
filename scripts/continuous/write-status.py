@@ -269,7 +269,10 @@ section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else
 task_files = list(W.glob('dsh-worker-*.task'))
 try:
     board = json.loads((R / 'taskboard.json').read_text())
-    board_pending = len(board.get('pending') or []) if isinstance(board, dict) else 0
+    # The consumer closes board rows by rewriting the board *without*
+    # `pending` (closed rows land in `done`), so a pending-only count always
+    # read 0 and hid the real backlog.
+    board_pending = (len(board.get('pending') or []) if isinstance(board, dict) else 0)
 except Exception:
     board_pending = 0
 task_age = min(
@@ -280,7 +283,12 @@ day = int(now_dt.strftime('%Y%m%d'))
 phase = 'stopped_deadline' if day >= 20261214 else 'running'
 local = now_dt.isoformat(timespec='seconds')
 
-cred_count = len(list((ROOT / 'credentials').glob('*.json')))
+# Only real credential files; `*.secrets.json` / backups were counted as
+# "loaded" credentials (dashboard showed 2-loaded with a single key).
+cred_count = len([
+    p for p in (ROOT / 'credentials').glob('*.json')
+    if 'secret' not in p.name.lower() and not p.name.endswith('.bak')
+])
 mode_cfg = 'live'
 try:
     mode_cfg = json.loads((ROOT / 'mingyue.json').read_text()).get('mode', 'live')

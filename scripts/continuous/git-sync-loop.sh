@@ -99,8 +99,11 @@ commit_dirty_worktrees() {
     [[ -d "$wt/.git" || -f "$wt/.git" ]] || continue
     br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || true)
     [[ "$br" == wha1/* ]] || continue
-    if find "$wt" \( -name target -o -name .git -o -name node_modules \) -prune -o \
-      -type f -mmin -1 -print -quit 2>/dev/null | grep -q .; then
+    # A worker that rewrites a file every minute (heartbeat/state) would look
+    # "busy" forever and its work would never be snapshotted; 10 minutes still
+    # avoids snapshotting a half-written edit in practice.
+    if find "$wt" \( -name target -o -name .git -o -name node_modules -o -name .runtime \) -prune -o \
+      -type f -mmin -10 -print -quit 2>/dev/null | grep -q .; then
       echo "skip busy worktree $wt"
       continue
     fi

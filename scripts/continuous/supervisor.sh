@@ -271,8 +271,10 @@ start_bg() {
     if (( now < next_start )); then return 0; fi
     # Pending backoff elapsed; start with the accumulated failure count.
   elif (( last_start > 0 && now - last_start > 60 )); then
+    # Long-lived: never enter the quick-exit branch next cycle.
     failures=0
     next_start=0
+    last_start=0
   elif (( last_start > 0 )); then
     failures=$(( failures + 1 ))
     if (( failures > 10 )); then failures=10; fi
@@ -489,7 +491,10 @@ worker_should_start() {
   [[ -f "$consumer" ]] || return 0
   if [[ -f "$pidfile" ]]; then
     pid=$(cat "$pidfile" 2>/dev/null || true)
-    if pid_matches "$pid" "dsh-worker-loop.sh $wid"; then return 1; fi
+    # The real cmdline is `dsh-worker-loop.sh a0 analyze ...`; a bare
+    # "$wid" marker never matched, so a live worker was treated as absent and
+    # a duplicate was spawned (and exited on the lock) every cycle.
+    if pid_matches "$pid" "dsh-worker-loop.sh $wid "; then return 1; fi
   fi
   out=$(timeout 15 env WHALE_ROOT="$ROOT" DSH_ANALYZE_WORKERS="$N_ANALYZE" \
     DSH_EDIT_WORKERS="$N_EDIT" python3 "$consumer" --peek --wid "$wid" --json 2>/dev/null) || rc=$?
@@ -523,11 +528,39 @@ worker_should_start() {
 # never become claimable jobs and every worker idles (答完即丢).  Cheap
 # (cursor-based), atomic, and a failure must never stop the cycle.
 ingest_jobs() {
-  local consumer
+  local consumer out rc=0
   consumer=$(script_path rpm-consumer.py)
   [[ -f "$consumer" ]] || return 0
-  timeout 30 env WHALE_ROOT="$ROOT" python3 "$consumer" --ingest \
-    >>"$RUNTIME/logs/consumer.log" 2>&1 || true
+  out=$(timeout 30 env WHALE_ROOT="$ROOT" python3 "$consumer" --ingest 2>&1) || rc=$?
+  printf '%s\n' "$out" >>"$RUNTIME/logs/consumer.log"
+  if (( rc != 0 )); then
+    # One retry (a concurrent compaction holds jobs.lock briefly), then make
+    # the failure visible once instead of silently idling every worker.
+    sleep 2
+    out=$(timeout 30 env WHALE_ROOT="$ROOT" python3 "$consumer" --ingest 2>&1) || rc=$?
+    printf '%s\n' "$out" >>"$RUNTIME/logs/consumer.log"
+    if (( rc != 0 )) && [[ ! -e "$RUNTIME/rpm/ingest.failing" ]]; then
+      : >"$RUNTIME/rpm/ingest.failing"
+      logf "[supervisor] ingest failed (rc=$rc): $(printf '%s' "$out" | tail -n 2 | tr '\n' ' ' | cut -c1-300)"
+    fi
+  fi
+  (( rc == 0 )) && rm -f "$RUNTIME/rpm/ingest.failing" 2>/dev/null
+  return 0
+}
+
+# Bounded logs: worker/consumer logs grow with every claim/commit line and
+# nothing rotated them (only git-sync did).
+rotate_logs() {
+  local f size
+  for f in "$RUNTIME"/logs/*.log; do
+    [[ -f "$f" ]] || continue
+    size=$(stat -c %s "$f" 2>/dev/null || echo 0)
+    [[ "$size" =~ ^[0-9]+$ ]] || continue
+    if (( size > 20 * 1024 * 1024 )); then
+      tail -c 4194304 "$f" >"$f.tmp.$$" 2>/dev/null && mv -f "$f.tmp.$$" "$f" || rm -f "$f.tmp.$$"
+    fi
+  done
+  return 0
 }
 
 ensure_workers() {
@@ -688,6 +721,7 @@ while true; do
   ensure_workers || true
   prune_pidfiles || true
   reap_stray_workers || true
+  rotate_logs || true
   python3 "$(script_path write-status.py)" >/dev/null || true
   sleep 20
 done

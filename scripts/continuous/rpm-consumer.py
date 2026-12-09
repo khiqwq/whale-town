@@ -519,10 +519,18 @@ def max_age_sec() -> int:
 
 
 def in_flight(job: dict[str, Any], now: float) -> bool:
-    """Claimed by a live run (not committed, claim not expired)."""
+    """Claimed by a live run (not committed, claim not expired).
+
+    The claim clock is the newest claim/release timestamp: a released claim
+    leaves the old ``claimed_ts`` behind, and without this a job released once
+    could be re-claimed but never re-released (stuck until the TTL).
+    """
     if job.get("status") != "claimed":
         return False
-    return (now - float(job.get("claimed_ts") or 0)) < claim_ttl()
+    claimed = max(
+        float(job.get("claimed_ts") or 0), float(job.get("released_ts") or 0)
+    )
+    return (now - claimed) < claim_ttl()
 
 
 def is_open(job: dict[str, Any], now: float) -> bool:
@@ -750,6 +758,19 @@ def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: st
             if job is None:
                 summary["unknown"] += 1
                 continue
+            # Only the holder of a live claim may settle it.  Without this a
+            # late/foreign commit (another worker, an expired claim taken over
+            # by someone else) could overwrite the real verdict or settle a
+            # job nobody verified (bluff commit).
+            if job.get("status") != "claimed":
+                summary["unknown"] += 1
+                continue
+            if job.get("wid") and str(job.get("wid")) != wid:
+                summary["unknown"] += 1
+                continue
+            if not in_flight(job, float(now)):
+                summary["unknown"] += 1  # claim expired: another run owns it now
+                continue
             if job.get("verdict") and int(job.get("cycles") or 0) >= max_cycles():
                 summary["unknown"] += 1  # already settled: never re-settle
                 continue
@@ -792,12 +813,13 @@ def release(wid: str, keys: list[str], reason: str = "") -> int:
             if job.get("wid") and str(job.get("wid")) != wid:
                 log(f"release ignored: {job['id']} is claimed by {job.get('wid')}, not {wid}")
                 continue
-            # A released claim does not clear the verdict: a job settled on a
-            # previous cycle keeps its settled_ts, so a cleanup release can
-            # never re-open it (settled jobs never come back).
+            # Never resurrect a settled job: a cleanup release after a commit
+            # would clear its verdict and put it back in the queue.  The row
+            # deliberately omits `verdict`, so load_jobs() keeps the old one.
+            if job.get("verdict"):
+                continue
             rows.append({"id": job["id"], "status": "open", "released_ts": now,
-                         "release_reason": cap(reason, 120), "wid": wid,
-                         "verdict": job.get("verdict") or ""})
+                         "release_reason": cap(reason, 120), "wid": wid})
             released += 1
         _append_jobs(rows)
     if released:

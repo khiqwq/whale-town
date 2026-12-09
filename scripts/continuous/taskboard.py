@@ -173,6 +173,11 @@ def _update(now: int) -> tuple[int, int]:
     known = {row.get("id") for row in pending} | set(done)
     added = 0
     for row in iter_responses():
+        # Cheap pre-filter before JSON/sha work: rows older than the TTL would
+        # be dropped at the end anyway (and a large backlog must not cost a
+        # full parse every 20s cycle).
+        if now - int(row.get("ts") or now) > TTL_SEC:
+            continue
         text = " ".join(row["content"].split()).strip()
         if len(text) < MIN_LEN or _STOPWORDS.match(text):
             continue
@@ -194,6 +199,14 @@ def _update(now: int) -> tuple[int, int]:
     pending = [row for row in pending if now - int(row.get("ts") or now) <= TTL_SEC]
     pending.sort(key=lambda row: -int(row.get("ts") or 0))
     pending = pending[:MAX_ITEMS]
+    # Keep the done set bounded too (it is consulted for every row).
+    if len(done) > 4 * MAX_ITEMS:
+        newest = sorted(
+            done.items(),
+            key=lambda kv: int((kv[1] or {}).get("ts") or 0) if isinstance(kv[1], dict) else 0,
+            reverse=True,
+        )[: 4 * MAX_ITEMS]
+        done = dict(newest)
     board = {"ts": now, "pending": pending, "done": done}
     write_board(board)
     return added, len(pending)

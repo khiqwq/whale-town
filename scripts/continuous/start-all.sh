@@ -21,6 +21,15 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# Deploy the durable scripts into .runtime (the fallback copies read when
+# scripts/continuous/ is absent).  Without this the .runtime copies drift and
+# can pin old code; a failed sync aborts the start instead of running mixed.
+if [[ -x "$ROOT/scripts/continuous/sync-runtime.sh" || -f "$ROOT/scripts/continuous/sync-runtime.sh" ]]; then
+  if ! bash "$ROOT/scripts/continuous/sync-runtime.sh" >>"$RUNTIME/logs/sync-runtime.log" 2>&1; then
+    echo "[start-all] sync-runtime failed (see $RUNTIME/logs/sync-runtime.log); refusing start" >&2
+    exit 1
+  fi
+fi
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
@@ -102,7 +111,13 @@ if [[ -e "$sup_log" && ! -w "$sup_log" ]]; then
 fi
 nohup bash "$SUP" >>"$sup_log" 2>&1 &
 echo $! >"$RUNTIME/supervisor.pid"
-sleep 2
+# The supervisor rewrites supervisor.pid with its own $$; wait for that so the
+# reported pid is the real one instead of a fixed sleep's stale child pid.
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  spid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+  if [[ -n "$spid" ]] && pid_matches "$spid" "supervisor.sh"; then break; fi
+  sleep 1
+done
 echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid") log=$sup_log"
 echo "[start-all] rpm_paused=$(whale_rpm_paused && echo 1 || echo 0)"
 # nudge status

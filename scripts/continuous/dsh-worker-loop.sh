@@ -13,11 +13,16 @@
 #             * headless is the one-shot profile (the `whale` profile is the
 #               web UI and has no --session-id/--json: every old run died with
 #               "unknown option", answered nothing and was thrown away);
-#             * --json gives session id, usage, finish reason and final answer
-#               on ONE stream, so the run is self-verifying;
-#             * the dsh session id is persisted per worker and adopted by the
-#               next run (session continuity: the next job starts with the
-#               previous conclusion in context, instead of from scratch).
+#             * --json gives session id, usage, finish reason and the final
+#               answer on ONE stream (event types: session / status / text /
+#               thinking / tool_call / tool_result / final / error), so the run
+#               is self-verifying;
+#             * every job gets a FRESH session.  Resuming (`--session-id`) only
+#               works from the exact cwd the session was recorded in, is
+#               refused while the session is live (concurrent workers share
+#               one WID across respawns), and re-sends the whole history each
+#               run -- i.e. a growing, paid-for prompt.  Continuity comes from
+#               the bounded previous conclusion ($LAST_OUT) in the task.
 #   3. verify  the run must state VERDICT: applied|rejected|no-work and, for
 #             applied, EVIDENCE: <file:line>.  No verdict / a model error is a
 #             failed run: the job is *released* (claimable again) instead of
@@ -64,7 +69,7 @@ PROFILE="${DSH_PROFILE:-headless}"
 for var in SLEEP_SEC JITTER_SEC MAX_RUNS RUN_TIMEOUT PAUSED_IDLE_SEC QUICK_EXIT_BACKOFF; do
   [[ "${!var}" =~ ^[0-9]+$ ]] || printf -v "$var" '%s' 5
 done
-(( MAX_RUNS >= 1 )) || MAX_RUNS=1
+if (( MAX_RUNS < 1 )); then MAX_RUNS=1; fi
 
 # Absolute path to the dsh launcher (PATH lookups here can be shadowed).
 DSH_BIN="${DSH_BIN:-}"
@@ -138,7 +143,7 @@ focus_snippet() {
     line="${line#- }"
     n=$(( ${#line} + 3 ))
     if (( n > budget )); then
-      (( budget < 40 )) && break
+      if (( budget < 40 )); then break; fi
       line="${line:0:$((budget - 3))}"
       n=$budget
     fi
@@ -184,14 +189,30 @@ summarize_run() {
   python3 - "$events" "$final" <<'PY' 2>/dev/null || printf '%s\n' '{}'
 import json, sys
 ev_path, final_path = sys.argv[1], sys.argv[2]
-sid, last_text, finish, usage, err, title = "", "", "", {}, "", ""
-n_events = 0
-def text_of(msg):
-    out = []
-    for part in (msg or {}).get("content") or []:
-        if isinstance(part, dict) and part.get("type") == "text":
-            out.append(str(part.get("text") or ""))
-    return "\n".join(out).strip()
+# The real `dsh --json` schema (dsh-headless json-stream):
+#   {"type":"session","sessionId","cwd"}
+#   {"type":"status","phase":"turn_start|step_start|step_end|turn_end",...,
+#    "reason":{"kind":"completed|error|...","error":{code,message}}}
+#   {"type":"text","text"} / {"type":"thinking","text"} / tool_call / tool_result
+#   {"type":"final","sessionId","reason","text"}
+#   {"type":"error","message"}
+sid, last_text, finish, usage, err = "", "", "", {}, ""
+n_events = turns = 0
+
+
+def _reason(r):
+    global finish, err
+    if not isinstance(r, dict):
+        return
+    if r.get("kind"):
+        finish = str(r["kind"])
+    e = r.get("error")
+    if isinstance(e, dict):
+        err = (str(e.get("code") or "") + " " + str(e.get("message") or ""))[:300]
+    elif isinstance(e, str):
+        err = e[:300]
+
+
 try:
     fh = open(ev_path, encoding="utf-8", errors="replace")
 except OSError:
@@ -204,46 +225,43 @@ for line in fh:
         ev = json.loads(line)
     except ValueError:
         continue
+    if not isinstance(ev, dict):
+        continue
     n_events += 1
     t = ev.get("type") or ""
-    data = ev.get("data") if isinstance(ev.get("data"), dict) else ev
     if t == "session":
-        sid = str(ev.get("id") or data.get("id") or sid)
-    elif t == "assistant/message":
-        msg = data.get("message") or data
-        txt = text_of(msg)
-        if txt:
-            last_text = txt
-        src = (msg or {}).get("source") or {}
-        rs = (src.get("replayState") or {}).get("response") or {}
-        if rs.get("stopReason"):
-            finish = str(rs["stopReason"])
-    elif t == "assistant/attempt":
-        for chunk in data.get("stream") or []:
-            c = chunk.get("chunk") if isinstance(chunk, dict) else None
-            if not isinstance(c, dict):
-                continue
-            if c.get("type") == "usage" and isinstance(c.get("usage"), dict):
-                u = c["usage"]
-                for k in ("inputTokens", "outputTokens", "totalTokens"):
-                    if isinstance(u.get(k), (int, float)):
-                        usage[k] = u.get(k, 0)
-            if c.get("type") == "finish":
-                reason = c.get("reason") or {}
-                if isinstance(reason, dict) and reason.get("kind"):
-                    finish = str(reason["kind"])
-                fail = reason.get("failure") if isinstance(reason, dict) else None
-                if isinstance(fail, dict):
-                    err = str(fail.get("code") or "") + " " + str(fail.get("message") or "")[:300]
-    elif t in ("turn/end", "session/end", "error"):
-        if isinstance(data.get("error"), str):
-            err = err or data["error"][:300]
+        sid = str(ev.get("sessionId") or ev.get("id") or sid)
+    elif t == "text":
+        if isinstance(ev.get("text"), str):
+            last_text = ev["text"]
+    elif t == "status":
+        phase = ev.get("phase")
+        if phase == "turn_start":
+            turns += 1
+        elif phase == "step_end" and isinstance(ev.get("usage"), dict):
+            u = ev["usage"]
+            for k in ("inputTokens", "outputTokens", "cacheReadTokens"):
+                try:
+                    usage[k] = int(usage.get(k, 0)) + int(u.get(k) or 0)
+                except (TypeError, ValueError):
+                    pass
+        elif phase == "turn_end":
+            _reason(ev.get("reason"))
+    elif t == "final":
+        sid = str(ev.get("sessionId") or sid)
+        if isinstance(ev.get("text"), str) and ev["text"].strip():
+            last_text = ev["text"]
+        _reason(ev.get("reason"))
+    elif t == "error":
+        err = str(ev.get("message") or err)[:300]
 try:
     with open(final_path, encoding="utf-8") as fh:
         final_text = fh.read().strip()
 except OSError:
     final_text = ""
-if final_text:
+# stderr is diagnostics only; it is the answer only when no event carried text
+# (older launchers print the final message there).
+if final_text and not last_text:
     last_text = final_text
 out = {
     "session_id": sid,
@@ -251,8 +269,10 @@ out = {
     "error": err.strip(),
     "final": last_text[-4000:],
     "events": n_events,
+    "turns": turns,
     "input_tokens": int(usage.get("inputTokens") or 0),
     "output_tokens": int(usage.get("outputTokens") or 0),
+    "cache_read_tokens": int(usage.get("cacheReadTokens") or 0),
 }
 print(json.dumps(out, ensure_ascii=False))
 PY
@@ -271,7 +291,11 @@ run_cost_line() {
   local rc="$1" dur="$2" summary="$3" verdict="$4" jid="$5" quick="$6" err="$7"
   python3 - "$RUNS_JSONL" "$WID" "$MODE" "$rc" "$dur" "$summary" "$verdict" "$jid" "$quick" "$err" <<'PY' 2>/dev/null || true
 import json, sys, time
+# python3 - args: argv[0] == "-", so the values start at argv[1]..argv[10].
 path, wid, mode, rc, dur, summary, verdict, jid, quick, err = sys.argv[1:11]
+if path == "-":
+    # Older invocation style kept "-" as argv[0]; shift by one.
+    path, wid, mode, rc, dur, summary, verdict, jid, quick, err = sys.argv[2:12]
 try:
     s = json.loads(summary)
 except Exception:
@@ -288,15 +312,11 @@ with open(path, "a", encoding="utf-8") as fh:
 PY
   # keep the cost log bounded (~20k runs)
   if [[ -f "$RUNS_JSONL" ]] && (( $(stat -c %s "$RUNS_JSONL" 2>/dev/null || echo 0) > 8388608 )); then
-    tail -n 20000 "$RUNS_JSONL" >"$RUNS_JSONL.tmp.$$" 2>/dev/null && mv -f "$RUNS_JSONL.tmp.$$" "$RUNS_JSONL" || true
+    (
+      flock -w 5 8 || exit 0
+      tail -n 20000 "$RUNS_JSONL" >"$RUNS_JSONL.tmp.$$" 2>/dev/null && mv -f "$RUNS_JSONL.tmp.$$" "$RUNS_JSONL" || true
+    ) 8>"$RUNTIME/rpm/runs.lock" || true
   fi
-}
-
-# Session continuity: adopt the persisted session id unless it no longer exists.
-persisted_session() {
-  python3 -c 'import json,sys
-try: print(json.load(open(sys.argv[1])).get("session_id",""))
-except Exception: print("")' "$STATE_FILE" 2>/dev/null || true
 }
 
 echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ profile=$PROFILE max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s patch=${PATCH_ARGS[*]:-none} reasoning=${RPM_REASONING_EFFORT} ====" >>"$LOG"
@@ -338,23 +358,21 @@ except Exception: print("")' 2>/dev/null || true)
     DIRTY_BEFORE=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
   fi
 
-  EVENTS=$(mktemp "$RUNTIME/workers/dsh-events-${WID}.XXXXXX" 2>/dev/null || mktemp)
+  EVENTS=$(mktemp "$RUNTIME/workers/dsh-events-${WID}.XXXXXX" 2>/dev/null) || EVENTS=$(mktemp)
   # `dsh --json` writes events to stdout; some launchers print the final
   # message on stderr instead, so stderr is captured separately and only used
   # when stdout carried no assistant text.
-  SUM_TMP=$(mktemp "$RUNTIME/workers/dsh-final-${WID}.XXXXXX" 2>/dev/null || mktemp)
+  SUM_TMP=$(mktemp "$RUNTIME/workers/dsh-final-${WID}.XXXXXX" 2>/dev/null) || SUM_TMP=$(mktemp)
   rc=0
   started=$(date +%s)
-  SID=$(persisted_session)
   DSH_ARGS=(--profile "$PROFILE")
-  [[ ${#PATCH_ARGS[@]} -gt 0 ]] && DSH_ARGS+=("${PATCH_ARGS[@]}")
+  if [[ ${#PATCH_ARGS[@]} -gt 0 ]]; then DSH_ARGS+=("${PATCH_ARGS[@]}"); fi
   DSH_ARGS+=(--approval-policy never --permission-mode danger-full-access
              --add-dir "$ROOT" --add-dir "$WORKDIR" --json)
-  if [[ -n "$SID" ]]; then DSH_ARGS+=(--session-id "$SID"); fi
   TASK_TEXT=$(build_task)
   {
-    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR job=$JOB session=${SID:-new} ===="
-    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
+    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR job=$JOB session=fresh ===="
+    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) 9>&- &
     HB_TICKER=$!
     cd "$WORKDIR"
     # stderr is the diagnostics stream: merged into the run log below, never
@@ -371,19 +389,14 @@ except Exception: print("")' 2>/dev/null || true)
   NEW_SID=$(json_field "$SUMMARY" session_id)
   ERR=$(json_field "$SUMMARY" error)
   EVENTS_N=$(json_field "$SUMMARY" events)
+  TURNS=$(json_field "$SUMMARY" turns)
   FINAL_TEXT=$(json_field "$SUMMARY" final)
 
-  # Session continuity: remember the session id for the next run.
+  # Session id is recorded for observability only; every run is a fresh
+  # session (see the header), so a resume can never fail or re-send history.
   if [[ -n "$NEW_SID" ]]; then
-    printf '{"session_id":"%s","ts":%s,"runs":%s}\n' "$NEW_SID" "$(date +%s)" "$runs" >"$STATE_FILE.tmp.$$" \
+    printf '{"session_id":"%s","ts":%s,"runs":%s,"fresh":true}\n' "$NEW_SID" "$(date +%s)" "$runs" >"$STATE_FILE.tmp.$$" \
       && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE" || true
-  elif [[ -n "$SID" ]]; then
-    # The persisted session is gone (deleted/rotated): forget it, so the next
-    # run starts a fresh session instead of failing every time.
-    if grep -qi 'unknown session\|session.*not found\|no such session' <<<"$FINAL_TEXT$ERR" 2>/dev/null; then
-      rm -f "$STATE_FILE" || true
-      echo "$(date -Is) worker $WID session $SID gone; next run starts fresh" >>"$LOG"
-    fi
   fi
   rm -f "$EVENTS" 2>/dev/null || true
 
@@ -406,7 +419,10 @@ PY
   quick=0
   if [[ "$rc" -eq 124 ]]; then
     echo "$(date -Is) worker $WID run=$runs TIMEOUT after ${DUR}s; releasing job $JOB" >>"$LOG"
-  elif [[ "${EVENTS_N:-0}" -le 1 && -n "$ERR" ]]; then
+  elif [[ "${TURNS:-0}" -le 0 && -n "$ERR" ]]; then
+    # No turn_start at all: dsh never reached the model (bad flags, missing
+    # credential, unknown session).  That is a config bug, not a transient
+    # error: back off instead of burning runs on it.
     quick=1
     echo "$(date -Is) worker $WID run=$runs died before reaching the model (${ERR:0:200}); backoff ${QUICK_EXIT_BACKOFF}s" >>"$LOG"
   fi
@@ -449,9 +465,10 @@ PY
 
   if [[ "$quick" == "1" ]]; then
     sleep "$QUICK_EXIT_BACKOFF"
-  else
-    # A settled job means the next claim is (usually) ready: no long backoff.
-    # A no-op / released run still costs a model turn, so pause a little.
+  elif [[ -z "$SETTLED" || "$SETTLED" == "no-work" ]]; then
+    # A no-op / released run still costs a model turn: pause a little.  A
+    # settled job needs no pause -- the next claim is ready (or the idle
+    # branch sleeps anyway).
     sleep $(( SLEEP_SEC + RANDOM % (JITTER_SEC + 1) ))
   fi
 done

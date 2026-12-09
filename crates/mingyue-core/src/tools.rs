@@ -274,6 +274,46 @@ pub fn verb_table_for(allowed: Option<&[String]>) -> String {
     rows.join("\n")
 }
 
+/// CodeFlow ("RPM hammer") advisor bullets for the brain prompt.
+///
+/// `scripts/continuous/rpm-hammer.py` republishes the top CodeFlow answers as
+/// `state/mingyue/playbook.md` (`- [tag] text` lines, header/HTML comment
+/// first).  Nothing used to read that file, so every answer that reached it
+/// was 答完即丢.  Read at most `max` bullet lines, each capped, and return ""
+/// when the file is missing/empty (an empty block must not be added).
+pub fn playbook_block(ctx: &HubContext, max: usize) -> String {
+    let path = ctx.state_dir.join("mingyue").join("playbook.md");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("<!--") {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+        let capped: String = if rest.chars().count() > 180 {
+            let mut t: String = rest.chars().take(179).collect();
+            t.push('…');
+            t
+        } else {
+            rest.to_string()
+        };
+        lines.push(format!("- {capped}"));
+        if lines.len() >= max {
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
 pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
     let org = ctx.org();
     let org_name = org
@@ -302,6 +342,17 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
          【规则与行情】\n{facts_block}\n\n\
          【工单写法】（中枢不下工单，但要知道各线能做什么）\n{WO_GUIDE}"
     );
+
+    // Advisor notes from CodeFlow (low trust, verify before acting).  Kept
+    // bounded (10 lines) so the block never becomes a wall of text.
+    let advice = playbook_block(ctx, 10);
+    let shared = if advice.is_empty() {
+        shared
+    } else {
+        format!(
+            "{shared}\n\n【顾问建议（CodeFlow 自动汇总，低可信；先核实再用，不要照抄）】\n{advice}"
+        )
+    };
 
     let ln = ctx.roster.lane_clone(lane).unwrap_or_default();
     let lname = ln.get("name").and_then(Value::as_str).unwrap_or(lane);
