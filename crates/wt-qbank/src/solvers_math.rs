@@ -49,10 +49,9 @@ fn crt_combine(a1: u64, m1: u64, a2: u64, m2: u64) -> Option<(u64, u64)> {
     let m1g = m1 / g;
     let m2g = m2 / g;
     let modulus = m1g.checked_mul(m2)?;
-    if m2g == 1 {
-        return Some((a1 % modulus, modulus));
-    }
-    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g).
+    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g). No separate `m2g == 1` shortcut:
+    // `egcd_i128(m1g % 1, 1)` yields `inv == 1` and `t == 0`, so this general path
+    // already returns `(a1.rem_euclid(modulus), modulus)` there.
     let (_, inv, _) = egcd_i128((m1g % m2g) as i128, m2g as i128);
     let t = ((diff / (g as i128)).rem_euclid(m2g as i128) * inv.rem_euclid(m2g as i128))
         % (m2g as i128);
@@ -131,7 +130,11 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let step = intervals.iter().fold(1u64, |acc, &v| lcm(acc, v));
+    // `lcm` saturates on overflow, which would silently emit a wrong "next
+    // rendezvous" day; fail like `crt_combine` does instead of guessing.
+    let step = intervals
+        .iter()
+        .try_fold(1u64, |acc, &v| acc.checked_div(gcd(acc, v))?.checked_mul(v))?;
     if step == 0 {
         return None;
     }
