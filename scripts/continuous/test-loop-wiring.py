@@ -157,7 +157,11 @@ def test_worktree_guard():
 def test_status_json():
     with tempfile.TemporaryDirectory(prefix="whale-status-") as tmp:
         (Path(tmp) / ".runtime").mkdir(parents=True, exist_ok=True)
+        # `RUNTIME` takes precedence over `WHALE_ROOT` in write-status.py, so an
+        # inherited RUNTIME (always set in a live shell) would make the child
+        # write to the real .runtime/status.json and leave `tmp` empty.
         env = dict(os.environ, WHALE_ROOT=tmp)
+        env.pop("RUNTIME", None)
         proc = subprocess.run(
             [sys.executable, str(HERE / "write-status.py")], env=env,
             capture_output=True, text=True, timeout=60,

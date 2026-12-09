@@ -2188,3 +2188,109 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// `check_receipt` target resolution: a cwd entry named exactly like the `wo_id`
+// (directory or file) must NOT hijack the lookup of `state/wo/done/<wo_id>.json`.
+// ============================================================================
+
+/// Builds a minimal but fully-valid `VERIFIED` receipt for `wo_id` (a zero-toll `move`,
+/// so no `/me/ledger` entry is expected).
+fn make_valid_receipt_json(wo_id: &str) -> String {
+    let mut rc: WoReceipt = serde_json::from_value(json!({
+        "wo_id": wo_id,
+        "acct": null,
+        "resident_id": null,
+        "file": null,
+        "wo": null,
+        "wo_sha256": "0".repeat(64),
+        "dry_run": false,
+        "executor": {"version": "0", "pid": 1, "host": "test"},
+        "base_url": "http://127.0.0.1:1",
+        "started_at": "2024-01-01T00:00:00",
+        "verdict": "OK",
+        "detail": "ok",
+        "budget": {},
+        "why": null,
+        "steps": [{
+            "n": 1, "verb": "move", "method": "POST", "path": "/move",
+            "body": {"to": "1,1"}, "idempotency_key": "k", "tries": 1, "ok": true
+        }],
+        "deltas": {"coins": 0},
+        "ledger_new": []
+    }))
+    .expect("minimal receipt fixture must deserialize into WoReceipt");
+    rc.wo = None;
+    serde_json::to_string_pretty(&rc).unwrap()
+}
+
+#[test]
+fn check_receipt_cwd_name_collision_is_not_mistaken_for_direct_path() {
+    // The collision is only observable from a process whose cwd contains the colliding entry, and
+    // `current_dir` is process-global (other tests run concurrently), so each scenario is re-run
+    // in its own child process with `WT_CWD_COLLISION_CHILD` set.
+    if let Some(kind) = std::env::var_os("WT_CWD_COLLISION_CHILD") {
+        run_cwd_collision_child(kind.to_str().unwrap());
+        return;
+    }
+
+    let exe = std::env::current_exe().unwrap();
+    for kind in ["none", "dir", "file"] {
+        let out = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "check_receipt_cwd_name_collision_is_not_mistaken_for_direct_path",
+                "--nocapture",
+            ])
+            .env("WT_CWD_COLLISION_CHILD", kind)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "child scenario {kind:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+fn run_cwd_collision_child(kind: &str) {
+    let tmp = temp_test_dir(&format!("cwd_collision_{kind}"));
+    let cfg = WoConfig::from_env()
+        .with_repo_root(&tmp)
+        .with_state_dir(tmp.join("state"))
+        .with_cred_dir(tmp.join("cred"));
+
+    let wo_id = "WO-CWD-COLLIDE-001";
+    let state_receipt = cfg.paths.receipt_path(wo_id, false);
+    fs::create_dir_all(&cfg.paths.done_dir).unwrap();
+    fs::write(&state_receipt, make_valid_receipt_json(wo_id)).unwrap();
+
+    // `kind` decides what the cwd holds under the exact `wo_id` name.
+    let work = tmp.join("work");
+    fs::create_dir_all(&work).unwrap();
+    let colliding = work.join(wo_id);
+    match kind {
+        "none" => {}
+        "dir" => fs::create_dir_all(&colliding).unwrap(),
+        // A regular file *is* a valid direct-path target, so it must be used as-is.
+        "file" => fs::write(&colliding, make_valid_receipt_json(wo_id)).unwrap(),
+        other => panic!("unknown scenario {other}"),
+    }
+    std::env::set_current_dir(&work).unwrap();
+
+    let report = check_receipt(wo_id, None, &cfg);
+    let (expected_path, why) = match kind {
+        "file" => (colliding.clone(), "an existing regular file is the direct receipt path"),
+        _ => (
+            state_receipt.clone(),
+            "a non-file cwd entry (or none) must fall back to receipt_path(target, false)",
+        ),
+    };
+    assert_eq!(report.verdict, CheckVerdict::Verified, "cwd scenario {kind:?}: {why}; got {}", report.line);
+    let got = fs::canonicalize(report.receipt_path.as_deref().unwrap()).unwrap();
+    let want = fs::canonicalize(&expected_path).unwrap();
+    assert_eq!(got, want, "cwd scenario {kind:?}: {why}");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

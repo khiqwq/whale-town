@@ -444,6 +444,9 @@ while (( runs < MAX_RUNS )); do
     echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
   fi
   KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION" 2>/dev/null || true)
+  # Taskboard rows the claimed job stands for (rpm-consumer.py relay).  Handed
+  # back on --commit so a row is closed only once its job is settled.
+  BOARD_IDS=$(sed -n 's/^BOARD://p' "$MY_SECTION" 2>/dev/null | head -n 1 || true)
   if [[ -z "$KEYS" ]] || ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
     if rpm_paused_now; then
       echo "$(date -Is) worker $WID no claimable job (RPM paused); idle ${PAUSED_IDLE_SEC}s (no request spent)" >>"$LOG"
@@ -585,7 +588,7 @@ PY
     python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "verdict without reading the job" >>"$LOG" 2>&1 || true
   else
     python3 "$CONSUMER" --commit --wid "$WID" --keys "$KEYS" --verdict "$VERDICT" \
-      --evidence "$EVIDENCE" >>"$LOG" 2>&1 || true
+      --evidence "$EVIDENCE" ${BOARD_IDS:+--board "$BOARD_IDS"} >>"$LOG" 2>&1 || true
     SETTLED="$VERDICT"
     echo "$(date -Is) worker $WID run=$runs settled job=$JOB verdict=$VERDICT" >>"$LOG"
   fi
