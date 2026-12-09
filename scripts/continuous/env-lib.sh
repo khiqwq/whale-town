@@ -26,7 +26,7 @@
 _WHALE_ENV_DEFAULTS='
 DSH_TELEMETRY_MODE=DISABLED
 DSH_PERMISSION_MODE=danger-full-access
-CODEFLOW_UA=Mozilla/5.0 (compatible; whale-supervisor/1.0)
+CODEFLOW_UA=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
 PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
