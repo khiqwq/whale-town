@@ -330,14 +330,20 @@ consult_step() {
     return 0
   fi
   # Persist only the first CONSULT_LINES non-empty lines as claimable rows.
+  # Only the first line is actually worked (see CONSULT_LINES above), so its
+  # key -- published by --print-keys -- is what this run commits.  Leaving
+  # KEYS empty committed nothing: the worked row kept cycles=0 and was
+  # re-offered to every worker, and each of those runs could only answer
+  # NO-WORK (答完即丢 空转).
   printf '%s\n' "$answer" | grep -v '^[[:space:]]*$' | head -n "$CONSULT_LINES" \
     >"$CONSULT_DIR/$wid.answer"
-  python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries --wid "$wid" \
-    --tag code --texts-file "$CONSULT_DIR/$wid.answer" >>"$LOG" 2>&1 || true
+  local first_key
+  first_key=$(python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries \
+    --wid "$wid" --tag code --texts-file "$CONSULT_DIR/$wid.answer" --print-keys \
+    2>>"$LOG" | head -n 1 || true)
   rm -f "$CONSULT_DIR/$wid.answer"
-  printf 'KEYS:\n## 本次工单（CodeFlow 咨询）\n' >"$CONSULT_FILE"
-  # No key list: this is a one-shot section, and re-exporting the agent key
-  # into the file showed up as "keys=<agent key>" in the run header.
+  # The key is a sha1 of the answer text, not the agent key: safe to export.
+  printf 'KEYS:%s\n## 本次工单（CodeFlow 咨询）\n' "$first_key" >"$CONSULT_FILE"
   printf -- '%s\n' "<!-- consult-file rel=$rel -->" >>"$CONSULT_FILE"
   printf -- '- 咨询对象：%s（本文件真实源码，先 read 再核实）\n' "$rel" >>"$CONSULT_FILE"
   printf -- '- 回答（低可信，必须核实；不成立就写「不成立」并跳过）：%s\n' "${answer:0:800}" >>"$CONSULT_FILE"
@@ -486,6 +492,8 @@ while (( runs < MAX_RUNS )); do
   # commit keys for a run that never answered.
   RUN_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-run-${WID}.XXXXXX" 2>/dev/null || true)
   DSH_RESUME_SID=""
+  # Reset per run: a resume output from a previous run must never be replayed.
+  RESUMED_OUT=""
   {
     echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
@@ -532,14 +540,26 @@ while (( runs < MAX_RUNS )); do
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
         resume_rc=0
+        RESUME_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-resume-${WID}.XXXXXX" 2>/dev/null || true)
         timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --session-id "$SID" \
           --approval-policy never --permission-mode danger-full-access \
-          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" \
+          >"${RESUME_OUT_FILE:-/dev/null}" 2>&1 \
           || resume_rc=$?
+        # Tee the resume into the log AND into this run's output, so LAST_OUT /
+        # the NO-WORK scan below see the conclusion the resume produced.
+        if [[ -n "${RESUME_OUT_FILE:-}" && -s "$RESUME_OUT_FILE" ]]; then
+          cat "$RESUME_OUT_FILE" >>"$LOG" 2>/dev/null || true
+          RUN_OUT+=$'\n'"$(tail -n 2000 "$RESUME_OUT_FILE" 2>/dev/null || true)"
+        fi
         echo "dsh_resume_exit:$resume_rc" >>"$LOG"
         # A failed resume must not count as "finished": keep the keys
         # claimable instead of blocking them for RPM_INSIGHT_REUSE_SEC.
         if [[ "$resume_rc" -ne 0 ]]; then rc=124; fi
+        # Only a SUCCESSFUL resume replaces the conclusion; otherwise this run
+        # keeps its original LAST_OUT below.
+        if [[ -s "${RESUME_OUT_FILE:-}" ]]; then RESUMED_OUT="$RESUME_OUT_FILE"; fi
+        rm -f "${RESUME_OUT_FILE:-}" 2>/dev/null || true
       fi
     fi
   fi
@@ -547,8 +567,15 @@ while (( runs < MAX_RUNS )); do
   cd "$ROOT"
   # Keep the final message (the 结论 the next run replays) before discarding the
   # per-run file.  The log itself is append-only and shared across runs.
-  if [[ "$MODE" == "analyze" && -s "$RUN_OUT_FILE" ]]; then
-    tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+  # Ordering matters: this used to run BEFORE the transient-error resume above,
+  # so a resumed run's conclusion was never replayed -- 答完即丢 at the last hop.
+  # After a successful resume the resume's own output is the real conclusion.
+  if [[ "$MODE" == "analyze" ]]; then
+    if [[ -n "${RESUMED_OUT:-}" ]]; then
+      tail -c "$REPLAY_CHARS" "$RESUMED_OUT" >"$LAST_OUT" 2>/dev/null || true
+    elif [[ -s "$RUN_OUT_FILE" ]]; then
+      tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+    fi
   fi
   rm -f "$RUN_OUT_FILE" 2>/dev/null || true
 
@@ -567,13 +594,41 @@ while (( runs < MAX_RUNS )); do
   fi
 
   # 2) Mark consumed only when the run actually finished (timeout 124 = no).
-  #    A consult section is one-shot either way: reusing it would spend a run
-  #    on an answer this worker already acted on.  A run that answered NO-WORK
-  #    committed nothing, so it must not be recorded as worked either.
+  #    Commit per key: the old rule dropped *every* key as soon as the output
+  #    contained "NO-WORK" anywhere, so a run that landed one insight and
+  #    rejected the next one with 不成立 (the work-order's own wording) was
+  #    recorded as having worked nothing and held its claim for 600s; the
+  #    other workers were then offered it and could only answer NO-WORK
+  #    (答完即丢 空转).  A key whose own entry in the section is marked
+  #    NO-WORK / 不成立 stays claimable; every other finished run is committed.
   NO_WORK=0
-  if printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then NO_WORK=1; fi
-  if [[ "$rc" -ne 124 && -n "$KEYS" ]] && (( NO_WORK == 0 )); then
+  NO_WORK_KEYS=""
+  WORKED_KEYS=0
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+    IFS=',' read -r -a _KEYS_ARR <<<"$KEYS"
+    for _k in "${_KEYS_ARR[@]}"; do
+      [[ -n "$_k" ]] || continue
+      # The entry is the "- " line carrying the insight's key.
+      # Skip the "KEYS:k1,k2" header: it contains every key, so matching it
+      # would attribute the first entry's verdict to all of them.
+      _entry=$(grep -v '^KEYS:' "$MY_SECTION" 2>/dev/null | grep -F -- "$_k" | head -n 1 || true)
+      if [[ -n "$_entry" ]] && printf '%s' "$_entry" | grep -qiE 'NO-WORK|NO_WORK|不成立'; then
+        NO_WORK_KEYS="${NO_WORK_KEYS:+$NO_WORK_KEYS,}$_k"
+      else
+        python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$_k" >>"$LOG" 2>&1 || true
+        WORKED_KEYS=$(( WORKED_KEYS + 1 ))
+      fi
+    done
+  fi
+  # A consult section is one-shot (retired below), so its answer must not stay
+  # claimable and be re-worked forever: if the run rejected it, commit it here.
+  if (( FROM_CONSULT )) && [[ -n "$KEYS" ]] && [[ ",$NO_WORK_KEYS," == *",$KEYS,"* ]]; then
     python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$KEYS" >>"$LOG" 2>&1 || true
+  fi
+  if (( WORKED_KEYS > 0 )); then
+    NO_WORK=0
+  elif [[ -n "$NO_WORK_KEYS" ]] || printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+    NO_WORK=1
   fi
   # 3) An unproductive run (insight rejected as NO-WORK, or the run failed) leaves
   #    the claim held for RPM_DISPATCH_HOLD_SEC (600s).  Without a matching idle
@@ -583,7 +638,7 @@ while (( runs < MAX_RUNS )); do
     HOLD_SEC="${RPM_DISPATCH_HOLD_SEC:-600}"
     [[ "$HOLD_SEC" =~ ^[0-9]+$ ]] || HOLD_SEC=600
     (( HOLD_SEC > SLEEP_SEC )) || HOLD_SEC=$SLEEP_SEC
-    echo "$(date -Is) worker $WID run=$runs answered NO-WORK; idle ${HOLD_SEC}s (claim held, no re-select)" >>"$LOG"
+    echo "$(date -Is) worker $WID run=$runs answered NO-WORK (keys kept claimable: ${NO_WORK_KEYS:-none}); idle ${HOLD_SEC}s (claim held, no re-select)" >>"$LOG"
     sleep "$HOLD_SEC"
   elif [[ "$rc" -eq 124 ]]; then
     echo "$(date -Is) worker $WID run=$runs timed out; claim released for re-dispatch" >>"$LOG"
