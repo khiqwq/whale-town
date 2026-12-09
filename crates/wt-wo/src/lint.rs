@@ -64,7 +64,7 @@ pub const POST_EXEMPT_VERBS: &[&str] = &[
 
 fn wo_id_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:WO|EX)-[0-9A-Za-z_\-]{3,48}$").unwrap())
+    RE.get_or_init(|| Regex::new(r"^(?:WO|EX)-[0-9A-Za-z_-]{3,48}$").unwrap())
 }
 
 /// Compiled external evidence regular expression (`EVIDENCE_RE`).

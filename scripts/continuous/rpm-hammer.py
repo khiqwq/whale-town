@@ -336,6 +336,7 @@ _log_lock = threading.Lock()
 _last_log_at = 0.0
 _reasoning_lock = threading.Lock()
 _reasoning_enabled = bool(REASONING_EFFORT)
+_reasoning_rejected = False
 _prompt_counter = itertools.count()
 _slot_lock = threading.Lock()
 _next_slot = time.monotonic()
@@ -373,9 +374,22 @@ def reasoning_enabled() -> bool:
 
 
 def disable_reasoning() -> None:
-    global _reasoning_enabled
+    """Record that the server rejected ``reasoning_effort``.
+
+    This no longer flips the wire payload: ``_reasoning_enabled`` used to gate
+    ``build_payload``, so one 400 made *every* later request omit the field --
+    and CodeFlow treats an omitted ``reasoning_effort`` as "think first"
+    (measured: 20 reasoning tokens vs 0 for ``none``).  The retry stays on
+    ``none``; only the accounting changes.
+    """
+    global _reasoning_rejected
     with _reasoning_lock:
-        _reasoning_enabled = False
+        _reasoning_rejected = True
+
+
+def reasoning_rejected() -> bool:
+    with _reasoning_lock:
+        return _reasoning_rejected
 
 
 def is_paused() -> bool:
@@ -1375,6 +1389,9 @@ def build_stats_payload(
         "fallback_empty": snap["fallback_empty"],
         "reasoning_tokens": snap["reasoning_tokens"],
         "reasoning_content_responses": snap["reasoning_content_responses"],
+        # True once the server rejected reasoning_effort; the field is still
+        # sent (as "none") -- this only surfaces the rejection for operators.
+        "reasoning_rejected": reasoning_rejected(),
         "rpm_useful_share": round(used_total / denom, 4),
         "rpm_unique": persisted + snap["persist_errors"],
         "useful_share": round(used_total / denom, 4),
@@ -1791,12 +1808,13 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
         if status in (400, 422) and b"reasoning" in data.lower():
             if not reasoning_retried and not stop.is_set():
                 reasoning_retried = True
+                # Keep sending reasoning_effort="none": dropping the field is
+                # what made the fallback path burn max_tokens on thinking.
                 disable_reasoning()
-                include_reasoning = False
                 max_tokens = FALLBACK_MAX_TOKENS
                 STATS.record_retry()
                 body = json.dumps(
-                    build_payload(prompt, False, max_tokens)
+                    build_payload(prompt, include_reasoning, max_tokens)
                 ).encode()
                 continue
 
@@ -2354,6 +2372,16 @@ def selftest() -> int:
         assert build_payload("hello", include_reasoning=False).get(
             "reasoning_effort"
         ) is None
+        # A server-side rejection must not strip the field from later requests:
+        # omitted reasoning_effort is treated as thinking (measured waste).
+        disable_reasoning()
+        assert reasoning_rejected()
+        assert reasoning_enabled()
+        assert build_payload("hello", reasoning_enabled()).get(
+            "reasoning_effort"
+        ) == "none"
+        for row in dry_run_payloads(PROMPT_POOL, limit=1):
+            assert row["payload"]["reasoning_effort"] == "none", row
         print("PASS reasoning_effort=none guard")
 
         # Unusable-answer re-ask: an empty 200 is "unusable" (the worker may
