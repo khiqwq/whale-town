@@ -542,10 +542,8 @@ DSH_GATE_LAST_PROBE=0
 DSH_GATE_LAST_OK=0
 # Readiness is the union of every consumer, so the gate never mistakes "no
 # claimable job" for "nothing to do":
-#   * claimable jobs  (rpm-consumer.py --peek)
-#   * fresh unread focus (state/mingyue/rpm/focus/<day>.txt newer than the
-#     consumer's commit mark .runtime/rpm/consumed.json)
-#   * fresh playbook  (state/mingyue/playbook.md newer than the mark)
+#   * claimable jobs  (rpm-consumer.py --peek) -- the normal reason
+#   * (DSH_GATE_FRESH=1 only) fresh unread focus / playbook
 # A stuck claim / ingested-but-unconsumed answer therefore keeps workers alive
 # to settle it, instead of deadlocking "job in flight -> gate closed -> nobody
 # commits -> job in flight".
@@ -579,7 +577,15 @@ worker_should_start() {
       # Never let a broken peek stall the pipeline: fall back to starting.
       DSH_GATE_LAST_OK=1
     fi
-    if (( DSH_GATE_LAST_OK == 0 )) && consumer_inputs_fresh; then DSH_GATE_LAST_OK=1; fi
+    # The gate opens only for a *claimable job*.  The old "fresh focus file or
+    # playbook" fallback re-spawned 6 analyze workers to re-review the same
+    # advice after every publish tick (a run whose verdict is already known ==
+    # 空转), so the focus/playbook are no longer a spawn reason: they are
+    # injected into the next run's task as context (dsh-worker-loop.sh).
+    # DSH_GATE_FRESH=1 restores the old fallback.
+    if (( DSH_GATE_LAST_OK == 0 )) && [[ "${DSH_GATE_FRESH:-0}" == "1" ]] && consumer_inputs_fresh; then
+      DSH_GATE_LAST_OK=1
+    fi
   fi
   if (( DSH_GATE_LAST_OK == 1 )); then
     DSH_GATE_LOGGED=""

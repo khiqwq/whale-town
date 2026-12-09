@@ -5,6 +5,11 @@
 # reasoning, content is empty, and finish_reason is `length` — a wasted call.
 # Declaring `off: "none"` makes pi-ai send the wire value `reasoning_effort:
 # "none"` (not omit it), which returns finish_reason=stop with real content.
+#
+# Measured against the gateway: "none" -> no thinking; "NONE"/"off"/" none"/
+# "" -> HTTP 200 {"error":{"code":"upstream_error"}} (wasted call).  Every
+# effort level therefore maps to the literal "none": low/medium/high are not
+# escape hatches, they only pay for hidden reasoning.
 - id: llm-pi-ai
   config:
     providers:
@@ -22,9 +27,9 @@
             name: DeepSeek-V4.1-Flash (CodeFlow, no-thinking)
             reasoningEfforts:
               off: "none"
-              low: "low"
-              medium: "medium"
-              high: "high"
+              low: "none"
+              medium: "none"
+              high: "none"
 - id: agent-default-model
   config:
     provider: codeflow

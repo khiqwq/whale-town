@@ -230,6 +230,14 @@ pub fn weak_etag(body: &[u8], scope: &[u8]) -> String {
 }
 
 /// Compact UTF-8 JSON bytes without extra whitespace.
+/// Short stable content hash (16 hex chars of blake2b-64), for small dedupe
+/// sets such as "which playbook lines has this lane already been shown".
+pub fn short_hash(text: &str) -> String {
+    let mut hasher = Blake2b64::new();
+    hasher.update(text.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 pub fn json_compact_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
 }

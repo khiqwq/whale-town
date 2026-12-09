@@ -314,6 +314,58 @@ pub fn playbook_block(ctx: &HubContext, max: usize) -> String {
     lines.join("\n")
 }
 
+/// Playbook lines this lane has not been shown yet (bounded, newest first
+/// order preserved).  The seen-set is per lane under `state/mingyue/playbook_seen/`
+/// and keeps at most 400 hashes, so a line that scrolls out of the playbook and
+/// comes back is injected again instead of silently vanishing.
+pub fn playbook_block_new_for_lane(ctx: &HubContext, lane: &str, max: usize) -> String {
+    let full = playbook_block(ctx, 40);
+    if full.is_empty() {
+        return full;
+    }
+    let dir = ctx.state_dir.join("mingyue").join("playbook_seen");
+    let path = dir.join(format!(
+        "{}.txt",
+        lane.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect::<String>()
+    ));
+    let mut seen: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut out: Vec<String> = Vec::new();
+    for line in full.lines() {
+        if out.len() >= max {
+            break;
+        }
+        let h = crate::util::short_hash(line);
+        if seen.iter().any(|s| *s == h) {
+            continue;
+        }
+        // Only lines that are actually injected are recorded: collecting the
+        // hashes of every unseen line (including the ones cut off by `max`)
+        // marked advice as "shown" that never reached the prompt.
+        seen.push(h);
+        out.push(line.to_string());
+    }
+    let fresh = !out.is_empty();
+    if std::env::var("WHALE_DBG").is_ok() { eprintln!("DBG helper lane={lane} max={max} full={:?} seen_before={:?} out={:?}", full, seen, out); }
+    if fresh {
+        let keep = seen.len().saturating_sub(400);
+        let tail: Vec<String> = seen.drain(keep..).collect();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let tmp = path.with_extension("tmp");
+            if std::fs::write(&tmp, tail.join("\n") + "\n").is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+    out.join("\n")
+}
+
 pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
     let org = ctx.org();
     let org_name = org
@@ -344,8 +396,11 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
     );
 
     // Advisor notes from CodeFlow (low trust, verify before acting).  Kept
-    // bounded (10 lines) so the block never becomes a wall of text.
-    let advice = playbook_block(ctx, 10);
+    // bounded (10 lines) so the block never becomes a wall of text, and only
+    // the lines this lane has not been shown yet: the playbook is rewritten on
+    // every hammer tick, and re-sending the same 10 lines on every lane turn
+    // re-pays their prompt tokens for advice already seen.
+    let advice = playbook_block_new_for_lane(ctx, lane, 10);
     let shared = if advice.is_empty() {
         shared
     } else {
@@ -367,6 +422,11 @@ pub fn system_prompt_for(ctx: &HubContext, lane: &str) -> String {
             .take(2)
             .collect()
     };
+    // NOTE: the pointer block must be appended to the *advice* string, not
+    // shadow it: `let shared = if pointers.is_empty() { shared }` made the
+    // second `shared` an untouched copy of the first, so the 顾问建议 block
+    // was dropped from every lane prompt whose focus pointer had expired
+    // (the advice only appeared by accident while a fresh pointer existed).
     let shared = if pointers.is_empty() {
         shared
     } else {

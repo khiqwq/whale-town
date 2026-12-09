@@ -864,14 +864,34 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
 fn request_body_always_sends_reasoning_effort_none() {
     use mingyue_core::llm::{wire_reasoning_effort, LlmClient};
     let msgs = vec![json!({"role": "user", "content": "hi"})];
-    for configured in [Value::Null, json!(""), json!("low"), json!("high")] {
+    // Measured on the gateway: "NONE"/"off"/" none"/"" are rejected with
+    // upstream_error and an omitted field thinks -- only the exact lowercase
+    // "none" is accepted, so every configured/override value must become it.
+    for configured in [
+        Value::Null,
+        json!(""),
+        json!("low"),
+        json!("high"),
+        json!("NONE"),
+        json!("off"),
+        json!(" none"),
+        json!("minimal"),
+    ] {
         let client = LlmClient::from_config(&json!({
             "base_url": "https://codeflow.sh/v1",
             "model": "deepseek-ai/DeepSeek-V4.1-Flash",
             "api_key": "test-key",
             "reasoning_effort": configured,
         }));
-        for override_effort in [None, Some("low"), Some("high"), Some("none")] {
+        for override_effort in [
+            None,
+            Some("low"),
+            Some("high"),
+            Some("none"),
+            Some("NONE"),
+            Some("off"),
+            Some(" disabled"),
+        ] {
             let body = client.debug_request_body(&msgs, &[], None, override_effort);
             assert_eq!(
                 body.get("reasoning_effort").and_then(Value::as_str),
@@ -880,7 +900,18 @@ fn request_body_always_sends_reasoning_effort_none() {
             );
         }
     }
-    for requested in [None, Some(""), Some("off"), Some("low"), Some("medium"), Some("max")] {
+    for requested in [
+        None,
+        Some(""),
+        Some("off"),
+        Some("low"),
+        Some("medium"),
+        Some("max"),
+        Some("NONE"),
+        Some("None"),
+        Some("none "),
+        Some(" none"),
+    ] {
         assert_eq!(wire_reasoning_effort(requested), "none", "{requested:?}");
     }
     // Tool rounds carry tools/tool_choice and still pin the effort.
@@ -940,4 +971,64 @@ async fn playbook_block_feeds_codeflow_advice_into_lane_prompt() {
     let prompt = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
     assert!(prompt.contains("顾问建议"), "lane prompt lost the CodeFlow block");
     assert!(prompt.contains("u64 哈希"));
+}
+
+// 6. A lane is shown each CodeFlow advisor line once.
+//
+// The playbook is rewritten on every hammer tick and every lane turn rebuilds
+// its prompt, so re-injecting the same 10 lines re-paid their prompt tokens on
+// every turn for advice the lane had already seen (pure token waste).  Only
+// lines the lane has not been shown yet are injected; a new line still is.
+#[tokio::test]
+async fn playbook_injection_is_deduped_per_lane() {
+    let tmp = TempCoreDir::new("playbook-dedupe");
+    let state_dir = tmp.path.join("state");
+    let app = MingyueApp::start(AppOptions {
+        repo_root: tmp.path.clone(),
+        data_dir: None,
+        config_file: Some(tmp.path.join("mingyue.json")),
+        secrets_file: Some(tmp.path.join("mingyue.secrets.json")),
+        state_dir: Some(state_dir.clone()),
+        cred_dir: Some(state_dir.join("credentials")),
+        mcp_token_file: Some(state_dir.join("mcp.json")),
+        demo: true,
+        demo_speed: 2.0,
+        mode_override: Some("observe".to_string()),
+        no_llm: true,
+        advertised_mcp_url: "http://127.0.0.1:0/mcp".to_string(),
+    })
+    .await
+    .unwrap();
+    app.ctx.engine.set_paused(true);
+
+    let dir = state_dir.join("mingyue");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("playbook.md"),
+        "# 顾问建议\n- [code] 第一条建议\n- [lint] 第二条建议\n",
+    )
+    .unwrap();
+
+    let first = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "hub", 10);
+    assert!(first.contains("第一条建议") && first.contains("第二条建议"), "{first}");
+    // Same playbook again: nothing new for this lane.
+    let second = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "hub", 10);
+    assert_eq!(second, "", "{second}");
+    // Another lane has not seen them yet.
+    let other = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "farm", 10);
+    assert!(other.contains("第一条建议"), "{other}");
+    // A newly published line still reaches the lane that already saw the rest.
+    fs::write(
+        dir.join("playbook.md"),
+        "# 顾问建议\n- [code] 第一条建议\n- [lint] 第二条建议\n- [core] 第三条新建议\n",
+    )
+    .unwrap();
+    let third = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "hub", 10);
+    assert!(third.contains("第三条新建议"), "{third}");
+    assert!(!third.contains("第一条建议"), "{third}");
+    // The real lane prompt path uses the same dedupe (this is what the LLM
+    // client is billed for on every turn).
+    let prompt = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
+    assert!(prompt.contains("第三条新建议"), "fresh line missing from prompt");
+    assert!(!prompt.contains("第一条建议"), "seen line re-injected into prompt");
 }
