@@ -85,13 +85,19 @@ pub fn strip_exam_header(prompt: &str) -> String {
     let mut s = strip_header_only(prompt);
     let rx = header_rx();
     loop {
-        // Compare the replacement result instead of cloning `s` every round.
+        // Skip the two regex passes when the string already looks clean (the common case:
+        // neither trailing hint matches at end-of-string, so replacement cannot shorten it).
+        if !rx.trailing_paren_hint.is_match(&s) && !rx.trailing_sentence_hint.is_match(&s) {
+            break;
+        }
+        // Both patterns only remove a suffix, so a round is a no-op unless `s` gets shorter;
+        // compare lengths instead of cloning `s` every round.
         let t = rx
             .trailing_sentence_hint
             .replace(rx.trailing_paren_hint.replace(&s, "").trim(), "")
             .trim()
             .to_string();
-        if t == s {
+        if t.len() >= s.len() {
             break;
         }
         s = t;
@@ -123,8 +129,9 @@ pub fn strip_header_only(prompt: &str) -> String {
                 continue;
             }
             // What if the banner colon is mid-line before question text on line 1?
+            // `colon_off` is a byte offset into `first_line_rest`, so slice `first_line_rest`.
             if let Some(colon_off) = find_banner_colon(first_line_rest) {
-                s = after_bracket[colon_off..].trim();
+                s = first_line_rest[colon_off..].trim();
                 continue;
             }
             // Otherwise `【标签】正文` on line 1 with more lines below: strip just `【标签】`
@@ -145,6 +152,11 @@ pub fn strip_header_only(prompt: &str) -> String {
     cleaned.trim().to_string()
 }
 
+/// Locate the banner separator colon in `after_bracket` (the text following `】`).
+///
+/// Returns the **byte offset immediately past** the `：`/`:` character (i.e. a valid slice
+/// boundary suitable for `after_bracket[off..]`), or `None` when no colon appears within the
+/// first 100 chars or a sentence-ending `。`/`？`/`?` comes first.
 fn find_banner_colon(after_bracket: &str) -> Option<usize> {
     // Only treat `：` / `:` within the first 100 chars after `】` as a banner separator
     // if there is no sentence-ending `。` or `？` before it.

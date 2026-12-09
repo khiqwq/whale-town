@@ -411,41 +411,16 @@ build_task() {
   if [[ -n "$snip" ]]; then
     task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
   fi
-  if [[ -f "$RUNTIME/rpm-insights.json" ]]; then
-    local ins
-    ins=$(timeout 5 python3 - "$RUNTIME/rpm-insights.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-for row in (data.get("top") or [])[:3]:
-    text = " ".join(str(row.get("text") or "").split())[:160]
-    if text:
-        print(f"- [{row.get('tag', 'rpm')}] {text}")
-PY
-)
-    if [[ -n "$ins" ]]; then
-      task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
-    fi
-  fi
-  if [[ -s "$RUNTIME/taskboard.json" ]]; then
-    local pending
-    pending=$(timeout 5 python3 - "$RUNTIME/taskboard.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-rows = data.get("pending") or []
-for row in rows[:3]:
-    title = " ".join(str(row.get("title") or "").split())[:140]
-    if title:
-        print(f"- [{row.get('tag', 'rpm')}] {title}")
-PY
-)
-    if [[ -n "$pending" ]]; then
-      task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
+  # Only *unspent* rows, through the same gate the claim uses
+  # (rpm-consumer.py --export).  Printing the first 3 rows of
+  # rpm-insights.json handed the worker answers it had already worked and
+  # committed as a claim -- the same text came back every run (答完即丢 空转)
+  # while the claimable queue sat unseen.
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    local fresh
+    fresh=$(RPM_EXPORT_WID="$WID" timeout 10 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --export - 2>>"$LOG" || true)
+    if [[ -n "$fresh" ]]; then
+      task+="$fresh"
     fi
   fi
   task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
@@ -475,8 +450,10 @@ while (( runs < MAX_RUNS )); do
   #    hammer paused nothing else fills the insight store, so the worker first
   #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
+  CONSUMER_RC=0
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
     if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      CONSUMER_RC=1
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
     if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
@@ -491,7 +468,15 @@ while (( runs < MAX_RUNS )); do
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
     # Honest label: "insight" implied the RPM pipeline was starved even when
     # the taskboard queue or the global consult cap was the real reason.
-    echo "$(date -Is) worker $WID no claimable work (insights/taskboard/consult); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+    _why="queue empty (insights/taskboard/consult)"
+    (( CONSUMER_RC )) && _why="consumer error (see log above)"
+    # consult_step logs its own precise reason (interval / park / global cap);
+    # label the round from that line instead of implying the queue was empty.
+    _cskip=$(grep -E "worker $WID consult skipped" "$LOG" 2>/dev/null | tail -n 1 || true)
+    if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
+      _why="no new claim; ${_cskip#*consult }"
+    fi
+    echo "$(date -Is) worker $WID no claimable work ($_why); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
     sleep "$SLEEP_SEC"
     continue
   fi
