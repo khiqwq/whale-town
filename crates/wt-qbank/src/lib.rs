@@ -34,6 +34,8 @@ pub use header::{
 pub use solvers_logic::{
     min_bins_exact_or_ffd, solve_bin_packing, solve_extra_logic, solve_logs, solve_truth,
 };
+#[cfg(test)]
+pub(crate) use solvers_logic::{STRONG_NEG_PHRASES, STRONG_POS_PHRASES};
 pub use solvers_math::{
     gcd, lcm, solve_bundle, solve_extra_math, solve_incl_excl, solve_lcm, solve_profit,
     solve_reverse, solve_shop, solve_snail, solve_tiered_fee,
@@ -454,6 +456,31 @@ mod tests {
         // #3: "仓库已经爆满库管客气地请我另寻高就" -> 17 hanzi (odd)
         // #4: "货物受潮全报废" -> 7 hanzi (odd)
         assert_eq!(solve_logs(filter_prompt).as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn test_7b_solve_logs_strong_phrase_redundancy_scan() {
+        // STRONG_NEG_PHRASES / STRONG_POS_PHRASES are matched with `contains` + `any`, so a
+        // phrase fully contained in a longer same-list phrase is redundant: it can never change
+        // the classification. "不肯出" ⊂ "一文钱都不肯出" and "没开张" ⊂ "一单也没开张" were such
+        // duplicates and have been dropped (kept: the longer phrase on the earlier line).
+        let phrase_lists: &[&[&str]] = &[STRONG_NEG_PHRASES, STRONG_POS_PHRASES];
+        for list in phrase_lists {
+            for (i, short) in list.iter().enumerate() {
+                for (j, long) in list.iter().enumerate() {
+                    assert!(
+                        i == j || !long.contains(short) || long == short,
+                        "redundant phrase {short:?} (idx {i}) is a substring of {long:?} (idx {j})"
+                    );
+                }
+            }
+        }
+        // `全报废` / `全废了` / `散架报废` share the `报废` stem but none contains another
+        // (`"全报废" in "散架报废"` is false), so all three are genuinely independent — they
+        // must survive the redundancy scan above rather than be deleted.
+        for p in ["全报废", "全废了", "散架报废"] {
+            assert!(STRONG_NEG_PHRASES.contains(&p), "{p:?} must be kept");
+        }
     }
 
     #[test]
