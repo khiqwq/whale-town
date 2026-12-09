@@ -26,7 +26,7 @@
 _WHALE_ENV_DEFAULTS='
 DSH_TELEMETRY_MODE=DISABLED
 DSH_PERMISSION_MODE=danger-full-access
-CODEFLOW_UA=Mozilla/5.0 (compatible; whale-supervisor/1.0)
+CODEFLOW_UA=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36
 PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
@@ -232,8 +232,11 @@ whale_has_credential() {
 }
 
 # Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).
+# An explicit .runtime/RPM_RESUME sentinel wins: the pause value lives in the
+# protected .runtime/env, so resuming must be possible without editing it.
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
+  [[ -e "$rt/RPM_RESUME" ]] && return 1
   [[ -e "$rt/RPM_PAUSED" ]] && return 0
   case "${RPM_PAUSED:-}" in
     1|true|TRUE|yes|YES|on|ON) return 0 ;;

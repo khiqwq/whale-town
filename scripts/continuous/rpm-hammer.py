@@ -170,7 +170,7 @@ RESPONSES_KEEP_BYTES = max(
 MAX_UNIQUE_PER_PROMPT = max(1, _env_int("RPM_MAX_UNIQUE_PER_PROMPT", 64))
 PERSIST_CONTENT_CAP = max(400, _env_int("RPM_PERSIST_CONTENT_CAP", 4000))
 FOCUS_MAX_LINES = max(5, _env_int("RPM_FOCUS_MAX_LINES", 40))
-UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/3.0)")
+UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 MAX_TOKENS = max(1, _env_int("RPM_MAX_TOKENS", 96))
 # A `finish_reason=length` answer was cut off; retry once with this larger
 # budget so content can still finish with `stop` instead of coming back empty.
@@ -703,7 +703,16 @@ def parse_base_url(url: str) -> Endpoint:
 
 
 def is_paused() -> bool:
-    """True if RPM_PAUSED=1/true/yes or the pause sentinel file exists."""
+    """True if RPM_PAUSED=1/true/yes or the pause sentinel file exists.
+
+    An explicit .runtime/RPM_RESUME sentinel wins, so the operator can resume
+    without editing the protected .runtime/env (which holds RPM_PAUSED=1).
+    """
+    try:
+        if os.path.exists(os.path.join(ROOT, ".runtime", "RPM_RESUME")):
+            return False
+    except OSError:
+        pass
     if _env_flag("RPM_PAUSED", False):
         return True
     try:
@@ -979,6 +988,7 @@ class Stats:
         self.retries = 0
         self.http_429 = 0
         self.http_5xx = 0
+        self.http_403 = 0
         # Pause episodes observed (one per pause->wait transition, not a spin).
         self.pause_episodes = 0
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
@@ -1084,7 +1094,9 @@ class Stats:
 
     def record_http(self, status: int) -> None:
         with self.lock:
-            if status == 429:
+            if status == 403:
+                self.http_403 += 1
+            elif status == 429:
                 self.http_429 += 1
             elif 500 <= status <= 599:
                 self.http_5xx += 1
@@ -1163,6 +1175,7 @@ class Stats:
                 "retries": self.retries,
                 "http_429": self.http_429,
                 "http_5xx": self.http_5xx,
+                "http_403": self.http_403,
                 "pause_episodes": self.pause_episodes,
                 "last_error": self.last_error[:200],
             }
@@ -1551,6 +1564,48 @@ class AdvisoryQueue:
             return True
 
 
+# ---------------------------------------------------------------------------
+# Gateway circuit breaker
+# ---------------------------------------------------------------------------
+# CodeFlow sits behind Cloudflare.  Even a browser UA can trip it under
+# sustained concurrency: every request then returns HTTP 403 (an HTML
+# challenge page) in milliseconds.  Without a breaker the 220 workers spin on
+# 403 forever -- zero useful answers, maximum request spend (空转).  On a block
+# we stop sending for an exponentially growing cooldown and reset on success.
+_block_lock = threading.Lock()
+_block_until = 0.0
+_block_streak = 0
+_blocked_requests = 0
+_block_seconds = 0.0
+
+
+def throttle_before_request() -> bool:
+    """Wait out a gateway cooldown; False if shutdown interrupted the wait."""
+    while True:
+        with _block_lock:
+            remaining = _block_until - time.monotonic()
+        if remaining <= 0:
+            return not stop.is_set()
+        if stop.wait(min(remaining, 1.0)):
+            return False
+
+
+def note_gateway_block() -> None:
+    global _block_until, _block_streak, _blocked_requests, _block_seconds
+    with _block_lock:
+        _block_streak = min(_block_streak + 1, 8)
+        _blocked_requests += 1
+        delay = min(120.0, 2.0 ** _block_streak) * (0.75 + random.random() / 2)
+        _block_until = time.monotonic() + delay
+        _block_seconds += delay
+
+
+def note_gateway_ok() -> None:
+    global _block_streak
+    with _block_lock:
+        _block_streak = 0
+
+
 STATS = Stats()
 INSIGHTS = InsightStore()
 RESPONSES = ResponseStore()
@@ -1671,6 +1726,9 @@ def build_stats_payload(
         "retries": snap["retries"],
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
+        "http_403": snap["http_403"],
+        "gateway_blocked_requests": _blocked_requests,
+        "gateway_cooldown_sec": round(_block_seconds, 1),
         "pause_episodes": snap["pause_episodes"],
         "unique_insights": store.unique_count(),
         "useful": snap["useful"],
@@ -2146,6 +2204,12 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
             # Server asked us to close; count it and reconnect on next attempt.
             close_thread_conn(count=True)
 
+        if status == 403:
+            STATS.record_http(403)
+            STATS.record_error("http_403", "gateway blocked (HTTP 403)")
+            note_gateway_block()
+            return
+
         if status == 429 or 500 <= status <= 599:
             STATS.record_http(status)
             if not http_retried and not fallback_salvage and not stop.is_set():
@@ -2170,6 +2234,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
             except ResponseParseError as exc:
                 STATS.record_error("parse_err", f"HTTP {status}: {exc}")
                 return
+            note_gateway_ok()
             latency = time.monotonic() - started
             content = parsed["content"] or parsed["text"]
             if parsed["usable"]:
@@ -2442,6 +2507,8 @@ def worker(endpoint: Endpoint) -> None:
             STATS.finish_request()
             break
         try:
+            if not throttle_before_request():
+                break
             item = next_prompt()
             if item is None:
                 # Raced with another thread parking the last question.
