@@ -98,6 +98,11 @@ def main() -> int:
         )
         adv = hammer.ADVISORIES
         text = "`crates/mingyue-core/src/engine.rs:42` verb_label 兜底分支缺单测"
+        # add(prompt_id, tag, prompt, CONTENT, finish_reason, usage): the 4th
+        # positional is the answer.  The old fixtures passed the review title
+        # there, so the consumer queued the title and the tests only ever saw a
+        # title row; every "the answer was claimable" check below now reads the
+        # answer.
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is True
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is False
 
@@ -142,7 +147,7 @@ def main() -> int:
         )
         # ... while a fresh, uncommitted advisory is still claimable.
         text2 = "`crates/mingyue-core/src/ledger.rs:88` settle() 重试次数无上限"
-        assert adv.add("p2", "code", "review settle", text2, "stop", {}) is True
+        assert adv.add("p2", "code", "review settle", "review settle", "stop", {}) is True
         fresh = subprocess.run(
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
@@ -312,7 +317,7 @@ def main() -> int:
         # 11. Regression (工作流断点): grounded code prompts carry the crate,
         #     so the worker section names the exact `cargo test -p`.
         crate_text = "`crates/wt-protocol/src/roads.rs:29` DijkstraState 补 Eq/Hash"
-        assert adv.add("p3", "code", "grounded", crate_text, "stop", {},
+        assert adv.add("p3", "code", "grounded", "grounded", "stop", {},
                        crate="wt-protocol") is True
         row = [json.loads(ln) for ln in Path(adv_path).read_text().splitlines() if ln.strip()][-1]
         assert row.get("crate") == "wt-protocol", row
@@ -323,6 +328,111 @@ def main() -> int:
             env=env_c, capture_output=True, text=True, check=True,
         ).stdout
         assert "cargo test -p wt-protocol" in got_c, got_c
+
+        # 12. Regression (答完即丢 空转): a consult row (--add-entries) was an
+        #     ordinary insight, so once its owner committed it the row became
+        #     claimable again after RPM_INSIGHT_REUSE_SEC and a worker re-derived
+        #     a done answer.  --owner must make it one-shot like an advisories
+        #     row, while the owner's own live (uncommitted) claim stays visible.
+        c_ins = os.path.join(tmp, "consult-insights.json")
+        c_con = os.path.join(tmp, "rpm", "consult.json")
+        env_c2 = dict(
+            env_zero,
+            RPM_INSIGHTS_PATH=c_ins,
+            RPM_CONSUMED_PATH=c_con,
+            DSH_ANALYZE_WORKERS="6",
+            DSH_EDIT_WORKERS="2",
+            # A supervisor-launched shell exports WHALE_ROOT; the consumer
+            # derives its advisories default from it, so leaving it inherited
+            # made this check claim a row from the *live* store instead of
+            # this temp dir (the consult row then looked missing).
+            WHALE_ROOT=tmp,
+        )
+        c_text = "`scripts/continuous/dsh-worker-loop.sh:660` consult row 空转 fixture"
+        ans = os.path.join(tmp, "consult-answer.txt")
+        Path(ans).write_text(c_text + "\n", encoding="utf-8")
+        add = subprocess.run(
+            [sys.executable, str(CONSUMER), "--add-entries", "--wid", "a4",
+             "--owner", "a4", "--texts-file", ans, "--print-keys"],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        c_key = add.stdout.splitlines()[0] if add.stdout.splitlines() else ""
+        assert c_key, f"--add-entries printed no key: {add.stderr}"
+        store = json.loads(Path(c_ins).read_text())
+        assert store["top"][0].get("owner") == "a4", store["top"][0]
+
+        def claim(wid):
+            return _parse_keys(subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", wid],
+                env=env_c2, capture_output=True, text=True, check=True,
+            ).stdout)
+
+        assert c_key in claim("a4"), "owner cannot see its own live consult claim"
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--commit", "--wid", "a4", "--keys", c_key],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        assert c_key not in claim("a4"), (
+            "committed consult row was re-offered to its owner (空转)"
+        )
+        assert c_key not in claim("e0"), (
+            "committed consult row was re-offered to another worker (空转)"
+        )
+
+        # 12b. ... and the same answer is not re-published with its old
+        #      consumed stamp attached (the duplicate was re-addable once the
+        #      row left rpm-insights.json, because only ``top`` was checked).
+        Path(c_ins).write_text(json.dumps({"top": []}), encoding="utf-8")
+        add2 = subprocess.run(
+            [sys.executable, str(CONSUMER), "--add-entries", "--wid", "a4",
+             "--owner", "a4", "--texts-file", ans, "--print-keys"],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        assert not add2.stdout.strip(), (
+            f"a consumed answer was re-added as a fresh claim: {add2.stdout!r}"
+        )
+        assert c_key not in claim("e0"), "re-added consumed row became claimable"
+
+        # 13. Regression (答完即丢, short queue): with fewer claimable rows than
+        #     workers the stride ``(offset + stride * total) % len(items)``
+        #     collapsed -- every worker only ever looked at ``items[offset % n]``
+        #     -- so rows 1..n-1 (e.g. a consult row queued behind a hammer
+        #     answer) were never claimable by anyone.
+        short_ins = os.path.join(tmp, "short-insights.json")
+        Path(short_ins).write_text(json.dumps({"top": [
+            {"tag": "code", "text": f"`scripts/x.sh:{i}` short queue row {i}",
+             "hits": 1, "ts": int(__import__("time").time())}
+            for i in range(3)
+        ]}), encoding="utf-8")
+        # Offsets are 4/5/6 mod 3 = 1/2/0, so the old walk handed a4/a5/e0
+        # rows 1/2/0 only.  The fixed walk advances by 8 % 3 = 2 (mod 3), i.e.
+        # 1,0,2 / 2,1,0 / 0,2,1: each worker's SECOND row is a row the old walk
+        # never offered it, and a row it already claimed proves nothing.
+        for wid, want in (("a4", "short queue row 0"),
+                          ("a5", "short queue row 1"),
+                          ("e0", "short queue row 2")):
+            env_short = dict(
+                env_zero,
+                WHALE_ROOT=tmp,
+                RPM_INSIGHTS_PATH=short_ins,
+                RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", f"short-{wid}.json"),
+                RPM_ADVISORIES_PATH=os.path.join(tmp, "no-advisories.jsonl"),
+                DSH_ANALYZE_WORKERS="6",
+                DSH_EDIT_WORKERS="2",
+                # At most one *new* item per claim: with the fallback walk
+                # every worker can reach every row, which is exactly what must
+                # not hide a collapsed stride (the old walk claims
+                # items[offset % 3] only).  2, not 1: a claim of 1 item is
+                # already the slice size, so it could pass either way.
+                RPM_INSIGHT_MAX="2",
+            )
+            got_short = subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", wid],
+                env=env_short, capture_output=True, text=True, check=True,
+            ).stdout
+            assert want in got_short, (
+                f"{wid} could not claim its slice of a 3-row queue:\n{got_short}"
+            )
     print(
         "PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 "
         "re-dispatch) + write_stats() without explicit queues"

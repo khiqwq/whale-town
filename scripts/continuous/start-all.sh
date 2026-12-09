@@ -24,10 +24,18 @@ export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
+# The file, not an inherited variable, decides: whale_load_env() keeps an
+# inherited non-empty RPM_PAUSED=1 across `rpm-ctl.sh resume` (it only fills
+# empty variables), so this branch re-created the sentinel on every restart
+# even when the operator had explicitly resumed.  A pause is never *cleared*
+# here; only the file is (by rpm-ctl.sh), and an empty/0/false value is not a
+# pause.
 if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
   printf 'paused_at=%s reason=start-all:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+else
+  unset RPM_PAUSED
 fi
 
 if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
