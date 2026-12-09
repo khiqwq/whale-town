@@ -10,7 +10,10 @@ gap with the real classes and the real CLI, no network:
   1. AdvisoryQueue.add() writes a row;
   2. `rpm-consumer.py --wid a0` renders it into the worker's section (KEYS:);
   3. `rpm-consumer.py --commit` marks it consumed, so a second claim is empty;
-  4. a duplicate add() is not queued twice.
+  4. a duplicate add() is not queued twice;
+  5. a committed advisory is one-shot even with RPM_INSIGHT_REUSE_SEC=0;
+  6. write_stats(path) (no explicit queues, the reporter's call shape) writes
+     rpm-stats.json instead of raising NameError on ADVISORIES.
 
 Run: python3 scripts/continuous/test-rpm-wiring.py   (exit 0 = pass)
 """
@@ -50,7 +53,18 @@ def main() -> int:
             RPM_INSIGHT_MAX="4",
         )
         hammer = _load_hammer()
-        adv = hammer.AdvisoryQueue(adv_path)
+        # Paths are read at import time; point every one at the temp dir so the
+        # test never touches (or trusts) the live state/rpm files.
+        for name, value in (
+            ("ADVISORIES_PATH", adv_path),
+            ("RESPONSES_PATH", os.path.join(tmp, "responses.jsonl")),
+            ("STATS_PATH", os.path.join(tmp, "rpm-stats.json")),
+            ("INSIGHTS_PATH", os.path.join(tmp, "insights.json")),
+        ):
+            setattr(hammer, name, value)
+        hammer.ADVISORIES = hammer.AdvisoryQueue(adv_path)
+        hammer.RESPONSES = hammer.ResponseStore(hammer.RESPONSES_PATH)
+        adv = hammer.ADVISORIES
         text = "`crates/mingyue-core/src/engine.rs:42` verb_label 兜底分支缺单测"
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is True
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is False
@@ -105,7 +119,22 @@ def main() -> int:
         keys2 = fresh.splitlines()[0][len("KEYS:"):].strip()
         assert keys2 and "settle" in fresh, f"uncommitted advisory not claimable:\n{fresh}"
         assert keys not in keys2, fresh
-    print("PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 re-dispatch)")
+
+        # 6. Regression (空转 at the stats hop): the hammer's reporter called
+        #    write_stats(path) without responses/advisories, so build_stats_payload
+        #    fell back to ADVISORIES -- bound at *def* time, i.e. before
+        #    AdvisoryQueue existed -> NameError on every tick and rpm-stats.json
+        #    was never written ("stats write failed" in rpm-hammer.log).
+        stats_path = os.path.join(tmp, "rpm-stats.json")
+        hammer.write_stats(stats_path)
+        stats = json.loads(Path(stats_path).read_text())
+        assert stats["advisories_path"] == adv_path, stats["advisories_path"]
+        assert stats["reasoning_effort"] == "none", stats
+        assert stats["advisories_written"] >= 2, stats
+    print(
+        "PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 "
+        "re-dispatch) + write_stats() without explicit queues"
+    )
     return 0
 
 

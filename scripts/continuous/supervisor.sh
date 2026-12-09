@@ -72,21 +72,6 @@ STRAY_REAP="${DSH_STRAY_REAP:-1}"
 RPM_QUARTERS="${RPM_HAMMER_QUARTERS:-16}"
 
 LOGF="$RUNTIME/logs/supervisor.log"
-logf() {
-  local f="$LOGF" tmp
-  if [[ -e "$f" && ! -w "$f" ]]; then
-    chmod u+w "$f" 2>/dev/null || true
-  fi
-  if [[ -e "$f" && ! -w "$f" ]]; then
-    f="$LOGF.alternate"
-    if [[ ! -f "$LOGF.alternate-note" ]]; then
-      echo "$(date -Is) supervisor.log not writable; logging to $f" >>"$f" 2>/dev/null || true
-      : >"$LOGF.alternate-note" 2>/dev/null || true
-    fi
-  fi
-  printf '%s %s\n' "$(date -Is)" "$*" >>"$f" 2>/dev/null || true
-}
-
 # pick a writable log path for a background worker: $log, else $log.alternate
 log_target() {
   local log="$1"
@@ -95,6 +80,25 @@ log_target() {
     printf '%s' "$log"; return 0
   fi
   printf '%s' "$log.alternate"
+}
+
+# logf [--note-file PATH] MSG...: write one timestamped line to log_target(LOGF).
+# The fallback path comes from log_target(), so the two never disagree.  The
+# one-shot "not writable" notice is written to the *alternate* file and the
+# note is created only after it landed; the old order wrote the notice to the
+# unwritable log first and then created the note anyway, so the notice was lost
+# for good.  The optional leading --note-file is used by the startup
+# redirection of stdout/stderr (LOGF is not set yet there).
+logf() {
+  local note="$LOGF.alternate-note" f
+  if [[ "${1:-}" == "--note-file" ]]; then note="$2"; shift 2; fi
+  f=$(log_target "$LOGF")
+  if [[ "$f" != "$LOGF" && ! -f "$note" ]]; then
+    if printf '%s %s\n' "$(date -Is)" "supervisor.log not writable; logging to $f" >>"$f" 2>/dev/null; then
+      : >"$note" 2>/dev/null || true
+    fi
+  fi
+  printf '%s %s\n' "$(date -Is)" "$*" >>"$f" 2>/dev/null || true
 }
 
 log_writable() {

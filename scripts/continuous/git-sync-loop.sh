@@ -161,7 +161,32 @@ while true; do
     commit_dirty_worktrees
     merge_edit_branches
 
+    # Stage scripts/continuous from a snapshot taken while no file changed: the
+    # 4-6 dsh workers edit this tree concurrently, so `git add -A` a second
+    # after a worker saved left the blob *one revision stale* (observed:
+    # "clean" right after a save, and a commit carrying an old copy of the
+    # exact file another agent had just fixed).  Retry until the tree is quiet
+    # across a sample; after the last try use the snapshot as-is so a
+    # continuously busy tree still converges.
+    git_quiet_add() {
+      local tree="scripts/continuous" sample="" same i attempt
+      for attempt in 1 2 3 4 5 6; do
+        sample=$(git ls-files -s -- "$tree" 2>/dev/null; find "$tree" -type f \
+          -printf '%T@ %p\n' 2>/dev/null | sort)
+        git add -A -- "$tree" 2>/dev/null || true
+        same=$(git ls-files -s -- "$tree" 2>/dev/null; find "$tree" -type f \
+          -printf '%T@ %p\n' 2>/dev/null | sort)
+        [[ "$same" == "$sample" ]] && break
+        sleep 0.5
+      done
+      (( attempt > 1 )) && echo "scripts/continuous was being written; staged a consistent snapshot (attempt $attempt)"
+      return 0
+    }
+    git_quiet_add
+    # Other script trees stay a plain add -A: SAFE_PATHS also lists mingyue/
+    # and platforms/, which a top-level `scripts/` add would pull in.
     for p in "${SAFE_PATHS[@]}"; do
+      [[ "$p" == "scripts" ]] && continue
       [[ -e "$p" ]] || continue
       git add -A -- "$p" 2>/dev/null || true
     done
