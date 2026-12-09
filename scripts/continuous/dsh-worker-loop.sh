@@ -67,6 +67,13 @@ SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
 JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
 MAX_RUNS="${DSH_WORKER_MAX_RUNS:-2}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
+# Consecutive claim-less rounds (see the no-claim branch): sleep stays at
+# SLEEP_SEC for the first two, then grows linearly up to this cap.
+EMPTY_BACKOFF_MAX="${DSH_EMPTY_BACKOFF_MAX_SEC:-900}"
+EMPTY_BACKOFF_SEC="${DSH_EMPTY_BACKOFF_SEC:-300}"
+[[ "$EMPTY_BACKOFF_MAX" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_MAX=900
+[[ "$EMPTY_BACKOFF_SEC" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_SEC=300
+EMPTY_ROUNDS=0
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
 [[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=2
@@ -75,10 +82,22 @@ RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 
 # One loop per worker.  The lock fd (9) is inherited by the child dsh, so a
 # second loop started for the same WID cannot slip in while dsh still runs.
-exec 9>"$RUNTIME/workers/dsh-worker-${WID}.lock"
-if ! flock -n 9; then
-  echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
-  exit 0
+# `flock -n 9` was NOT that check: with fd 9 already open (inherited from the
+# parent supervisor) util-linux flock(1) locks the *open file description*
+# this process shares with the holder, so a second copy always "acquired"
+# the lock and exited only on some later failure.  `exec 9>` also opens the
+# file read-write, so lockers that open it read-only (start-all / rpm-ctl
+# probes) are refused instead of seeing the holder.  Use a fresh
+# read-only-of-the-holder description and -E to keep "busy" distinct from
+# "flock missing/failed" (a missing flock must not make the loop exit).
+LOCK_FILE="$RUNTIME/workers/dsh-worker-${WID}.lock"
+exec 9>>"$LOCK_FILE"
+if command -v flock >/dev/null 2>&1; then
+  rc=0; flock -n -E 75 9 || rc=$?
+  if (( rc == 75 )); then
+    echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
+    exit 0
+  fi
 fi
 
 HEARTBEAT="$RUNTIME/workers/dsh-worker-${WID}.beat"
@@ -159,6 +178,13 @@ CONSULT_COUNT="$CONSULT_DIR/.total"
 # expiry and was re-offered to other workers (答完即丢 空转).
 CONSULT_LINES="${DSH_CONSULT_LINES:-1}"
 [[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=1
+# Source files this worker already consulted for a claim (survives respawns,
+# like CONSULT_TRIED).  The excerpt start was random, so after answering NO-WORK
+# for file F at offset 1 the very next consult could land on the *same* F at
+# another function and produce a near-duplicate answer -- a request spent to
+# re-ask a question that was already answered (答完即丢 空转).  A file that did
+# yield a claim is not pinned: a later, different excerpt of it may be new work.
+CONSULT_FILES_DONE="$CONSULT_DIR/$WID.files"
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
@@ -219,7 +245,10 @@ consult_step() {
   # A worker that already answered NO-WORK for a consult at the same offset
   # would get the same excerpt (offset = now/600) and likely the same NO-WORK:
   # rotate past every offset this worker already tried (see the stamp below).
-  local tried="${CONSULT_TRY[wid]:-}"
+  local tried="${CONSULT_TRY[wid]:-}" done_files=" "
+  if [[ -r "$CONSULT_FILES_DONE" ]]; then
+    done_files=" $(tr '\n' ' ' <"$CONSULT_FILES_DONE" 2>/dev/null || true) "
+  fi
   rm -f "$CONSULT_FILE"
   fsnap=$(mktemp)
   _consult_sources >"$fsnap" 2>/dev/null || true
@@ -243,12 +272,23 @@ consult_step() {
     *) i=0 ;;
   esac
   idx=$(( (now / 600 + i) % n + 1 ))
-  local k=0
-  while (( k < n )) && [[ ",${tried}," == *",${idx},"* ]]; do
-    idx=$(( idx % n + 1 ))
-    k=$(( k + 1 ))
+  # First pass: the slot and the next free offsets, but only for files this
+  # worker has not consulted yet (see CONSULT_FILES_DONE).  Second pass: any
+  # file at all, in the old order, when every file has been seen once -- the
+  # tree is finite, so the worker must not go silent forever.
+  local k=0 rel="" pass cand
+  for pass in 1 2; do
+    for k in $(seq 0 $(( n - 1 ))); do
+      cand=$(( (idx - 1 + k) % n + 1 ))
+      rel=$(sed -n "${cand}p" "$fsnap")
+      [[ -n "$rel" ]] || continue
+      if (( pass == 2 )) || [[ "$done_files" != *" $rel "* ]]; then
+        idx=$cand
+        break 2
+      fi
+      rel=""
+    done
   done
-  rel=$(sed -n "${idx}p" "$fsnap")
   rm -f "$fsnap"
   [[ -n "$rel" ]] || return 0
 
@@ -259,8 +299,21 @@ consult_step() {
   local q="${CONSULT_EXCERPT_LINES:-80}"
   [[ "$q" =~ ^[0-9]+$ ]] || q=80
   (( q >= 20 )) || q=20
-  local excerpt="" start lines
-  start=$(( (now + RANDOM) % n + 1 ))
+  # Start the excerpt at a real line boundary.  `start` used to be random over
+  # the whole file, so most consults began mid-item: the model got a fragment
+  # with no signature or fn header and answered NO-WORK, burning the request
+  # and parking the worker.  Candidates are the `fn`/`def`/`struct`/`impl`/
+  # `pub` lines; fall back to the random line when the file has none.
+  local starts=() excerpt="" start lines
+  mapfile -t starts < <(awk -v q="$q" '
+    /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?(async[[:space:]]+)?(unsafe[[:space:]]+)?(fn|def|struct|enum|impl|trait|class|mod|const|static)[[:space:](]|^[[:space:]]*pub[[:space:]]/ {
+      print NR
+    }' "$ROOT/$rel" 2>/dev/null | head -n 400) || true
+  if (( ${#starts[@]} > 0 )); then
+    start=${starts[$(( RANDOM % ${#starts[@]} ))]}
+  else
+    start=$(( (now + RANDOM) % n + 1 ))
+  fi
   for _ in 0 1 2; do
     # `|| true`: awk exits 2 on a vanished file and `set -e` would kill the worker.
     excerpt=$(awk -v s="$start" -v q="$q" '
@@ -294,6 +347,10 @@ consult_step() {
   fi
   # Reserve the request under the counter lock *before* sending: concurrent
   # workers can otherwise all pass the check above and overshoot the cap.
+  # Redirect on `flock` itself, not on the subshell: `) 8>>file` re-opens fd 8
+  # in every command of the subshell, so the lock lived on a description only
+  # the *current* command held and concurrent reservations interleaved
+  # (lost increments => the cap was not a cap).
   local reserved=0
   if (( CONSULT_MAX_TOTAL > 0 )) && command -v flock >/dev/null 2>&1; then
     reserved=$( (
@@ -307,7 +364,7 @@ consult_step() {
       fi
       printf '%s\n' "$(( used + 1 ))" >"$CONSULT_COUNT.tmp.$$" && mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
       echo 1
-    ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || echo 0)
+    ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || echo 0) 8>>"$CONSULT_DIR/.total.lock"
     if [[ "$reserved" != "1" ]]; then
       rm -f "$qf" "$rf"
       echo "$(date -Is) worker $wid consult skipped (global cap $CONSULT_MAX_TOTAL); 0 requests" >>"$LOG"
@@ -322,7 +379,26 @@ consult_step() {
   rm -f "$qf" "$rf"
   if [[ "$code" != "200" ]]; then
     # Never log the request (it carries the key); only the status.
-    echo "$(date -Is) worker $wid consult http=$code; idle" >>"$LOG"
+    # The reservation above counts a *request*, so give it back when no
+    # request reached CodeFlow: a timeout/refused connection (000) or an
+    # upstream 5xx gateway error burned the fleet-wide cap without asking
+    # anything (observed: http=000 timeouts and http=502/521).  4xx still
+    # counts (the request was made and rejected).
+    case "$code" in
+      000|502|503|504|521|522|524)
+        if (( reserved == 1 )) && command -v flock >/dev/null 2>&1; then
+          (
+            flock -w 5 8 || exit 0
+            used=0
+            [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+            [[ "$used" =~ ^[0-9]+$ ]] || used=0
+            (( used > 0 )) && printf '%s\n' "$(( used - 1 ))" >"$CONSULT_COUNT.tmp.$$" && \
+              mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
+          ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || true
+        fi
+        ;;
+    esac
+    echo "$(date -Is) worker $wid consult http=$code; idle (reservation $([[ "$code" =~ ^(000|50[234]|52[124])$ ]] && echo refunded || echo kept))" >>"$LOG"
     rm -f "$rf.out"
     return 0
   fi
@@ -338,9 +414,20 @@ consult_step() {
     keep="${keep:0:600}"
     keep="${keep%,*}"
     printf '%s\n' "$keep" >"$CONSULT_TRIED" 2>/dev/null || true
+    # Remember the file too: the excerpt start is random, so the next consult
+    # could re-ask the same file at another function and only get a near
+    # duplicate of this answer back.
+    printf '%s\n' "$rel" >>"$CONSULT_FILES_DONE" 2>/dev/null || true
     echo "$(date -Is) worker $wid consult empty/NO-WORK for $rel; idle" >>"$LOG"
     return 0
   fi
+  # Every consult is a paid CodeFlow request: keep the raw answer so a
+  # request that does not become a claim (duplicate text) is still auditable
+  # instead of vanishing with the temp file (答完即丢 at the last hop).
+  printf '{"ts":%s,"wid":"%s","file":"%s","start":%s,"content":%s}\n' \
+    "$(date +%s)" "$wid" "$rel" "$start" \
+    "$(printf '%s' "$answer" | jq -Rs . 2>/dev/null || printf '""')" \
+    >>"$CONSULT_DIR/answers.jsonl" 2>/dev/null || true
   # Persist only the first CONSULT_LINES non-empty lines as claimable rows.
   # Only the first line is actually worked (see CONSULT_LINES above), so its
   # key -- published by --print-keys -- is what this run commits.  Leaving
@@ -350,10 +437,21 @@ consult_step() {
   printf '%s\n' "$answer" | grep -v '^[[:space:]]*$' | head -n "$CONSULT_LINES" \
     >"$CONSULT_DIR/$wid.answer"
   local first_key
+  # --owner marks the row one-shot: once this worker commits it, no worker
+  # (the owner included) is ever offered it again (rpm-consumer.py is_workable).
   first_key=$(python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries \
-    --wid "$wid" --tag code --texts-file "$CONSULT_DIR/$wid.answer" --print-keys \
+    --wid "$wid" --owner "$wid" --tag code --texts-file "$CONSULT_DIR/$wid.answer" --print-keys \
     2>>"$LOG" | head -n 1 || true)
   rm -f "$CONSULT_DIR/$wid.answer"
+  if [[ -z "$first_key" ]]; then
+    # --add-entries dedupes by content key and prints nothing for an answer
+    # that is already in the store.  Writing "KEYS:\n## ..." anyway made the
+    # next round claim an EMPTY section, run dsh on it, commit nothing and
+    # sleep: the same answer re-answered forever (答完即丢 空转).  With no
+    # claim, let the no-claim branch back off instead.
+    echo "$(date -Is) worker $wid consult duplicate (no new key for $rel); not queued" >>"$LOG"
+    return 0
+  fi
   # The key is a sha1 of the answer text, not the agent key: safe to export.
   printf 'KEYS:%s\n## 本次工单（CodeFlow 咨询）\n' "$first_key" >"$CONSULT_FILE"
   printf -- '%s\n' "<!-- consult-file rel=$rel -->" >>"$CONSULT_FILE"
@@ -411,41 +509,16 @@ build_task() {
   if [[ -n "$snip" ]]; then
     task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
   fi
-  if [[ -f "$RUNTIME/rpm-insights.json" ]]; then
-    local ins
-    ins=$(timeout 5 python3 - "$RUNTIME/rpm-insights.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-for row in (data.get("top") or [])[:3]:
-    text = " ".join(str(row.get("text") or "").split())[:160]
-    if text:
-        print(f"- [{row.get('tag', 'rpm')}] {text}")
-PY
-)
-    if [[ -n "$ins" ]]; then
-      task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
-    fi
-  fi
-  if [[ -s "$RUNTIME/taskboard.json" ]]; then
-    local pending
-    pending=$(timeout 5 python3 - "$RUNTIME/taskboard.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-rows = data.get("pending") or []
-for row in rows[:3]:
-    title = " ".join(str(row.get("title") or "").split())[:140]
-    if title:
-        print(f"- [{row.get('tag', 'rpm')}] {title}")
-PY
-)
-    if [[ -n "$pending" ]]; then
-      task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
+  # Only *unspent* rows, through the same gate the claim uses
+  # (rpm-consumer.py --export).  Printing the first 3 rows of
+  # rpm-insights.json handed the worker answers it had already worked and
+  # committed as a claim -- the same text came back every run (答完即丢 空转)
+  # while the claimable queue sat unseen.
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    local fresh
+    fresh=$(RPM_EXPORT_WID="$WID" timeout 10 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --export - 2>>"$LOG" || true)
+    if [[ -n "$fresh" ]]; then
+      task+="$fresh"
     fi
   fi
   task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
@@ -475,8 +548,10 @@ while (( runs < MAX_RUNS )); do
   #    hammer paused nothing else fills the insight store, so the worker first
   #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
+  CONSUMER_RC=0
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
     if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      CONSUMER_RC=1
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
     if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
@@ -489,12 +564,47 @@ while (( runs < MAX_RUNS )); do
   fi
   # An empty section (or one without a "## " work block) == nothing to do.
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
+    # A round with no claim must not sleep: consult_step already writes a fresh
+    # grounded claim for the *next* round (rpm-consumer.py --add-entries), so
+    # sleeping here idled the worker for SLEEP_SEC with a claimable row in the
+    # store -- the spin the logs showed as "consult skipped (last Ns ago)".
+    # Retry at once when the consult produced something, else sleep, and back
+    # off only on consecutive empty rounds so a broken source cannot spin.
+    if [[ -s "$CONSULT_FILE" ]] && grep -q '^## ' "$CONSULT_FILE"; then
+      EMPTY_ROUNDS=0
+      echo "$(date -Is) worker $WID consult produced a claim; working it next (no idle)" >>"$LOG"
+      continue
+    fi
+    EMPTY_ROUNDS=$(( EMPTY_ROUNDS + 1 ))
     # Honest label: "insight" implied the RPM pipeline was starved even when
     # the taskboard queue or the global consult cap was the real reason.
-    echo "$(date -Is) worker $WID no claimable work (insights/taskboard/consult); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
-    sleep "$SLEEP_SEC"
+    _why="queue empty (insights/taskboard/consult)"
+    (( CONSUMER_RC )) && _why="consumer error (see log above)"
+    # consult_step logs its own precise reason (interval / park / global cap);
+    # label the round from that line instead of implying the queue was empty.
+    _cskip=$(grep -E "worker $WID consult skipped" "$LOG" 2>/dev/null | tail -n 1 || true)
+    if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
+      _why="no new claim; ${_cskip#*consult }"
+    fi
+    # Back off fast from an empty queue.  An insight claimed by this worker is
+    # held for RPM_DISPATCH_HOLD_SEC (600s) after a NO-WORK, so a fresh claim
+    # cannot appear sooner than that: backing off 60s..600s over ~20 rounds
+    # spent the window idle.  The first backoff is already DSH_EMPTY_BACKOFF_SEC
+    # (300) and doubles up to DSH_EMPTY_BACKOFF_MAX_SEC (900); a claim that
+    # does appear wakes the worker through the consult continue above.
+    _idle=$SLEEP_SEC
+    if (( EMPTY_ROUNDS >= 1 )); then
+      _idle=$EMPTY_BACKOFF_SEC
+      if (( EMPTY_ROUNDS > 1 )); then
+        _idle=$(( EMPTY_BACKOFF_SEC * (1 << (EMPTY_ROUNDS - 1)) ))
+      fi
+      (( _idle > EMPTY_BACKOFF_MAX )) && _idle=$EMPTY_BACKOFF_MAX
+    fi
+    echo "$(date -Is) worker $WID no claimable work ($_why); idle ${_idle}s (no request spent, empty_rounds=$EMPTY_ROUNDS)" >>"$LOG"
+    sleep "$_idle"
     continue
   fi
+  EMPTY_ROUNDS=0
   KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
   FROM_CONSULT=0
   grep -q '^## 本次工单（CodeFlow 咨询）' "$MY_SECTION" && FROM_CONSULT=1
@@ -642,9 +752,17 @@ while (( runs < MAX_RUNS )); do
   # counted as worked (cycles=1) although this run only said NO-WORK -- a
   # re-work of a done answer (答完即丢 空转).  The section is retired below
   # regardless, so it is never handed out again either way.
+  # NO-WORK is read from THIS run's own conclusion only.  The work section
+  # carries the global guard (whale-guard.md) and the work-order text, both of
+  # which contain "NO-WORK"; a bare `grep -q 'NO-WORK' "$RUN_OUT"` (dsh echoes
+  # its prompt) therefore matched every run, even one that landed a key whose
+  # entry line did not literally spell NO-WORK.  That parked the worker for
+  # RPM_DISPATCH_HOLD_SEC (600s) after every productive run -- 空转.
   if (( WORKED_KEYS > 0 )); then
     NO_WORK=0
-  elif [[ -n "$NO_WORK_KEYS" ]] || printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+  elif [[ -n "$NO_WORK_KEYS" ]]; then
+    NO_WORK=1
+  elif printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
     NO_WORK=1
   fi
   # 3) An unproductive run (insight rejected as NO-WORK, or the run failed) leaves
@@ -671,6 +789,12 @@ while (( runs < MAX_RUNS )); do
       echo "$(date -Is) worker $WID consult answered NO-WORK; park ${CONSULT_BACKOFF_SEC}s after $CONSULT_PARKED empty consult(s)" >>"$LOG"
     else
       CONSULT_PARKED=0
+    fi
+    # This worker has now consulted the file behind its claim (or answered
+    # NO-WORK for it), so the next consult should pick a different one.
+    _cfile=$(sed -n 's/^<!-- consult-file rel=\(.*\) -->$/\1/p' "$MY_SECTION" 2>/dev/null | head -n 1 || true)
+    if [[ -n "$_cfile" ]] && ! grep -qxF -- "$_cfile" "$CONSULT_FILES_DONE" 2>/dev/null; then
+      printf '%s\n' "$_cfile" >>"$CONSULT_FILES_DONE" 2>/dev/null || true
     fi
     rm -f "$CONSULT_FILE"
     if [[ "$rc" -ne 124 ]]; then date +%s >"$CONSULT_TS" 2>/dev/null || true; fi

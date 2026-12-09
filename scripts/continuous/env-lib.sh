@@ -153,7 +153,14 @@ whale_load_env() {
   return 0
 }
 
-# Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).
+# Convenience: true when the hammer is paused.
+# The sentinel FILE is the source of truth.  The env var may only *pause*: the
+# `_WHALE_ENV_DEFAULTS`/`_whale_source_env_file` path never overwrites an
+# inherited non-empty RPM_PAUSED, so a launcher started once as
+# `RPM_PAUSED=1 ./start-all.sh` kept RPM_PAUSED=1 in its own environment and
+# re-created `.runtime/RPM_PAUSED` on every supervisor restart after
+# `rpm-ctl.sh resume` deleted it -- the hammer could never be resumed.
+# An empty value ("", "0", "false") therefore means "not paused".
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
   [[ -e "$rt/RPM_PAUSED" ]] && return 0

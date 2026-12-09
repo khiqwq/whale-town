@@ -62,10 +62,17 @@ export DSH_CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
+# The FILE is the source of truth.  A stale inherited RPM_PAUSED=1 (a launcher
+# started once with `RPM_PAUSED=1`) used to be re-materialized on every
+# supervisor start, so `rpm-ctl.sh resume` could never keep the hammer running.
+# An empty/0/false value means "not paused"; a pause is only ever *added* here,
+# never cleared (rpm-ctl.sh resume removes the file).
 if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
   printf 'paused_at=%s reason=supervisor:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+else
+  unset RPM_PAUSED
 fi
 SELF_PID="$$"
 STRAY_REAP="${DSH_STRAY_REAP:-1}"
