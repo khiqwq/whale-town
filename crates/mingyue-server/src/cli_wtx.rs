@@ -36,7 +36,13 @@ pub async fn run_wtx(
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| repo_root.join("credentials"));
 
-    let store = CredentialStore::new(&cred_dir);
+    let store = match CredentialStore::try_new(&cred_dir) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: 凭证目录加载失败: {e}");
+            return 2;
+        }
+    };
     let cred = match store.get(slug) {
         Ok(c) => c,
         Err(e) => {
