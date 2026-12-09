@@ -172,15 +172,32 @@ PERSIST_CONTENT_CAP = max(400, _env_int("RPM_PERSIST_CONTENT_CAP", 4000))
 FOCUS_MAX_LINES = max(5, _env_int("RPM_FOCUS_MAX_LINES", 40))
 UA = os.environ.get("CODEFLOW_UA", "Mozilla/5.0 (compatible; whale-rpm-hammer/3.0)")
 MAX_TOKENS = max(1, _env_int("RPM_MAX_TOKENS", 96))
-# When reasoning_effort is rejected and we fall back to omitting it, the model
-# "thinks" and eats max_tokens; retry once with this larger budget so content
-# can still finish with stop instead of coming back empty/length.
+# A `finish_reason=length` answer was cut off; retry once with this larger
+# budget so content can still finish with `stop` instead of coming back empty.
 FALLBACK_MAX_TOKENS = max(
     MAX_TOKENS, _env_int("RPM_FALLBACK_MAX_TOKENS", MAX_TOKENS * 4)
 )
+
+
+def normalize_reasoning_effort(raw: object) -> str:
+    """Return the only value CodeFlow accepts for non-thinking mode: "none".
+
+    The gateway is strict and not fail-safe (measured 2026-12-09):
+    `"none"` -> reasoning_tokens 0, content ok;
+    omitted / `null` / `"minimal"` / `"low"` -> the model thinks (wasted);
+    `"NONE"` / `"None"` / `"off"` / `"disabled"` / `""` / `" none"` -> HTTP 200
+    with `{"error":{"code":"upstream_error"}}` and no choices (wasted call).
+    So every value -- including an operator override -- maps to "none".
+    """
+    return "none"
+
+
 # DeepSeek-V4 Flash burns reasoning into max_tokens; force none so content can
-# finish with stop.  If the server rejects the field we fall back globally.
-REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
+# finish with stop.  Normalised here (not trusted from the environment) so the
+# hammer is safe even when started by hand without env-lib.sh.
+REASONING_EFFORT = normalize_reasoning_effort(
+    os.environ.get("RPM_REASONING_EFFORT", "none")
+)
 
 # Bounded-run verification knobs.  0 means unlimited.
 MAX_REQUESTS = max(0, _env_int("RPM_MAX_REQUESTS", 0))
@@ -353,6 +370,33 @@ REPO_AREAS = [
     ("scripts/continuous/taskboard.py", "任务板"),
     ("mingyue/dashboard/app/ui/views/fleet.js", "舰队视图"),
     ("mingyue/dashboard/app/ui/shell.js", "前端外壳"),
+    # More in-repo sources: a code answer only becomes a verifiable job when it
+    # names a repo file/line (rpm-consumer.py ingest), so the pool should cover
+    # every area the team actually edits, not just mingyue-core.
+    ("crates/mingyue-core/src/bus.rs", "事件总线"),
+    ("crates/mingyue-core/src/inbox.rs", "收件箱"),
+    ("crates/mingyue-core/src/memory.rs", "记忆库"),
+    ("crates/mingyue-core/src/accounts.rs", "账号与考试"),
+    ("crates/mingyue-core/src/possess.rs", "夺舍会话"),
+    ("crates/mingyue-core/src/util.rs", "工具函数"),
+    ("crates/mingyue-core/src/mock_game.rs", "演示沙盒"),
+    ("crates/mingyue-server/src/lib.rs", "服务端库"),
+    ("crates/mingyue-server/src/embedded.rs", "前端内嵌"),
+    ("crates/wt-protocol/src/client.rs", "连接池客户端"),
+    ("crates/wt-wo/src/guards.rs", "安全守卫"),
+    ("crates/wt-wo/src/ast.rs", "AST 断言"),
+    ("crates/wt-qbank/src/lib.rs", "题库入口"),
+    ("scripts/continuous/env-lib.sh", "环境装载"),
+    ("scripts/continuous/git-sync-loop.sh", "自动同步"),
+    ("scripts/continuous/rpm-ctl.sh", "RPM 控制"),
+    ("scripts/continuous/git-env.sh", "git 环境"),
+    ("scripts/continuous/tailscale-keepalive.sh", "网络保活"),
+    ("scripts/continuous/start-all.sh", "一键启动"),
+    ("scripts/continuous/stop-all.sh", "一键停止"),
+    ("mingyue/mcp_stdio.py", "MCP stdio 桥"),
+    ("mingyue/mcp_cli.py", "MCP CLI 桥"),
+    ("magpie-agent-mingyue/mingyue.agent.js", "Magpie 代理"),
+    ("start.sh", "Linux 启动脚本"),
 ]
 
 # Each angle names a different kind of concrete improvement, so the variants
@@ -627,8 +671,6 @@ _conns: set[http.client.HTTPConnection] = set()
 _write_lock = threading.Lock()
 _log_lock = threading.Lock()
 _last_log_at = 0.0
-_reasoning_lock = threading.Lock()
-_reasoning_enabled = bool(REASONING_EFFORT)
 _prompt_counter = itertools.count()
 _slot_lock = threading.Lock()
 _next_slot = time.monotonic()
@@ -658,17 +700,6 @@ def parse_base_url(url: str) -> Endpoint:
     if parsed.query:
         request_path += "?" + parsed.query
     return Endpoint(parsed.scheme, parsed.hostname, parsed.port, request_path)
-
-
-def reasoning_enabled() -> bool:
-    with _reasoning_lock:
-        return _reasoning_enabled
-
-
-def disable_reasoning() -> None:
-    global _reasoning_enabled
-    with _reasoning_lock:
-        _reasoning_enabled = False
 
 
 def is_paused() -> bool:
@@ -710,9 +741,7 @@ def dry_run_payloads(pool: list[dict], limit: int = 3) -> list[dict]:
                 "prompt_id": prompt_id_for(item["tag"], item["prompt"]),
                 "tag": item["tag"],
                 "prompt": item["prompt"],
-                "payload": build_payload(
-                    item["prompt"], include_reasoning=reasoning_enabled()
-                ),
+                "payload": build_payload(item["prompt"]),
             }
         )
     return rows
@@ -723,10 +752,18 @@ def dry_run_payloads(pool: list[dict], limit: int = 3) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def build_payload(
-    prompt: str, include_reasoning: bool = True, max_tokens: int | None = None
-) -> dict:
-    payload = {
+def build_payload(prompt: str, max_tokens: int | None = None) -> dict:
+    """The one place a request body is built.
+
+    `reasoning_effort` is ALWAYS present and ALWAYS exactly "none" (the
+    normalised [`REASONING_EFFORT`]).  Measured against CodeFlow
+    DeepSeek-V4.1-Flash: an omitted field, `null`, or low/medium/high makes the
+    model think first (reasoning_tokens > 0, the whole max_tokens budget can
+    go to hidden reasoning, empty `length` answer), while "NONE"/"off"/" none"
+    come back as `{"error":{"code":"upstream_error"}}` -- a wasted request.
+    There is deliberately no "omit the field" mode.
+    """
+    return {
         "model": MODEL,
         "messages": [
             {
@@ -737,10 +774,8 @@ def build_payload(
         ],
         "max_tokens": max(1, int(max_tokens or MAX_TOKENS)),
         "temperature": 0.2,
+        "reasoning_effort": REASONING_EFFORT,
     }
-    if include_reasoning and REASONING_EFFORT:
-        payload["reasoning_effort"] = REASONING_EFFORT
-    return payload
 
 
 _STRIP_PUNCT = "".join(
@@ -1620,9 +1655,7 @@ def build_stats_payload(
         "mode": "useful-play-iterate",
         "paused": is_paused(),
         "dedupe_mode": DEDUPE_MODE,
-        "reasoning_effort": (
-            REASONING_EFFORT if reasoning_enabled() else "omitted"
-        ),
+        "reasoning_effort": REASONING_EFFORT,
         "max_tokens": MAX_TOKENS,
         "fallback_max_tokens": FALLBACK_MAX_TOKENS,
         "finish_reason": snap["finish_reason"],
@@ -2071,11 +2104,8 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
     every persisted answer has a consumer.
     """
     prompt_id = prompt_id_for(tag, prompt)
-    include_reasoning = reasoning_enabled()
     max_tokens = MAX_TOKENS
-    body = json.dumps(
-        build_payload(prompt, include_reasoning, max_tokens)
-    ).encode()
+    body = json.dumps(build_payload(prompt, max_tokens)).encode()
     headers = {
         "Authorization": "Bearer " + KEY,
         "Content-Type": "application/json",
@@ -2088,16 +2118,14 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
     transport_retried = False
     http_retried = False
     reasoning_retried = False
-    # Fallback path = reasoning_effort omitted (server rejected it).  After a
-    # usable answer was already delivered on this logical request, any extra
-    # attempt only exists to salvage content -> only a LARGER budget helps.
+    # After a usable answer was already delivered on this logical request, an
+    # extra attempt only exists to salvage content -> only a LARGER budget
+    # (finish_reason=length) helps, and it must not re-ask on 429/5xx.
     fallback_salvage = False
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if stop.is_set():
             return
-        if not include_reasoning:
-            STATS.record_fallback("attempt")
         STATS.record_attempt()
         try:
             status, response_headers, data, will_close = exchange(
@@ -2154,8 +2182,6 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                 INSIGHTS.add(
                     tag, prompt, parsed["text"], parsed["finish_reason"]
                 )
-                if not include_reasoning:
-                    STATS.record_fallback("usable")
                 if DEDUPE_MODE == "off":
                     # Only reachable with RPM_ALLOW_DISCARD=1.
                     STATS.record_response_outcome("finish")
@@ -2185,40 +2211,33 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                     STATS.record_advisory(ok)
                 return
 
-            # Empty content.  When reasoning_effort was omitted the model
-            # "thinks" into max_tokens and returns finish_reason=length with
-            # nothing; retry once with a bigger budget before giving up.
+            # Empty content with finish_reason=length: the answer was cut
+            # off.  Retry once with a bigger budget (reasoning_effort stays
+            # exactly "none" -- the field is never omitted).
             if (
-                not include_reasoning
-                and parsed["finish_reason"] == "length"
+                parsed["finish_reason"] == "length"
                 and max_tokens < FALLBACK_MAX_TOKENS
                 and not stop.is_set()
             ):
                 max_tokens = FALLBACK_MAX_TOKENS
-                body = json.dumps(
-                    build_payload(prompt, False, max_tokens)
-                ).encode()
+                body = json.dumps(build_payload(prompt, max_tokens)).encode()
                 STATS.record_retry()
                 fallback_salvage = True
                 continue
             STATS.record_empty(parsed["finish_reason"])
-            if not include_reasoning:
-                STATS.record_fallback("empty")
             STATS.record_response_outcome("empty")
             return
 
         if status in (400, 422) and b"reasoning" in data.lower():
+            # The endpoint rejected `reasoning_effort`.  Omitting the field is
+            # NOT a fix (an omitted effort makes CodeFlow think and burns
+            # max_tokens), so the value stays "none" and only the budget grows
+            # for one retry; a second rejection is a hard error.
             if not reasoning_retried and not stop.is_set():
                 reasoning_retried = True
-                disable_reasoning()
-                include_reasoning = False
-                # Retry the SAME request, not the empty/rejected fallback shape:
-                # the effort value stays "none" and only the budget grows.
                 max_tokens = FALLBACK_MAX_TOKENS
                 STATS.record_retry()
-                body = json.dumps(
-                    build_payload(prompt, True, max_tokens)
-                ).encode()
+                body = json.dumps(build_payload(prompt, max_tokens)).encode()
                 continue
 
         STATS.record_error(
@@ -2482,16 +2501,17 @@ def selftest() -> int:
     global JOBS_PATH, _prompt_scan_at
     try:
         # Payload building.
-        payload = build_payload("hello", include_reasoning=True)
+        payload = build_payload("hello")
         assert payload["model"] == MODEL
         assert payload["max_tokens"] == MAX_TOKENS
         assert payload["messages"][-1]["content"] == "hello"
-        if REASONING_EFFORT:
-            assert payload["reasoning_effort"] == REASONING_EFFORT
-        else:
-            assert "reasoning_effort" not in payload
-        no_reasoning = build_payload("hello", include_reasoning=False)
-        assert "reasoning_effort" not in no_reasoning
+        # Always exactly "none": omitted/null/low make the model think,
+        # "NONE"/"off"/" none" are rejected with upstream_error.
+        assert payload["reasoning_effort"] == "none", payload
+        for raw in ("none", "NONE", "None", "off", "disabled", "", " none",
+                    "low", "high", "minimal", None):
+            assert normalize_reasoning_effort(raw) == "none", raw
+        assert REASONING_EFFORT == "none"
         print("PASS payload building")
 
         # Response parsing / normalization.
@@ -3012,12 +3032,14 @@ def selftest() -> int:
         # reasoning_effort="none".  Any other value (or an omitted field) lets
         # DeepSeek-V4 Flash spend the whole max_tokens budget on hidden
         # reasoning, returning empty content with finish_reason=length.
-        wire = build_payload("hello", include_reasoning=reasoning_enabled())
-        if reasoning_enabled():
-            assert wire.get("reasoning_effort") == "none", wire
-        assert build_payload("hello", include_reasoning=False).get(
-            "reasoning_effort"
-        ) is None
+        wire = build_payload("hello")
+        assert wire.get("reasoning_effort") == "none", wire
+        assert build_payload("hello", FALLBACK_MAX_TOKENS)["reasoning_effort"] == "none"
+        # There is no "omit the field" mode left anywhere: every payload
+        # builder branch carries it.
+        for extra in (None, 1, MAX_TOKENS, FALLBACK_MAX_TOKENS):
+            p = build_payload("hello", extra)
+            assert p.get("reasoning_effort") == "none", p
         print("PASS reasoning_effort=none guard")
 
         # Sanity clamps.
