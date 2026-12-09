@@ -47,6 +47,11 @@ pub enum CredError {
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AccountCred {
     pub slug: String,
+    /// Write-only on the wire: `Debug` already redacts it, but `Serialize`
+    /// used to emit the plaintext, so any `to_value`/`to_string` of an
+    /// `AccountCred` (directly or nested) leaked the token. Deserialize keeps
+    /// reading it, so loading `credentials/<slug>.json` is unchanged.
+    #[serde(skip_serializing)]
     pub permanent_token: String,
     #[serde(default)]
     pub resident_id: Option<String>,
@@ -425,6 +430,35 @@ mod tests {
         let dbg_str = format!("{acc:?}");
         assert!(dbg_str.contains("nested_secret"), "{dbg_str}");
         assert!(!dbg_str.contains("wt_extra_secret_value"), "{dbg_str}");
+    }
+
+    #[test]
+    fn test_serialize_never_emits_permanent_token() {
+        // `extra` is `#[serde(flatten)]`, so serializing the struct writes
+        // unknown keys back verbatim; the token must not ride along.
+        let mut extra = HashMap::new();
+        extra.insert("nested_secret".to_string(), Value::String("wt_extra".into()));
+        let acc = AccountCred {
+            slug: "mfarm".into(),
+            permanent_token: "wt_secret_token_do_not_leak_123456".into(),
+            resident_id: Some("res_aa00000001".into()),
+            nickname: None,
+            assigned_town: None,
+            base_url: None,
+            created_at: None,
+            extra,
+        };
+        let json = serde_json::to_string(&acc).expect("serialize");
+        assert!(!json.contains("wt_secret_token"), "{json}");
+        assert!(!json.contains("permanent_token"), "{json}");
+        assert!(json.contains("mfarm"), "{json}");
+        // Round-trip still reads the token back from disk.
+        let back: AccountCred = serde_json::from_str(
+            r#"{"slug":"m","permanent_token":"tok_roundtrip","extra_key":1}"#,
+        )
+        .expect("deserialize");
+        assert_eq!(back.permanent_token, "tok_roundtrip");
+        assert!(back.extra.contains_key("extra_key"));
     }
 
     #[test]
