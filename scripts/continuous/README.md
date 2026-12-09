@@ -20,6 +20,16 @@ Durable sources live here; deploy atomically with `bash scripts/continuous/sync-
 - `DSH_RUN_TIMEOUT_SEC` (900)
 - `DSH_ANALYZE_WORKERS` (6), `DSH_EDIT_WORKERS` (2)
 - `RPM_HAMMER_CONCURRENCY` (220), `RPM_TARGET` (5000), `RPM_MAX_TOKENS` (96), `RPM_REASONING_EFFORT` (none)
+- `RPM_POOL_WINDOWS` (48) — distinct excerpt windows per repo file; the prompt pool
+  grows to ~1.8k grounded questions so a 100k RPM target keeps producing new answers.
+- `RPM_MINGYUE_FOCUS_MAX` (6), `RPM_MINGYUE_FOCUS_PER_POST` (4), `RPM_MINGYUE_FOCUS_SEC` (900)
+  — CodeFlow→game bridge (see below); `RPM_MINGYUE_FOCUS_OFF=1` disables it.
+- `DSH_WORKER_MAX_RUNS` (1000) — a loop is long-lived; exiting every few runs only
+  re-pays the (uncached) prompt read.
+- `DSH_NOOP_BACKOFF_SEC` (20) — pause after a no-work/released run (a settled run
+  continues immediately).
+- `DSH_RUNS_IDLE_EXIT` (supervisor exports 1) — a worker that finds nothing exits
+  instead of sleeping in place; the supervisor re-spawns it when work exists.
 
 ## CodeFlow inputs
 
@@ -34,6 +44,7 @@ bash -n scripts/continuous/*.sh
 python3 -m py_compile scripts/continuous/write-status.py
 scripts/continuous/tailscale-keepalive.sh --once   # read-only: no up/serve/restart
 python3 scripts/continuous/write-status.py         # valid JSON + new fields
+python3 scripts/continuous/test-loop-wiring.py     # gate/content-check/consumer/guards
 ```
 
 Deadline: through **2026-12-13 Asia/Tokyo**. Target: ~5000 RPM via CodeFlow
@@ -114,3 +125,44 @@ cargo test -p mingyue-core --offline --test core_unit_suite   # reasoning_effort
 
 Deadline: through **2026-12-13 Asia/Tokyo**. Target: `RPM_TARGET` (100000)
 via CodeFlow `deepseek-ai/DeepSeek-V4.1-Flash`.
+
+## Workflow: where each CodeFlow answer goes (we1)
+
+```
+                    ┌────────────── dsh workers (verify, bounded) ──► jobs.jsonl verdicts
+rpm-hammer ─persist─┤
+  (reasoning=none)  ├────────────── focus files  ──► dsh task snippets
+                    ├────────────── playbook.md   ──► every mingyue lane prompt (tools::playbook_block)
+                    └────────────── focus pointer ──► state/mingyue/comms.jsonl (kind=focus, ids=[...])
+                                                        │
+                            mingyue lanes (system_prompt_for → tools::fresh_focus_pointers)
+                                                        │  used an id? set_lane_focus(focus_ids=[...])
+                                                        ▼
+                                    state/mingyue/rpm/focus/<day>.txt  (mark_focus_done)
+                                                        │
+                                    hammer skips posted/done/rejected ids (never re-posts)
+```
+
+* **No answer is thrown away by the gate.** `worker_should_start` takes one
+  shared `--peek` per supervisor cycle and also opens when the day's focus
+  file or the playbook is newer than `.runtime/rpm/consumed.json`.  The old
+  per-worker peek closed the gate whenever a job was in flight, so nobody was
+  left to commit it (job in flight → gate closed → in flight …).
+* **A verdict must be about the job.** `content_seen` in `dsh-worker-loop.sh`
+  releases (does not settle) a verdict that never quotes an anchor path or a
+  fragment of the job's answer — e.g. `no-work: nothing to review` after a
+  credential error.
+* **Credentials self-repair.** `env-lib.sh` exports a missing
+  `CODEFLOW_API_KEY` from `.runtime/env` (existing env values win; never
+  logged).  The supervisor's credential check is a real key test now, not a
+  grep for the string `CODEFLOW_API_KEY` in a profile file.  Without a key the
+  hammer idles (0 requests, no spin) instead of exiting.
+* **Performance findings are claimable.** `rpm-consumer.py` accepts a
+  game-lane answer that names a concrete HTTP call/endpoint (`/api/...`,
+  `GET /...`); they used to be dropped as `no-evidence`, so most advice never
+  reached a worker.
+* **The deployed code can't go stale.** `sync-runtime.sh` / `start-all.sh`
+  refuse to run from `/.runtime/worktrees/...` (that split `.runtime/` from the
+  live tree), and the supervisor `exec`s itself when the live `.runtime`
+  copies change (fingerprint), so old worker code is never pinned.
+* `RPM_PAUSED=1` keeps the hammer at 0 requests; everything above still runs.

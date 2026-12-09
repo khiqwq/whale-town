@@ -178,8 +178,51 @@ whale_load_env() {
   PATH="$out"
   export PATH
 
+  # --- credential repair ----------------------------------------------------
+  # `.runtime/env` (the operator's local key file) names several keys, and a
+  # loop started without it in its environment dies with MISSING_CREDENTIAL on
+  # every dsh run / hammer request.  The file is read here (never printed) and
+  # only *exports* keys that are absent from the environment; the first
+  # non-empty one wins as CODEFLOW_API_KEY, so a caller that exports the key
+  # itself always keeps its own value.
+  _whale_repair_credentials "$RUNTIME"
+
   (( _had_u )) && set -u
   return 0
+}
+
+# Export credentials from the env file for whichever consumer needs them.
+# Usage: _whale_repair_credentials <runtime dir>
+_whale_repair_credentials() {
+  local rt="$1" line key val first=""
+  local file="$rt/env"
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    case "$line" in ''|'#'*) continue ;; export\ *) line="${line#export }" ;; esac
+    key="${line%%=*}"
+    case "$key" in CODEFLOW_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|CODEFLOW_BASE_URL|CODEFLOW_MODEL) ;; *) continue ;; esac
+    val="${line#*=}"
+    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
+    case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
+    [[ -n "$val" ]] || continue
+    if [[ -z "${!key:-}" ]]; then printf -v "$key" '%s' "$val"; export "$key"; fi
+    [[ -z "$first" ]] && first="$val"
+  done <"$file"
+  if [[ -z "${CODEFLOW_API_KEY:-}" && -n "$first" ]]; then
+    CODEFLOW_API_KEY="$first"; export CODEFLOW_API_KEY
+  fi
+  if [[ -z "${CODEFLOW_BASE_URL:-}" ]]; then CODEFLOW_BASE_URL="https://codeflow.sh/v1"; export CODEFLOW_BASE_URL; fi
+  if [[ -z "${CODEFLOW_MODEL:-}" ]]; then CODEFLOW_MODEL="deepseek-ai/DeepSeek-V4.1-Flash"; export CODEFLOW_MODEL; fi
+  return 0
+}
+
+# True when a CodeFlow key is available (env, then the env file, never printed).
+whale_has_credential() {
+  [[ -n "${CODEFLOW_API_KEY:-}" ]] && return 0
+  local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
+  [[ -r "$rt/env" ]] || return 1
+  grep -qE '^(export )?(CODEFLOW|OPENAI|DEEPSEEK)_API_KEY=[^[:space:]]' "$rt/env" 2>/dev/null
 }
 
 # Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).

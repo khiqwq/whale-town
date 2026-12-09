@@ -353,6 +353,11 @@ out = {
     'credentials': creds,
 }
 
+# A fresh runtime (first start, relocated WHALE_ROOT) must not crash status.
+try:
+    R.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 tmp = R / f'.status.json.tmp.{os.getpid()}'
 try:
     tmp.write_text(json.dumps(out, ensure_ascii=False) + '\n')

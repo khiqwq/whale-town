@@ -173,6 +173,59 @@ kill_tree() {
   return 0
 }
 
+# ---- deploy change detection -----------------------------------------------
+# start-all.sh writes $RUNTIME/workers/deploy.fingerprint after syncing; the
+# files below are the ones that change supervisor/worker behaviour.  Keep this
+# list and order identical to sync-runtime.sh and start-all.sh.
+DEPLOY_FILES=(
+  env-lib.sh
+  dsh-worker-loop.sh
+  supervisor.sh
+  rpm-hammer.py
+  rpm-consumer.py
+  write-status.py
+  taskboard.py
+  git-sync-loop.sh
+)
+DEPLOY_FP_FILE="$RUNTIME/workers/deploy.fingerprint"
+
+# Fingerprint of the LIVE $RUNTIME copies; prints nothing on any doubt.
+deploy_fingerprint() {
+  command -v sha256sum >/dev/null 2>&1 || return 1
+  local f fp
+  for f in "${DEPLOY_FILES[@]}"; do
+    [[ -f "$RUNTIME/$f" && -r "$RUNTIME/$f" ]] || return 1
+  done
+  fp=$( (cd "$RUNTIME" && sha256sum "${DEPLOY_FILES[@]}") 2>/dev/null | sha256sum 2>/dev/null | cut -c1-16 ) || return 1
+  [[ "$fp" =~ ^[0-9a-f]{16}$ ]] || return 1
+  printf '%s' "$fp"
+}
+
+# True only when the fingerprint file exists, is readable and differs from the
+# live copies.  Any doubt (missing file, no sha256sum, unreadable copy) is
+# "unchanged" so the loop can never be broken by this check.
+deploy_changed() {
+  [[ -f "$DEPLOY_FP_FILE" && -r "$DEPLOY_FP_FILE" ]] || return 1
+  local want got
+  want=$(head -n 1 "$DEPLOY_FP_FILE" 2>/dev/null | awk '{print $1}' || true)
+  [[ "$want" =~ ^[0-9a-f]{16}$ ]] || return 1
+  got=$(deploy_fingerprint) || return 1
+  [[ -n "$got" && "$got" != "$want" ]]
+}
+
+# Stop only the dsh worker loops this supervisor owns (their pid files) and
+# their dsh children.  Never touches mingyue, the hammer or git-sync.
+stop_dsh_worker_loops() {
+  local f pid
+  for f in "$RUNTIME"/workers/dsh-analyze-*.pid "$RUNTIME"/workers/dsh-edit-*.pid; do
+    [[ -f "$f" ]] || continue
+    pid=$(cat "$f" 2>/dev/null || true)
+    if [[ "$pid" =~ ^[0-9]+$ ]]; then kill_tree "$pid"; fi
+    rm -f "$f" 2>/dev/null || true
+  done
+  return 0
+}
+
 script_path() {
   local name="$1"
   # Prefer the durable tree so a stale .runtime copy can never pin old code.
@@ -466,12 +519,12 @@ ensure_rpm_hammer() {
 # with spin.  Detect it once per cycle and pause spawning until it is fixed.
 DSH_CRED_MISSING_LOGGED=0
 dsh_credential_ok() {
-  [[ -n "${CODEFLOW_API_KEY:-}${OPENAI_API_KEY:-}" ]] && return 0
-  local home="${DSH_HOME:-$HOME/.dsh}"
-  if command -v grep >/dev/null 2>&1 && grep -rls "CODEFLOW_API_KEY" "$home/storages" "$home/profiles" 2>/dev/null | grep -q .; then
-    return 0
-  fi
-  return 1
+  # env-lib.sh repairs CODEFLOW_API_KEY from $RUNTIME/env at source time, so
+  # the old "grep for the string CODEFLOW_API_KEY anywhere under ~/.dsh"
+  # fallback (which matched the apiKeyEnv name in a profile yml, not a key)
+  # is gone: it hid a missing key and every dsh run died with
+  # MISSING_CREDENTIAL while the gate kept workers idle.
+  whale_has_credential
 }
 
 # ---------------------------------------------------------------------------
@@ -480,10 +533,22 @@ dsh_credential_ok() {
 # A dsh run costs one model turn and ~20k prompt tokens.  Spawning it when the
 # insight queue is empty only produces "答完即丢" spin (and 空转 when the model
 # answers something that was already settled).  Before starting any worker the
-# supervisor asks rpm-consumer.py --peek whether *this* worker could claim work
-# right now, and skips the start otherwise.  A worker whose pid exists is busy
-# or sleeping on its own, so it is never gated.
+# supervisor asks rpm-consumer.py --peek (once per cycle, shared by the whole
+# fleet) whether any worker could claim work right now, and skips the start
+# otherwise.  A worker whose pid exists is busy or sleeping on its own, so it
+# is never gated.
 DSH_GATE_LOGGED=""
+DSH_GATE_LAST_PROBE=0
+DSH_GATE_LAST_OK=0
+# Readiness is the union of every consumer, so the gate never mistakes "no
+# claimable job" for "nothing to do":
+#   * claimable jobs  (rpm-consumer.py --peek)
+#   * fresh unread focus (state/mingyue/rpm/focus/<day>.txt newer than the
+#     consumer's commit mark .runtime/rpm/consumed.json)
+#   * fresh playbook  (state/mingyue/playbook.md newer than the mark)
+# A stuck claim / ingested-but-unconsumed answer therefore keeps workers alive
+# to settle it, instead of deadlocking "job in flight -> gate closed -> nobody
+# commits -> job in flight".
 worker_should_start() {
   local wid="$1" pidfile="$RUNTIME/workers/$2.pid" consumer pid out rc
   [[ "${DSH_GATE:-1}" == "1" ]] || return 0
@@ -496,31 +561,57 @@ worker_should_start() {
     # a duplicate was spawned (and exited on the lock) every cycle.
     if pid_matches "$pid" "dsh-worker-loop.sh $wid "; then return 1; fi
   fi
-  out=$(timeout 15 env WHALE_ROOT="$ROOT" DSH_ANALYZE_WORKERS="$N_ANALYZE" \
-    DSH_EDIT_WORKERS="$N_EDIT" python3 "$consumer" --peek --wid "$wid" --json 2>/dev/null) || rc=$?
-  rc=${rc:-0}
-  if (( rc != 0 )) || [[ -z "$out" ]]; then
-    # Never let a broken peek stall the pipeline: fall back to starting.
-    return 0
+  # One peek per cycle for the whole fleet (it is identical for every worker).
+  if (( DSH_GATE_LAST_PROBE == 0 || $(date +%s) - DSH_GATE_LAST_PROBE > 30 )); then
+    DSH_GATE_LAST_PROBE=$(date +%s)
+    DSH_GATE_LAST_OK=0
+    out=$(timeout 15 env WHALE_ROOT="$ROOT" DSH_ANALYZE_WORKERS="$N_ANALYZE" \
+      DSH_EDIT_WORKERS="$N_EDIT" python3 "$consumer" --peek --wid "$wid" --json 2>/dev/null) || rc=$?
+    rc=${rc:-0}
+    if (( rc == 0 )) && [[ -n "$out" ]]; then
+      local worker_claimable
+      worker_claimable=$(printf '%s' "$out" | grep -o '"worker_claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
+      if [[ -z "$worker_claimable" ]]; then
+        worker_claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
+      fi
+      if (( ${worker_claimable:-0} > 0 )); then DSH_GATE_LAST_OK=1; fi
+    else
+      # Never let a broken peek stall the pipeline: fall back to starting.
+      DSH_GATE_LAST_OK=1
+    fi
+    if (( DSH_GATE_LAST_OK == 0 )) && consumer_inputs_fresh; then DSH_GATE_LAST_OK=1; fi
   fi
-  local worker_claimable
-  # Per-worker claimability, not fleet-wide: with global FIFO claims every
-  # worker can take the next open job, so "claimable>0 && someone is in flight"
-  # must NOT keep a worker idle (that serialised the whole fleet on one job).
-  worker_claimable=$(printf '%s' "$out" | grep -o '"worker_claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
-  if [[ -z "$worker_claimable" ]]; then
-    # Older consumer: fall back to the fleet count.
-    worker_claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
-  fi
-  worker_claimable=${worker_claimable:-0}
-  if (( worker_claimable > 0 )); then
+  if (( DSH_GATE_LAST_OK == 1 )); then
     DSH_GATE_LOGGED=""
     return 0
   fi
   if [[ "$DSH_GATE_LOGGED" != "idle" ]]; then
-    logf "[supervisor] no claimable insight; dsh workers wait (no request spent)"
+    logf "[supervisor] no claimable insight and nothing new to review; dsh workers wait (no request spent)"
     DSH_GATE_LOGGED="idle"
   fi
+  return 1
+}
+
+# True when a consumer input changed after the last committed review and the
+# run that reviews it has not happened yet.  `rpm-consumer.py --commit` writes
+# `workers/<wid>.reviewed` (the input's mtime) even for a no-work verdict, so a
+# reviewed input never re-opens the gate (that would be 空转).
+consumer_inputs_fresh() {
+  local mark="$RUNTIME/rpm/consumed.json" now m mt done_at
+  local focus="$ROOT/state/mingyue/rpm/focus/$(TZ=Asia/Tokyo date +%Y-%m-%d).txt"
+  local playbook="$ROOT/state/mingyue/playbook.md"
+  now=$(date +%s)
+  for m in "$focus" "$playbook"; do
+    [[ -f "$m" ]] || continue
+    if [[ -f "$mark" && ! "$m" -nt "$mark" ]]; then continue; fi
+    # Just written (by the reviewer itself or the hammer tick): wait a little.
+    mt=$(stat -c %Y "$m" 2>/dev/null || echo "$now")
+    (( now - mt > 90 )) || continue
+    done_at=$(cat "$RUNTIME/workers/"*.reviewed 2>/dev/null | sort -n | tail -n 1)
+    if [[ -z "$done_at" ]] || (( mt > done_at )); then
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -590,6 +681,10 @@ ensure_workers() {
     return 0
   fi
   DSH_CRED_MISSING_LOGGED=0
+  # With the gate above, a worker that finds nothing exits instead of sleeping
+  # in place; the supervisor re-spawns it as soon as work exists.  The process
+  # is owned here, so there is no sleep timer left behind to wake up for.
+  export DSH_RUNS_IDLE_EXIT=1
   # we1: wait-for-work gate (DSH_GATE=1).  A dsh run costs a model turn, so a
   # worker is only spawned when rpm-consumer.py --peek says it could claim
   # work right now; a live worker is never gated.  DSH_GATE=0 restores main's
@@ -709,6 +804,27 @@ prune_pidfiles() {
 
 logf "supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY rpm_target=$RPM_TARGET telemetry=$DSH_TELEMETRY_MODE rpm_paused=$(whale_rpm_paused && echo 1 || echo 0) root=$ROOT"
 while true; do
+  # Runtime scripts changed underneath us (start-all.sh re-synced .runtime):
+  # stop our dsh loops and exit 0 so the outer starter respawns this supervisor
+  # with the new code.  Record the new fingerprint first so a non-managed
+  # restart cannot loop on the same change.
+  if deploy_changed; then
+    old_fp=$(head -n 1 "$DEPLOY_FP_FILE" 2>/dev/null | awk '{print $1}' || true)
+    new_fp=$(deploy_fingerprint || true)
+    if [[ "$new_fp" =~ ^[0-9a-f]{16}$ ]]; then
+      if printf '%s\n' "$new_fp" >"$DEPLOY_FP_FILE.tmp.$$" 2>/dev/null; then
+        mv -f "$DEPLOY_FP_FILE.tmp.$$" "$DEPLOY_FP_FILE" 2>/dev/null || rm -f "$DEPLOY_FP_FILE.tmp.$$" 2>/dev/null || true
+      fi
+    fi
+    logf "[supervisor] deployed runtime changed ($old_fp -> ${new_fp:-unknown}); restarting supervisor"
+    stop_dsh_worker_loops || true
+    # Exec in place: same pid, same flock fd (8) and the NEW supervisor.sh.
+    # Exiting here would leave nothing to respawn us when the deploy was not
+    # done through start-all.  The lock fd must be marked close-on-exec
+    # (CLOEXEC), otherwise the new process *inherits* fd 8 and its own
+    # `flock -n` sees the lock as taken -- and exits.
+    exec 8>&-
+  fi
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     python3 "$(script_path write-status.py)" >/dev/null || true
     logf "deadline reached; stopping"

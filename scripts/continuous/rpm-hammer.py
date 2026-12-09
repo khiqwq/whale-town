@@ -73,6 +73,49 @@ TARGET_RPM = max(
 ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
 
 
+def _bootstrap_credentials() -> None:
+    """Fill a missing CodeFlow key from ``<root>/.runtime/env``.
+
+    The supervisor sources env-lib.sh (which repairs this), but a hammer
+    started by hand — or by an older supervisor — had no key and refused to
+    start, so nothing was produced while every other loop kept burning model
+    turns.  Only *absent* values are filled; the file is never logged.
+    """
+    global KEY, BASE, MODEL
+    if KEY:
+        return
+    path = os.path.join(ROOT, ".runtime", "env")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return
+    found: dict[str, str] = {}
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        key, sep, val = line.partition("=")
+        if not sep:
+            continue
+        val = val.strip().strip('"').strip("'")
+        if val:
+            found[key.strip()] = val
+    KEY = (
+        found.get("CODEFLOW_API_KEY")
+        or found.get("OPENAI_API_KEY")
+        or found.get("DEEPSEEK_API_KEY")
+        or ""
+    )
+    os.environ["CODEFLOW_API_KEY"] = KEY
+    if not os.environ.get("CODEFLOW_BASE_URL") and found.get("CODEFLOW_BASE_URL"):
+        BASE = found["CODEFLOW_BASE_URL"].rstrip("/")
+    if not os.environ.get("CODEFLOW_MODEL") and found.get("CODEFLOW_MODEL"):
+        MODEL = found["CODEFLOW_MODEL"]
+
+
 def _path_env(name: str, default: str) -> str:
     """Env path override; an empty value means "use the default".
 
@@ -358,6 +401,8 @@ _builtin_pool: list[dict] | None = None
 # explicitly: "请提供原文").  Ship a bounded excerpt so the answer cites real
 # code.  Excerpts are cached per process and read once, never written back.
 EXCERPT_LINES = max(0, _env_int("RPM_PROMPT_EXCERPT_LINES", 24))
+# Distinct excerpt windows per repo area (0 = only the fixed CODE_ANGLES set).
+POOL_WINDOWS = max(0, _env_int("RPM_POOL_WINDOWS", 48))
 _excerpt_cache: dict[str, str] = {}
 
 
@@ -480,7 +525,43 @@ def build_builtin_pool() -> list[dict]:
         pool.append(
             {"tag": tag, "prompt": template.format(n=number + 1, b=base, c=crop)}
         )
+    # Windowing: each repo area also gets one prompt per *distinct excerpt
+    # offset*, so the pool keeps producing genuinely new, grounded questions
+    # (a fixed 10-angle slice per file saturates: every further answer is a
+    # duplicate and the hammer had nothing left worth asking).
+    for index, (path, area) in enumerate(REPO_AREAS):
+        for start in _excerpt_window_starts(path, index):
+            excerpt = file_excerpt(path, start)
+            if not excerpt:
+                continue
+            angle = CODE_ANGLES[(index + start) % len(CODE_ANGLES)]
+            pool.append(
+                {
+                    "tag": "code",
+                    "prompt": (
+                        f"下面是 {area}（{path}）的片段：\n{excerpt}\n\n"
+                        f"针对「{angle}」，给1条最具体可落地的改进（指出函数/行），1句。"
+                    ),
+                }
+            )
     return pool
+
+
+def _excerpt_window_starts(path: str, seed: int) -> list[int]:
+    """Bounded set of distinct excerpt windows for one repo area."""
+    if EXCERPT_LINES <= 0 or POOL_WINDOWS <= 0:
+        return []
+    try:
+        with open(resolve_repo_path(path), encoding="utf-8", errors="replace") as handle:
+            total = sum(1 for _ in handle)
+    except OSError:
+        return []
+    if total <= EXCERPT_LINES:
+        return []
+    # Windows slide by EXCERPT_LINES so consecutive windows never overlap; the
+    # bounded count keeps a 40k-line file from exploding the pool.
+    starts = [((seed * 7 + i * EXCERPT_LINES) % total) for i in range(POOL_WINDOWS)]
+    return sorted(set(starts))
 
 
 def load_prompt_pool() -> list[dict]:
@@ -490,7 +571,7 @@ def load_prompt_pool() -> list[dict]:
         _builtin_pool = build_builtin_pool()
     raw = os.environ.get("RPM_PROMPT_POOL", "").strip()
     if not raw:
-        return _builtin_pool
+        return dedupe_pool(_builtin_pool)
     items: list[dict] = []
     try:
         if raw.startswith("[") or raw.startswith("{"):
@@ -513,7 +594,20 @@ def load_prompt_pool() -> list[dict]:
     except (OSError, ValueError) as exc:
         log_rare(f"RPM_PROMPT_POOL ignored: {exc}")
         items = []
-    return items or _builtin_pool
+    return dedupe_pool(items or _builtin_pool)
+
+
+def dedupe_pool(pool: list[dict]) -> list[dict]:
+    """Keep one entry per prompt id (overlapping excerpt windows repeat text)."""
+    seen: set[str] = set()
+    out: list[dict] = []
+    for item in pool:
+        pid = prompt_id_for(item["tag"], item["prompt"])
+        if pid in seen:
+            continue
+        seen.add(pid)
+        out.append(item)
+    return out
 
 
 def prompt_id_for(tag: str, prompt: str) -> str:
@@ -1071,6 +1165,9 @@ class InsightStore:
             entry = self.entries.get(full_key)
             if entry is None:
                 self.entries[full_key] = {
+                    # Stable per-content id: the mingyue lanes quote it back
+                    # (focus_ids) so an answer used in-game is marked done.
+                    "id": hashlib.sha1(full_key.encode("utf-8")).hexdigest()[:10],
                     "tag": tag,
                     "prompt": str(prompt)[:PROMPT_CAP],
                     "text": normalized,
@@ -1696,6 +1793,140 @@ def write_playbook(path: str, store: InsightStore | None = None) -> None:
     atomic_write_text(path, "\n".join(lines) + "\n")
 
 
+# ---------------------------------------------------------------------------
+# mingyue focus pointers (the consumer that turns answers into game actions)
+# ---------------------------------------------------------------------------
+# The dsh workers can only verify a handful of answers per run, so at
+# RPM_TARGET=100000 almost every answer has no dsh consumer.  The mingyue brain
+# *is* the user of the answers: one "focus" message per day posts a few bounded
+# new suggestions to every lane prompt (tools::fresh_focus_pointers), and each
+# lane reports which ids it actually used (tools::mark_focus_done).  Posted ids
+# are never posted again; ids the lanes rejected are skipped on later posts.
+MINGYUE_STATE = _path_env("RPM_MINGYUE_STATE", os.path.join(ROOT, "state", "mingyue"))
+MINGYUE_FOCUS_MAX = max(1, _env_int("RPM_MINGYUE_FOCUS_MAX", 6))
+MINGYUE_FOCUS_SEC = max(60.0, _env_float("RPM_MINGYUE_FOCUS_SEC", 900.0))
+MINGYUE_FOCUS_PER_POST = max(1, _env_int("RPM_MINGYUE_FOCUS_PER_POST", 4))
+MINGYUE_FOCUS_TEXT = max(60, _env_int("RPM_MINGYUE_FOCUS_TEXT", 160))
+
+
+def _focus_dir() -> str:
+    return os.path.join(MINGYUE_STATE, "rpm", "focus")
+
+
+def _jst_day() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime(time.time() + 9 * 3600))
+
+
+def _read_jsonl(path: str, limit: int = 20000) -> list[dict]:
+    rows: list[dict] = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+                    if len(rows) >= limit:
+                        break
+    except OSError:
+        pass
+    return rows
+
+
+def _read_text_lines(path: str) -> list[str]:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return [ln.strip() for ln in handle if ln.strip()]
+    except OSError:
+        return []
+
+
+def _atomic_append_lines(path: str, lines: list[str]) -> None:
+    if not lines:
+        return
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with _write_lock:
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write("\n".join(lines) + "\n")
+
+
+def _focus_pointer_text(items: list[dict]) -> str:
+    lines = ["【CodeFlow 今日顾问建议（低可信：先核实再用，不要照抄）】"]
+    for item in items:
+        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        tag = str(item.get("tag") or "rpm")[:16]
+        if len(text) > MINGYUE_FOCUS_TEXT:
+            text = text[: MINGYUE_FOCUS_TEXT - 1].rstrip() + "…"
+        lines.append(f"- [{tag}] {text}")
+    lines.append(
+        "本轮若用上了其中某条，在 set_lane_focus 里带上 focus_ids:[该条 id]；"
+        "核实不成立就不带。没用的条目不要复述。"
+    )
+    return "\n".join(lines)
+
+
+def publish_mingyue_focus(store: InsightStore | None = None) -> None:
+    """Post the day's newest unused answers to the lane prompts (best effort).
+
+    One post per day and per top-up interval, a bounded number of ids, and the
+    day's posted file makes a hammer restart idempotent.
+    """
+    if _env_flag("RPM_MINGYUE_FOCUS_OFF", False):
+        return
+    store = store if store is not None else INSIGHTS
+    day = _jst_day()
+    fdir = _focus_dir()
+    posted_path = os.path.join(fdir, f"{day}.posted")
+    posted = set(_read_text_lines(posted_path))
+    if len(posted) >= MINGYUE_FOCUS_MAX:
+        return
+    last_post = 0.0
+    for row in _read_jsonl(os.path.join(MINGYUE_STATE, "comms.jsonl"), limit=5000):
+        if row.get("kind") == "focus" and row.get("from") == "codeflow":
+            last_post = max(last_post, float(row.get("at") or 0))
+    if last_post and (time.time() - last_post) < MINGYUE_FOCUS_SEC:
+        return
+    done = set(_read_text_lines(os.path.join(fdir, f"{day}.txt")))
+    rejected: set[str] = set()
+    for row in _read_jsonl(os.path.join(fdir, f"{day}.rejected")):
+        rejected.update(str(x) for x in (row.get("ids") or []))
+    snap = store.snapshot(limit=max(1, FOCUS_MAX_LINES - 2))
+    picked: list[dict] = []
+    for item in snap.get("top") or []:
+        fid = str(item.get("id") or "")
+        text = re.sub(r"\s+", " ", str(item.get("text") or "")).strip()
+        if not fid or not text or fid in posted or fid in done or fid in rejected:
+            continue
+        picked.append({"id": fid, "tag": item.get("tag"), "text": text})
+        if len(picked) >= MINGYUE_FOCUS_PER_POST:
+            break
+    if not picked:
+        return
+    ids = [item["id"] for item in picked]
+    row = {
+        "from": "codeflow",
+        "to": "all",
+        "kind": "focus",
+        "text": _focus_pointer_text(picked),
+        "ids": ids,
+        "day": day,
+        "at": int(time.time()),
+    }
+    # Appended to the team message log the running mingyue brain already reads;
+    # the brain hot-reloads it, so no restart is needed.
+    _atomic_append_lines(
+        os.path.join(MINGYUE_STATE, "comms.jsonl"),
+        [json.dumps(row, ensure_ascii=False, separators=(",", ":"))],
+    )
+    _atomic_append_lines(posted_path, ids)
+    log_rare(f"mingyue focus posted ids={','.join(ids)}")
+
+
 def publish_focus(store: InsightStore | None = None) -> None:
     """Write every focus target atomically; one failure never blocks the rest."""
     for path in focus_paths():
@@ -1708,6 +1939,10 @@ def publish_focus(store: InsightStore | None = None) -> None:
             write_playbook(PLAYBOOK_PATH, store)
         except Exception as exc:  # noqa: BLE001 - publishing is best-effort
             log_rare(f"playbook write failed ({PLAYBOOK_PATH}): {exc}")
+    try:
+        publish_mingyue_focus(store)
+    except Exception as exc:  # noqa: BLE001 - publishing is best-effort
+        log_rare(f"mingyue focus write failed: {exc}")
 
 
 def flush_all(
@@ -1977,10 +2212,12 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                 reasoning_retried = True
                 disable_reasoning()
                 include_reasoning = False
+                # Retry the SAME request, not the empty/rejected fallback shape:
+                # the effort value stays "none" and only the budget grows.
                 max_tokens = FALLBACK_MAX_TOKENS
                 STATS.record_retry()
                 body = json.dumps(
-                    build_payload(prompt, False, max_tokens)
+                    build_payload(prompt, True, max_tokens)
                 ).encode()
                 continue
 
@@ -2081,28 +2318,22 @@ def refresh_prompt_state(force: bool = False) -> None:
 def next_prompt() -> dict:
     """Round-robin over the rotating pool; each item carries a stable id.
 
-    Parked questions (settled answers, saturated) are skipped; when every
-    question is parked the least recently used one is picked, so the hammer
-    never stalls (it is paused/deadline-bounded anyway).
+    Parked questions (settled answers, saturated) are skipped.  When every
+    question is parked the caller must idle (``worker()`` sleeps instead of
+    sending): re-asking a parked question can only produce an answer that is
+    immediately discarded as a duplicate/superseded generation — the exact
+    空转 the parked set exists to stop.
     """
     refresh_prompt_state()
     pool = PROMPT_POOL
     size = len(pool)
-    item = None
     for _ in range(size):
         candidate = pool[next(_prompt_counter) % size]
         if not prompt_parked(prompt_id_for(candidate["tag"], candidate["prompt"])):
-            item = candidate
             break
-    if item is None:
-        with _prompt_state_lock:
-            item = min(
-                pool,
-                key=lambda c: _prompt_last_used.get(
-                    prompt_id_for(c["tag"], c["prompt"]), 0.0
-                ),
-            )
-        note_answer(prompt_id_for(item["tag"], item["prompt"]))
+    else:
+        return None
+    item = candidate
     return {
         "tag": item["tag"],
         "prompt": item["prompt"],
@@ -2129,11 +2360,43 @@ def schedule_slot() -> bool:
     return not stop.is_set()
 
 
+def wait_until_askable() -> bool:
+    """Sleep while there is nothing worth asking; True when a slot is due.
+
+    Idling is free (no request, no spin): every parked question would only be
+    re-answered and discarded, and a paused hammer waits at 0 requests.  The
+    worker re-checks every second so an unpause/new prompt is picked up fast.
+    """
+    logged_at = 0.0
+    while not stop.is_set():
+        if is_paused():
+            return wait_while_paused()
+        refresh_prompt_state()
+        if any(not prompt_parked(prompt_id_for(p["tag"], p["prompt"])) for p in PROMPT_POOL):
+            return True
+        now = time.monotonic()
+        if now - logged_at > 60.0:
+            print(
+                "rpm-hammer: every prompt parked (settled/saturated); idle, 0 requests",
+                file=sys.stderr,
+            )
+            logged_at = now
+        if stop.wait(1.0):
+            return False
+    return False
+
+
 def worker(endpoint: Endpoint) -> None:
     while not stop.is_set():
-        # Honour RPM_PAUSED / .runtime/RPM_PAUSED before spending a slot.
-        if not wait_while_paused():
+        # Honour RPM_PAUSED / .runtime/RPM_PAUSED before spending a slot, and
+        # idle (without a request) when every question is parked.
+        if not wait_until_askable():
             break
+        if next_prompt() is None:
+            # Raced with another thread parking the last question: idle
+            # without consuming a request budget slot.
+            stop.wait(1.0)
+            continue
         if not STATS.try_start_request():
             # Another worker owns the final request; it will set stop.
             break
@@ -2145,6 +2408,9 @@ def worker(endpoint: Endpoint) -> None:
             break
         try:
             item = next_prompt()
+            if item is None:
+                # Raced with another thread parking the last question.
+                continue
             perform(endpoint, item["prompt"], item["tag"])
         except Exception as exc:  # noqa: BLE001 - a worker must not die
             STATS.record_error(
@@ -2821,6 +3087,109 @@ def selftest() -> int:
                     _asked.clear()
                     _prompt_last_used.clear()
         print("PASS work-aware prompt rotation")
+
+        # Nothing worth asking -> the worker idles instead of re-asking a
+        # parked question (a re-answer is discarded as duplicate/superseded).
+        with tempfile.TemporaryDirectory(prefix="rpm-parked-") as tmp:
+            saved = JOBS_PATH
+            JOBS_PATH = os.path.join(tmp, "jobs.jsonl")
+            globals()["_prompt_scan_at"] = 0.0
+            with _prompt_state_lock:
+                _prompt_state.clear()
+                _asked.clear()
+            try:
+                with _prompt_state_lock:
+                    for p in PROMPT_POOL:
+                        pid = prompt_id_for(p["tag"], p["prompt"])
+                        _asked.add(pid)
+                        _prompt_state[pid] = (time.time(), {f"j-{pid}"})
+                refresh_prompt_state(force=True)
+                assert next_prompt() is None, "parked pool must not be re-asked"
+            finally:
+                JOBS_PATH = saved
+                globals()["_prompt_scan_at"] = 0.0
+                with _prompt_state_lock:
+                    _prompt_state.clear()
+                    _asked.clear()
+        print("PASS parked pool idles (no re-ask)")
+
+        # Credentials: a missing key is filled from <root>/.runtime/env and the
+        # existing value always wins; nothing is logged.
+        with tempfile.TemporaryDirectory(prefix="rpm-cred-") as tmp:
+            os.makedirs(os.path.join(tmp, ".runtime"), exist_ok=True)
+            with open(os.path.join(tmp, ".runtime", "env"), "w", encoding="utf-8") as fh:
+                fh.write("# local\nCODEFLOW_API_KEY=\nOPENAI_API_KEY=from-file\n")
+            saved = (globals()["ROOT"], globals()["KEY"], os.environ.get("CODEFLOW_API_KEY"))
+            try:
+                globals()["ROOT"] = tmp
+                globals()["KEY"] = ""
+                os.environ.pop("CODEFLOW_API_KEY", None)
+                _bootstrap_credentials()
+                assert KEY == "from-file", "key not bootstrapped"
+                globals()["KEY"] = "caller"
+                _bootstrap_credentials()
+                assert KEY == "caller", "caller key must win"
+            finally:
+                globals()["ROOT"], globals()["KEY"] = saved[0], saved[1]
+                if saved[2] is None:
+                    os.environ.pop("CODEFLOW_API_KEY", None)
+                else:
+                    os.environ["CODEFLOW_API_KEY"] = saved[2]
+        print("PASS credential bootstrap")
+
+        # mingyue focus: bounded, idempotent, never repeats a posted id, and
+        # shaped like the pointer tools::fresh_focus_pointers reads.
+        with tempfile.TemporaryDirectory(prefix="rpm-focus-") as tmp:
+            saved = (globals()["MINGYUE_STATE"], globals()["MINGYUE_FOCUS_SEC"])
+            try:
+                globals()["MINGYUE_STATE"] = tmp
+                globals()["MINGYUE_FOCUS_SEC"] = 60.0
+                fstore = InsightStore()
+                for i in range(8):
+                    fstore.add("lane", "q", f"第{i}条建议：先收主粮再补辅料，避免空跑一趟集市。", "stop")
+                publish_mingyue_focus(fstore)
+                comms = _read_jsonl(os.path.join(tmp, "comms.jsonl"))
+                assert len(comms) == 1, comms
+                row = comms[0]
+                assert row["kind"] == "focus" and row["from"] == "codeflow" and row["to"] == "all"
+                assert row["text"].startswith("【CodeFlow") and len(row["ids"]) == MINGYUE_FOCUS_PER_POST
+                # Idempotent right after a post (interval) ...
+                publish_mingyue_focus(fstore)
+                assert len(_read_jsonl(os.path.join(tmp, "comms.jsonl"))) == 1
+                # ... and never repeats an id even after the interval.
+                globals()["MINGYUE_FOCUS_SEC"] = 0.0
+                publish_mingyue_focus(fstore)
+                rows = _read_jsonl(os.path.join(tmp, "comms.jsonl"))
+                ids = [i for r in rows for i in r["ids"]]
+                assert len(ids) == len(set(ids)), ids
+                # A rejected id is skipped next time.  Keep the day below the
+                # daily cap so a top-up is allowed at all.
+                fdir = _focus_dir()
+                day = row["day"]
+                posted = os.path.join(fdir, f"{day}.posted")
+                kept = [ln for ln in open(posted, encoding="utf-8").read().splitlines()
+                        if ln not in row["ids"]]
+                with open(posted, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(kept) + ("\n" if kept else ""))
+                first = row["ids"][0]
+                with open(os.path.join(fdir, f"{day}.rejected"), "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"ids": [first]}) + "\n")
+                before = len(rows)
+                publish_mingyue_focus(fstore)
+                rows2 = _read_jsonl(os.path.join(tmp, "comms.jsonl"))
+                assert len(rows2) == before + 1, "re-post missing"
+                assert rows2[-1]["ids"], "re-post carried no ids"
+                assert first not in rows2[-1]["ids"], "rejected id re-posted"
+            finally:
+                globals()["MINGYUE_STATE"], globals()["MINGYUE_FOCUS_SEC"] = saved
+        print("PASS mingyue focus pointers")
+
+        # Prompt pool: windowed excerpts keep the pool growing with distinct
+        # ids, and dedupe_pool never emits the same id twice.
+        ids = [prompt_id_for(p["tag"], p["prompt"]) for p in PROMPT_POOL]
+        assert len(ids) == len(set(ids)), "duplicate prompt ids in the pool"
+        assert len(PROMPT_POOL) >= 1000, len(PROMPT_POOL)
+        print("PASS prompt pool uniqueness")
         print("SELFTEST OK")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -2891,8 +3260,9 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    _bootstrap_credentials()
     if not KEY:
-        print("missing CODEFLOW_API_KEY", file=sys.stderr)
+        print("missing CODEFLOW_API_KEY (env, then <root>/.runtime/env)", file=sys.stderr)
         return 2
     try:
         endpoint = parse_base_url(BASE)
