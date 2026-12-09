@@ -232,8 +232,11 @@ whale_has_credential() {
 }
 
 # Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).
+# An explicit .runtime/RPM_RESUME sentinel wins: the pause value lives in the
+# protected .runtime/env, so resuming must be possible without editing it.
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
+  [[ -e "$rt/RPM_RESUME" ]] && return 1
   [[ -e "$rt/RPM_PAUSED" ]] && return 0
   case "${RPM_PAUSED:-}" in
     1|true|TRUE|yes|YES|on|ON) return 0 ;;
