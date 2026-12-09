@@ -138,6 +138,100 @@ def main() -> int:
         assert stats["advisories_path"] == adv_path, stats["advisories_path"]
         assert stats["reasoning_effort"] == "none", stats
         assert stats["advisories_written"] >= 2, stats
+
+        # 7. Regression (空转, short queue): select() walked only
+        #    offset, offset+n, ... and broke at the first index past the end,
+        #    so with one claimable row only a0 got it and a3..e1 idled.  A
+        #    worker's own --add-entries consult lands at index 0 and was
+        #    therefore invisible to a3 -- it re-consulted every round.
+        #    Fresh consumed file: a0 already marked text2 above, and a claim
+        #    itself hides the row from later workers (mark_dispatched).
+        short = dict(
+            env_zero,
+            DSH_ANALYZE_WORKERS="6",
+            DSH_EDIT_WORKERS="8",  # 14 slots -> the one claimable row spans slot 0..1
+        )
+        for wid in ("a0", "a3", "e1"):
+            # One consumed file per worker: a claim hides the row from the
+            # next worker (mark_dispatched) and that is not what this checks.
+            env_w = dict(
+                short, RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", f"short-{wid}.json")
+            )
+            got = subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", wid],
+                env=env_w, capture_output=True, text=True, check=True,
+            ).stdout
+            assert got.splitlines()[0][len("KEYS:"):].strip(), (
+                f"{wid} got an empty section while a claimable row existed:\n{got}"
+            )
+
+        # 8. Regression (工作流断点): taskboard.py stored row["key"] from
+        #    row.get("key") -- advisories rows have no "key" -- so it used its
+        #    16-hex content id while --commit stores the 40-hex consumer sha1;
+        #    a committed row stayed pending for the 7d TTL and was re-injected
+        #    into every prompt.  Build a board from one committed advisory and
+        #    require it to move to ``done``.
+        sys.path.insert(0, str(HERE))
+        import taskboard  # noqa: E402
+
+        # Repro state, built explicitly: one advisory committed by a worker.
+        tb_adv = os.path.join(tmp, "tb-advisories.jsonl")
+        tb_consumed = os.path.join(tmp, "tb-consumed.json")
+        tb_key = taskboard.insight_key(text)
+        Path(tb_adv).write_text(json.dumps({
+            "ts": int(__import__("time").time()), "prompt_id": "p1", "tag": "code",
+            "prompt": "review verb_label", "content": text,
+            "finish_reason": "stop", "usage": {},
+        }) + "\n")
+        Path(tb_consumed).write_text(json.dumps({
+            "version": 1,
+            "entries": {tb_key: {"ts_consumed": int(__import__("time").time()),
+                                 "cycles": 1, "wid": "a0"}},
+        }))
+        taskboard.ADVISORIES = tb_adv
+        taskboard.RESPONSES = os.path.join(tmp, "no-responses.jsonl")
+        taskboard.BOARD = os.path.join(tmp, "taskboard.json")
+        taskboard.CONSUMED = tb_consumed
+        taskboard.MAX_ITEMS = 24
+        assert taskboard.main(["--once", "--json"]) == 0
+        board = json.loads(Path(taskboard.BOARD).read_text())
+        assert tb_key in board["done"], (
+            f"committed advisory is still pending (re-injected every run): {board}"
+        )
+        assert board["pending"] == [], board
+
+        # 9. Regression (答完即丢, long row): the key above was derived from the
+        #    TITLE_MAX-truncated title, while --commit stores the sha1 of the
+        #    *full* text.  Short rows matched by luck; any row over TITLE_MAX
+        #    never did and stayed pending until the TTL.
+        long_text = "`scripts/continuous/rpm-consumer.py:600` select() " + (
+            "evidence paragraph that easily exceeds the title cap. " * 8
+        ).strip()
+        assert len(long_text) > taskboard.TITLE_MAX, len(long_text)
+        long_key = taskboard.insight_key(long_text)
+        assert long_key != taskboard.insight_key(long_text[:taskboard.TITLE_MAX]), (
+            "fixture is not long enough to exercise truncation"
+        )
+        tb_adv2 = os.path.join(tmp, "tb-advisories-long.jsonl")
+        Path(tb_adv2).write_text(json.dumps({
+            "ts": int(__import__("time").time()), "prompt_id": "p2", "tag": "code",
+            "prompt": "review select", "content": long_text,
+            "finish_reason": "stop", "usage": {},
+        }) + "\n")
+        Path(tb_consumed).write_text(json.dumps({
+            "version": 1,
+            "entries": {long_key: {"ts_consumed": int(__import__("time").time()),
+                                   "cycles": 1, "wid": "a0"}},
+        }))
+        taskboard.ADVISORIES = tb_adv2
+        taskboard.BOARD = os.path.join(tmp, "taskboard-long.json")
+        assert taskboard.main(["--once", "--json"]) == 0
+        board2 = json.loads(Path(taskboard.BOARD).read_text())
+        assert long_key in board2["done"], (
+            f"long (>TITLE_MAX) committed row is still pending: key was taken "
+            f"from the truncated title, not the committed full text: {board2}"
+        )
+        assert board2["pending"] == [], board2
     print(
         "PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 "
         "re-dispatch) + write_stats() without explicit queues"
