@@ -67,12 +67,7 @@ impl Default for RoadGraph {
 impl RoadGraph {
     /// Create a road graph for `grid_dim × grid_dim` using ring-based default tolls for unobserved roads.
     pub fn new(grid_dim: u8) -> Self {
-        assert!(grid_dim >= 2, "grid_dim must be >= 2");
-        let mut g = Self {
-            grid_dim,
-            tolls: HashMap::new(),
-            fallback_unobserved_toll: None,
-        };
+        let mut g = Self::empty(grid_dim);
         g.populate_ring_defaults();
         g
     }
@@ -80,12 +75,17 @@ impl RoadGraph {
     /// Create an empty road graph where ONLY explicitly inserted edges are traversable
     /// unless `with_fallback_toll` is configured.
     pub fn empty(grid_dim: u8) -> Self {
-        assert!(grid_dim >= 2, "grid_dim must be >= 2");
+        Self::assert_valid_dim(grid_dim);
         Self {
             grid_dim,
             tolls: HashMap::new(),
             fallback_unobserved_toll: None,
         }
+    }
+
+    /// Shared `grid_dim` precondition for `new` / `empty`.
+    fn assert_valid_dim(grid_dim: u8) {
+        assert!(grid_dim >= 2, "grid_dim must be >= 2");
     }
 
     pub fn with_fallback_toll(mut self, toll: Option<u32>) -> Self {
@@ -391,5 +391,39 @@ mod tests {
             .find_shortest_path(BlockCoord::new(4, 4), BlockCoord::new(8, 8), None)
             .unwrap();
         assert_eq!(r9.total_moves, 8);
+    }
+
+    #[test]
+    fn test_new_equals_empty_plus_ring_defaults() {
+        for dim in [5u8, 7, 9] {
+            let via_new = RoadGraph::new(dim);
+            let raw_empty = RoadGraph::empty(dim);
+            assert_eq!(via_new.grid_dim(), dim);
+            assert_eq!(via_new.fallback_unobserved_toll, None);
+            // `empty` starts with zero edges (new() == empty() + populate_ring_defaults()).
+            assert!(
+                raw_empty.tolls.is_empty(),
+                "empty() must have no edges (dim {dim})"
+            );
+            let mut via_empty = raw_empty;
+            via_empty.populate_ring_defaults();
+            assert_eq!(via_new.tolls, via_empty.tolls, "dim {dim}");
+        }
+        // `empty` stays edge-less: no path until tolls are inserted.
+        assert!(RoadGraph::empty(7)
+            .find_shortest_path(BlockCoord::new(0, 0), BlockCoord::new(6, 6), None)
+            .is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "grid_dim must be >= 2")]
+    fn test_new_rejects_small_grid_dim() {
+        let _ = RoadGraph::new(1);
+    }
+
+    #[test]
+    #[should_panic(expected = "grid_dim must be >= 2")]
+    fn test_empty_rejects_small_grid_dim() {
+        let _ = RoadGraph::empty(0);
     }
 }

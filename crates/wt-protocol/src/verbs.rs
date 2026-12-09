@@ -51,6 +51,13 @@ pub struct OneOfGroup {
 
 impl OneOfGroup {
     fn new(mode: OneOfMode, params: &[&str]) -> Self {
+        // An empty group can never be satisfied: `hit_count` stays 0 in
+        // `build_http_request_with_dim`, so every call to the verb is rejected with
+        // "载荷必须且只能是以下一种：" and an empty group list. Fail fast at declaration time.
+        debug_assert!(
+            !params.is_empty(),
+            "OneOfGroup::new: params must not be empty (unsatisfiable one_of group)"
+        );
         Self {
             mode,
             params: params.iter().map(|s| (*s).to_string()).collect(),
@@ -716,7 +723,10 @@ fn validate_param_value<R: ResidentResolver>(
                     return json!(q.as_str());
                 }
             }
-            errors.push(format!("{where_tag} 必须是 NORMAL/FINE/RARE，收到 {val}"));
+            errors.push(format!(
+                "{where_tag} 必须是 {}，收到 {val}",
+                QualityTier::expected_names()
+            ));
             val.clone()
         }
         ParamType::Resource => {
@@ -2842,7 +2852,7 @@ mod tests {
         assert_eq!(reg.len(), 75);
         let spec = reg.get("custom_ping").unwrap();
         let (method, path, body) =
-            build_http_request(&spec, &json!({"msg": "hello"}), "WO-1", 1, ()).unwrap();
+            build_http_request(&spec, json!({"msg": "hello"}), "WO-1", 1, ()).unwrap();
         assert_eq!(method, Method::POST);
         assert_eq!(path, "/custom/ping");
         assert_eq!(body, json!({"message": "hello"}));
@@ -2854,7 +2864,7 @@ mod tests {
         let eat = reg.get("eat").unwrap();
 
         // Empty args -> defaults to FRUIT, NORMAL, 1
-        let (_, path, b0) = build_http_request(&eat, &json!({}), "WO-1", 1, ()).unwrap();
+        let (_, path, b0) = build_http_request(&eat, json!({}), "WO-1", 1, ()).unwrap();
         assert_eq!(path, "/eat");
         assert_eq!(
             b0,
@@ -2864,7 +2874,7 @@ mod tests {
         // `dish` + `quantity` aliases
         let (_, _, b1) = build_http_request(
             &eat,
-            &json!({"dish": "field_bread", "quality": "FINE", "quantity": 2}),
+            json!({"dish": "field_bread", "quality": "FINE", "quantity": 2}),
             "WO-1",
             1,
             (),
@@ -2877,14 +2887,14 @@ mod tests {
 
         // `goods` and `resource` aliases
         let (_, _, b2) =
-            build_http_request(&eat, &json!({"goods": "APPLE", "qty": 3}), "WO-1", 1, ()).unwrap();
+            build_http_request(&eat, json!({"goods": "APPLE", "qty": 3}), "WO-1", 1, ()).unwrap();
         assert_eq!(
             b2,
             json!({"food_code": "APPLE", "quality_tier": "NORMAL", "quantity": 3})
         );
 
         let (_, _, b3) =
-            build_http_request(&eat, &json!({"resource": "FRUIT"}), "WO-1", 1, ()).unwrap();
+            build_http_request(&eat, json!({"resource": "FRUIT"}), "WO-1", 1, ()).unwrap();
         assert_eq!(
             b3,
             json!({"food_code": "FRUIT", "quality_tier": "NORMAL", "quantity": 1})
@@ -2898,7 +2908,7 @@ mod tests {
 
         // Normal craft auto-generates seed
         let (_, path, body) =
-            build_http_request(&craft, &json!({"recipe": "large_backpack"}), "WO-9", 2, ())
+            build_http_request(&craft, json!({"recipe": "large_backpack"}), "WO-9", 2, ())
                 .unwrap();
         assert_eq!(path, "/craft");
         assert_eq!(
@@ -2909,7 +2919,7 @@ mod tests {
         // Rejects removed `target` field
         let err_tgt = build_http_request(
             &craft,
-            &json!({"recipe": "large_backpack", "target": "A:6,4:0,0"}),
+            json!({"recipe": "large_backpack", "target": "A:6,4:0,0"}),
             "WO-9",
             2,
             (),
@@ -2920,7 +2930,7 @@ mod tests {
         // Gives actionable hint when passing VOYAGE_KIT / WHALE_LURE / GOLDEN_LURE / SALT_MINT
         for item in ["VOYAGE_KIT", "whale_lure", "GOLDEN_LURE", "SALT_MINT"] {
             let err_exp =
-                build_http_request(&craft, &json!({"recipe": item}), "WO-9", 2, ()).unwrap_err();
+                build_http_request(&craft, json!({"recipe": item}), "WO-9", 2, ()).unwrap_err();
             assert!(
                 err_exp.to_string().contains("expedition_craft"),
                 "missing hint for {item}: {err_exp}"
@@ -2935,13 +2945,13 @@ mod tests {
 
         let equip = reg.get("equip").unwrap();
         let (_, _, eq_item) =
-            build_http_request(&equip, &json!({"item": "itm_abcdef12"}), "WO-1", 1, &store)
+            build_http_request(&equip, json!({"item": "itm_abcdef12"}), "WO-1", 1, &store)
                 .unwrap();
         assert_eq!(eq_item, json!({"item_id": "itm_abcdef12"}));
 
         let (_, _, eq_outfit) = build_http_request(
             &equip,
-            &json!({"outfit": "out_abcdef12"}),
+            json!({"outfit": "out_abcdef12"}),
             "WO-1",
             1,
             &store,
@@ -2951,7 +2961,7 @@ mod tests {
 
         // Even passing out_... via `item` auto-maps to `outfit_id`!
         let (_, _, eq_auto) =
-            build_http_request(&equip, &json!({"item": "out_abcdef12"}), "WO-1", 1, &store)
+            build_http_request(&equip, json!({"item": "out_abcdef12"}), "WO-1", 1, &store)
                 .unwrap();
         assert_eq!(eq_auto, json!({"outfit_id": "out_abcdef12"}));
 
@@ -2959,7 +2969,7 @@ mod tests {
         let transfer = reg.get("transfer").unwrap();
         let (_, _, tr_out) = build_http_request(
             &transfer,
-            &json!({"to": "mshop", "outfit": "out_12345678"}),
+            json!({"to": "mshop", "outfit": "out_12345678"}),
             "WO-1",
             1,
             &store,
@@ -2972,7 +2982,7 @@ mod tests {
 
         let (_, _, tr_sub) = build_http_request(
             &transfer,
-            &json!({"to": "mshop", "subuser": "sub_99887766"}),
+            json!({"to": "mshop", "subuser": "sub_99887766"}),
             "WO-1",
             1,
             &store,
@@ -2987,7 +2997,7 @@ mod tests {
         let list = reg.get("list").unwrap();
         let (_, _, lst_sub) = build_http_request(
             &list,
-            &json!({
+            json!({
                 "grid": "A:3,3:1,1",
                 "side": "SELL_SUBUSER",
                 "subuser": "sub_99887766",
@@ -3030,7 +3040,7 @@ mod tests {
         );
         assert!(build_http_request(
             &wup,
-            &json!({"grid": "A:6,4:0,0", "levels": 21}),
+            json!({"grid": "A:6,4:0,0", "levels": 21}),
             "WO-2",
             1,
             ()
@@ -3059,7 +3069,7 @@ mod tests {
         let lmc = reg.get("landmark_config").unwrap();
         let (_, _, lmb) = build_http_request(
             &lmc,
-            &json!({"grid": "A:3,3:2,2", "notice": ""}),
+            json!({"grid": "A:3,3:2,2", "notice": ""}),
             "WO-4",
             1,
             (),
@@ -3069,7 +3079,7 @@ mod tests {
         let twenty_hanzi = "一二三四五六七八九十一二三四五六七八九十";
         assert!(build_http_request(
             &lmc,
-            &json!({"grid": "A:3,3:2,2", "notice": twenty_hanzi}),
+            json!({"grid": "A:3,3:2,2", "notice": twenty_hanzi}),
             "WO-4",
             1,
             ()
@@ -3078,7 +3088,7 @@ mod tests {
         let twenty_one_hanzi = "一二三四五六七八九十一二三四五六七八九十一";
         assert!(build_http_request(
             &lmc,
-            &json!({"grid": "A:3,3:2,2", "notice": twenty_one_hanzi}),
+            json!({"grid": "A:3,3:2,2", "notice": twenty_one_hanzi}),
             "WO-4",
             1,
             ()
@@ -3089,7 +3099,7 @@ mod tests {
         let cook = reg.get("cook").unwrap();
         let (_, _, cb) = build_http_request(
             &cook,
-            &json!({"dish": "VOYAGER_BENTO", "tier": "NORMAL", "batches": 1, "use_cookware": false}),
+            json!({"dish": "VOYAGER_BENTO", "tier": "NORMAL", "batches": 1, "use_cookware": false}),
             "WO-5",
             1,
             (),
@@ -3100,7 +3110,7 @@ mod tests {
         let plant = reg.get("plant").unwrap();
         let (_, _, pb) = build_http_request(
             &plant,
-            &json!({"species": "spd_abcdef12", "gx": 3, "gy": 4, "use_tool": true}),
+            json!({"species": "spd_abcdef12", "gx": 3, "gy": 4, "use_tool": true}),
             "WO-5",
             1,
             (),
@@ -3113,12 +3123,12 @@ mod tests {
 
         let harvest = reg.get("harvest").unwrap();
         let (_, _, hb) =
-            build_http_request(&harvest, &json!({"gx": 3, "gy": 4}), "WO-5", 1, ()).unwrap();
+            build_http_request(&harvest, json!({"gx": 3, "gy": 4}), "WO-5", 1, ()).unwrap();
         assert_eq!(hb, json!({"gx": 3, "gy": 4}));
 
         let chop = reg.get("chop").unwrap();
         let (_, _, chb) =
-            build_http_request(&chop, &json!({"gx": 1, "gy": 2}), "WO-5", 1, ()).unwrap();
+            build_http_request(&chop, json!({"gx": 1, "gy": 2}), "WO-5", 1, ()).unwrap();
         assert_eq!(chb, json!({"gx": 1, "gy": 2}));
 
         let sk_sub = reg.get("skill_submit").unwrap();
@@ -3133,7 +3143,7 @@ mod tests {
         // Expedition
         let (_, p, b) = build_http_request(
             &reg.get("expedition_craft").unwrap(),
-            &json!({
+            json!({
                 "item": "GOLDEN_LURE",
                 "qty": 2,
                 "workshop": "A:6,6:0,0",
@@ -3160,7 +3170,7 @@ mod tests {
         // Subuser path formatting
         let (_, p, b) = build_http_request(
             &reg.get("subuser_train").unwrap(),
-            &json!({"subuser": "sub_001122", "levels": 5, "dish": "HEARTY_STEW"}),
+            json!({"subuser": "sub_001122", "levels": 5, "dish": "HEARTY_STEW"}),
             "WO-15",
             2,
             &store,
@@ -3171,7 +3181,7 @@ mod tests {
 
         let (_, p, b) = build_http_request(
             &reg.get("subuser_choose_perks").unwrap(),
-            &json!({"subuser": "sub_001122", "choices": "crit,pen"}),
+            json!({"subuser": "sub_001122", "choices": "crit,pen"}),
             "WO-15",
             3,
             &store,
@@ -3183,7 +3193,7 @@ mod tests {
         // Arena
         let (_, p, b) = build_http_request(
             &reg.get("arena_challenge").unwrap(),
-            &json!({"opponent": "mshop", "squad": ["sub_1", "sub_2"], "type": "WAGER", "wager": 500}),
+            json!({"opponent": "mshop", "squad": ["sub_1", "sub_2"], "type": "WAGER", "wager": 500}),
             "WO-15",
             4,
             &store,
@@ -3203,7 +3213,7 @@ mod tests {
         // Batch gather
         let (_, p, b) = build_http_request(
             &reg.get("gather_batch_start").unwrap(),
-            &json!({"batch_count": 20, "difficulty": "hard", "target_grid_ids": "A:6,4:0,0"}),
+            json!({"batch_count": 20, "difficulty": "hard", "target_grid_ids": "A:6,4:0,0"}),
             "WO-15",
             5,
             &store,
@@ -3222,7 +3232,7 @@ mod tests {
         // Forum unlock/close & QoL
         let (_, p, _) = build_http_request(
             &reg.get("forum_unlock").unwrap(),
-            &json!({"post": "fp_123456"}),
+            json!({"post": "fp_123456"}),
             "WO-15",
             6,
             &store,
@@ -3232,7 +3242,7 @@ mod tests {
 
         let (_, p, b) = build_http_request(
             &reg.get("inbox_dismiss").unwrap(),
-            &json!({"peer": "mfarm"}),
+            json!({"peer": "mfarm"}),
             "WO-15",
             7,
             &store,
@@ -3263,5 +3273,22 @@ mod int_range_ctor_tests {
     #[should_panic(expected = "min (9) > max (1)")]
     fn int_range_constructor_rejects_inverted_bounds() {
         let _ = ParamType::int_range(9, 1);
+    }
+}
+
+#[cfg(test)]
+mod one_of_group_ctor_tests {
+    use super::OneOfGroup;
+
+    #[test]
+    fn one_of_group_ctor_keeps_mode_and_params() {
+        assert_eq!(OneOfGroup::any(&["ore", "wood"]).params, ["ore", "wood"]);
+        assert_eq!(OneOfGroup::all(&["goods", "qty"]).params, ["goods", "qty"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "params must not be empty")]
+    fn one_of_group_ctor_rejects_empty_params() {
+        let _ = OneOfGroup::any(&[]);
     }
 }
