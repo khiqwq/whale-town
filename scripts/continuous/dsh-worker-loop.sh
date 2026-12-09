@@ -45,6 +45,18 @@ else
   source "$RUNTIME/env-lib.sh"
 fi
 whale_load_env "$ROOT"
+# A malformed inherited GIT_CONFIG_COUNT (COUNT set, KEY_0 missing) makes every
+# `git` call exit 128.  Without this, the edit-worktree setup and the
+# "made no changes" self-check silently failed (worktree = ROOT, applied
+# downgraded), so edit work never reached its own branch.  Never touches repo
+# config or credentials; safe to source repeatedly.
+if [[ -f "$ROOT/scripts/continuous/git-env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$ROOT/scripts/continuous/git-env.sh"
+elif [[ -f "$RUNTIME/git-env.sh" ]]; then
+  # shellcheck disable=SC1091
+  source "$RUNTIME/git-env.sh"
+fi
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 
 WID="${1:?worker id}"
@@ -101,12 +113,35 @@ LAST_OUT="$RUNTIME/workers/dsh-worker-${WID}.last"
 RUNS_JSONL="$RUNTIME/rpm/runs.jsonl"
 echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
 
+# Edit workers get their own worktree + branch (wha1/w<WID>); git-sync-loop.sh
+# merges wha1/* into main locally.  Two edit workers used to share
+# .runtime/worktrees/we0 (the deployed loop hard-codes it), so they edited and
+# committed into each other's tree and git-sync "skip busy worktree" dropped
+# the result.  Both edit workers also checked out the SAME branch name, so the
+# second `worktree add -b` failed and fell back to a detached HEAD (a branch
+# that can never be merged).
+WT_BRANCH="wha1/w${WID}"
 if [[ "$MODE" == "edit" ]]; then
-  if [[ ! -d "$WT/.git" && ! -f "$WT/.git" ]]; then
-    git worktree remove --force "$WT" 2>/dev/null || true
-    git worktree add -f "$WT" -b "wha1/w${WID}" HEAD >>"$LOG" 2>&1 || \
-      git worktree add -f "$WT" "wha1/w${WID}" >>"$LOG" 2>&1 || \
-      git worktree add -f "$WT" HEAD >>"$LOG" 2>&1 || true
+  # Always start from the latest main so the edit lands without a rebase.
+  git -C "$ROOT" fetch -q "$GIT_SYNC_REMOTE" "$GIT_SYNC_BRANCH" 2>/dev/null || true
+  BASE="HEAD"
+  if git -C "$ROOT" rev-parse --verify -q "refs/remotes/$GIT_SYNC_REMOTE/$GIT_SYNC_BRANCH" >/dev/null 2>&1; then
+    BASE="refs/remotes/$GIT_SYNC_REMOTE/$GIT_SYNC_BRANCH"
+  fi
+  if [[ -e "$WT/.git" ]]; then
+    # Keep an existing worktree only when it is on our own branch; anything
+    # else (detached HEAD, a foreign branch) is recreated.
+    cur=$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+    [[ "$cur" == "$WT_BRANCH" ]] || git -C "$ROOT" worktree remove --force "$WT" 2>/dev/null || true
+  fi
+  if [[ ! -e "$WT/.git" ]]; then
+    mkdir -p "$(dirname "$WT")"
+    if git -C "$ROOT" show-ref --verify -q "refs/heads/$WT_BRANCH"; then
+      git -C "$ROOT" worktree add -f "$WT" "$WT_BRANCH" >>"$LOG" 2>&1 || true
+    else
+      git -C "$ROOT" worktree add -f -b "$WT_BRANCH" "$WT" "$BASE" >>"$LOG" 2>&1 || true
+    fi
+    echo "$(date -Is) worker $WID worktree=$WT branch=$WT_BRANCH base=$BASE" >>"$LOG"
   fi
   WORKDIR="$WT"; [[ -d "$WORKDIR" ]] || WORKDIR="$ROOT"
 else
@@ -433,10 +468,14 @@ except Exception: print("")' 2>/dev/null || true)
   JOB="${KEYS%%,*}"
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
 
-  # Worktree snapshot baseline (edit runs only).
+  # Worktree snapshot baseline (edit runs only).  HEAD_BEFORE pins the commit,
+  # so an edit that git commits itself (or that only touches an ignored-looking
+  # path) is still detected; a non-git WORKDIR must never downgrade a real edit.
   DIRTY_BEFORE=0
+  HEAD_BEFORE=""
   if [[ "$MODE" == "edit" ]]; then
     DIRTY_BEFORE=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+    HEAD_BEFORE=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
   fi
 
   EVENTS=$(mktemp "$RUNTIME/workers/dsh-events-${WID}.XXXXXX" 2>/dev/null) || EVENTS=$(mktemp)
@@ -453,7 +492,10 @@ except Exception: print("")' 2>/dev/null || true)
   TASK_TEXT=$(build_task)
   {
     echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR job=$JOB session=fresh ===="
-    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) 9>&- &
+    # Heartbeat: `sleep 30 || break` matters -- with `set -e` a failed `sleep`
+    # (killed child, EINTR) inside `while :` terminates the subshell, so a run
+    # longer than 30s lost its heartbeat and the supervisor saw a dead worker.
+    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30 || break; done ) 9>&- &
     HB_TICKER=$!
     cd "$WORKDIR"
     # stderr is the diagnostics stream: merged into the run log below, never
@@ -517,7 +559,10 @@ PY
   # applied (downgraded to no-work by the consumer as well).
   if [[ "$MODE" == "edit" && "$VERDICT" == "applied" ]]; then
     DIRTY_AFTER=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
-    if (( ${DIRTY_AFTER:-0} <= ${DIRTY_BEFORE:-0} )); then
+    HEAD_AFTER=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
+    if [[ -z "$HEAD_BEFORE" || "$HEAD_AFTER" != "$HEAD_BEFORE" ]]; then
+      : # not a git worktree, or the run committed: the edit exists
+    elif (( ${DIRTY_AFTER:-0} <= ${DIRTY_BEFORE:-0} )); then
       echo "$(date -Is) worker $WID run=$runs said applied but the worktree is unchanged; downgrading" >>"$LOG"
       VERDICT="no-work"
       EVIDENCE=""

@@ -166,3 +166,48 @@ rpm-hammer ─persist─┤
   live tree), and the supervisor `exec`s itself when the live `.runtime`
   copies change (fingerprint), so old worker code is never pinned.
 * `RPM_PAUSED=1` keeps the hammer at 0 requests; everything above still runs.
+
+## we1: why answers were still 答完即丢, and what closes the loop now
+
+* **Ingest gate (the big one).** `rpm-consumer.py` used to require a repo
+  `file:line` for *every* answer, so play/lane/farm advice (7 of 8 realistic
+  answers) was dropped as `no-evidence` and the queue stayed empty forever.
+  `build_job` now classifies each answer into a `scope`:
+  * `code` (tag `code|lint|core|test`): must name a file, an identifier, an
+    endpoint or a concrete limit -- otherwise `no-anchor`;
+  * `game` (lane/farm/trade/...): verified against the live world
+    (`state/mingyue/*`, `state/wo/`, alerts) -- must name an action or a
+    priority, otherwise `no-action`;
+  * slogans/fragments (< 8 chars, "紧急补货下单") are still skipped.
+  The claimed section tells the worker which evidence to use.
+* **Discarded answers are re-asked.** A question is parked once one of its
+  answers is *settled*. A question whose answers were all discarded is
+  re-asked after `RPM_DISCARDED_REASK_SEC` (3600) instead of being parked
+  forever with nothing to show for it (bounded by `RPM_MAX_UNIQUE_PER_PROMPT`).
+* **reasoning_effort is exactly `"none"`, everywhere.** Measured on the
+  gateway: omitted/`null`/`low` -> the model thinks (wasted tokens);
+  `"NONE"`/`"off"`/`" none"`/`""` -> HTTP 200 `upstream_error` (wasted call).
+  The hammer normalises in-process (`normalize_reasoning_effort`), the
+  omit-the-field fallback is gone, `env-lib.sh` accepts only the exact value,
+  and `dsh-codeflow.patch.yml` maps every effort level to `"none"`.
+* **Playbook is injected once per lane.** `tools::playbook_block_new_for_lane`
+  only adds lines a lane has not been shown (`state/mingyue/playbook_seen/`).
+  This also fixed a real bug: a shadowed `shared` dropped the whole
+  `顾问建议` block from every lane prompt without a fresh focus pointer.
+* **The spawn gate opens only for a claimable job.** A fresh focus/playbook
+  no longer re-spawns 6 analyze workers to re-review advice whose verdict is
+  already known (`DSH_GATE_FRESH=1` restores the old fallback); the focus is
+  still injected into the next run's task as context.  `DSH_NOOP_BACKOFF_SEC`
+  defaults to 120.
+* **Edit worktrees are per-worker and mergeable.** Each edit worker gets
+  `.runtime/worktrees/w<WID>` on its own `wha1/w<WID>` branch (they shared
+  `we0` and the branch name `wha1/we0` before, so one fell back to a detached
+  HEAD). `git-sync-loop.sh` commits main's own edits *first*, then merges
+  `wha1/*` only into a clean main, aborts on conflict, refuses to push from
+  anything but the main worktree on `main`, and rolls the merge back when
+  `cargo check` / `bash -n` / `py_compile` on the merged tree fails.
+* **Heartbeat survives long runs** (`sleep 30 || break`): a failed `sleep`
+  used to kill the heartbeat subshell and the supervisor saw a dead worker.
+* Verification: `test-loop-wiring.py` covers the ingest scopes, the
+  reasoning guard and the gate; `cargo test -p mingyue-core --test
+  core_unit_suite` covers `reasoning_effort` and the playbook dedupe.

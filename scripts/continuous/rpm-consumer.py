@@ -76,6 +76,11 @@ ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town").rstrip("/") or "/"
 RUNTIME = os.path.join(ROOT, ".runtime")
 STATE = os.path.join(ROOT, "state")
 
+# The checkout this script belongs to (scripts/continuous/../..), used only to
+# validate file anchors when ROOT points somewhere else.
+_SCRIPT_REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+)
 ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
     STATE, "rpm", "advisories.jsonl"
 )
@@ -95,7 +100,18 @@ PROMPT_CAP = 240
 EVIDENCE_CAP = 300
 MAX_JOBS = 20000
 VERDICTS = ("applied", "rejected", "no-work")
-TAGS = ("code", "lint", "core", "test")
+# Tags whose answers are repo findings (they must name a location).
+CODE_TAGS = ("code", "lint", "core", "test")
+# Tags whose answers are game/play advice.  The game is live (mingyue runs
+# with real residents), so such advice *is* verifiable: a worker checks it
+# against the current world state and settles it applied/rejected/no-work.
+# It has no repo file:line, so it must NOT be held to the code-evidence gate.
+GAME_TAGS = (
+    "lane", "farm", "trade", "warehouse", "meals", "purchase", "outreach",
+    "market", "risk", "routines", "dashboard", "concurrency", "scout",
+    "safety", "custom",
+)
+TAGS = CODE_TAGS
 TEXT_MIN = 8
 TEXT_MAX = 600
 
@@ -113,11 +129,17 @@ _SECRET_REDACT = re.compile(
     r"(?i)(bearer\s+\S+|(?:api[_-]?key|secret|token|password|passwd|credential)"
     r"\s*[:=]\s*\S+|\bsk-[A-Za-z0-9_-]{8,})"
 )
-# file:line anchors in an answer (repo-relative or absolute under ROOT)
+# file:line anchors in an answer (repo-relative or absolute under ROOT).
+# Covers every source tree in the repo (scripts/crates/docs/mingyue/platforms/
+# magpie-agent-mingyue/.github) and the root-level build/start files, so a
+# code answer about Cargo.toml/start.sh/magpie agent is not dropped.
 _ANCHOR_RE = re.compile(
-    r"(?<![\w/.-])((?:scripts|crates|docs|mingyue|magpie-agent-mingyue|platforms)"
-    r"/[\w./-]+\.(?:rs|py|sh|mjs|js|ts|md|toml|yml|yaml|json|css|html|java|kts)"
-    r"|/workspace/whale-town/(?:scripts|crates|docs|mingyue)/[\w./-]+)"
+    r"(?<![\w/.-])("
+    r"(?:(?:scripts|crates|docs|mingyue|magpie-agent-mingyue|platforms|\.github)"
+    r"/[\w./-]+\.(?:rs|py|sh|mjs|js|ts|md|toml|yml|yaml|json|css|html|java|kts|ps1))"
+    r"|(?:Cargo\.toml|start\.sh)"
+    r"|(?:/workspace/whale-town/(?:scripts|crates|docs|mingyue|platforms)/[\w./-]+)"
+    r")"
     r"(?::(\d+)(?:\s*[-–]\s*(\d+))?)?"
 )
 # A concrete, actionable finding: the answer names a location or a code shape.
@@ -125,7 +147,12 @@ _FINDING_RE = re.compile(
     r"(第\s*\d+\s*[-–~]?\s*\d*\s*行|:\d+(?::\d+)?\b|`[^`]{3,60}`|def\s+\w+|fn\s+\w+"
     r"|if\s+|for\s+|while\s+|==|!=\s|\bNone\b|\bnull\b)"
 )
-_NEGATION_RE = re.compile(r"(不成立|不存在|无此|无法复现|not reproducible|does not exist)")
+_NEGATION_RE = re.compile(
+    r"(不成立|不存在|无此|无法复现|无证据|未发现|没有(?:该|此|相应)?(?:问题|缺陷|证据)"
+    r"|不适用|已过时|已被修复|not reproducible|does not exist|not found|not present"
+    r"|no evidence|no such|already fixed|not applicable)",
+    re.I,
+)
 # Performance findings ("去掉 transfer 前的 get_resident 双查") name no file:line,
 # so they were dropped as "no-evidence" and the game-lane advice (most of the
 # hammer's output) never reached a worker.  They are verifiable when they name
@@ -133,6 +160,26 @@ _NEGATION_RE = re.compile(r"(不成立|不存在|无此|无法复现|not reprodu
 _NET_RE = re.compile(
     r"(https?://|/api/[\w/-]+|\b(GET|POST|PUT|PATCH|DELETE)\s+/[\w/{}-]+"
     r"|`?[a-z_]{3,40}`?\s*(?:接口|端点|endpoint|请求|调用|API)|(?:接口|端点)\s*`?[a-z_]{3,40})"
+)
+# Game-advice verifiability: an answer is a claim when it names an action the
+# team can take, a priority among actions, or a quantitative limit.
+_ACTION_RE = re.compile(
+    r"(买|卖|种|收|采|烤|煮|做|存|调|运|修|建|扩|派|雇|接|交|挂|标|投|招|食|喂|睡|醒|走|搬|拆"
+    r"|升级|扩容|补货|下单|缴纳|授权|维修|制造|调拨|上架|下架|竞标|履约|抢|囤|腾|换|改|删|加|减"
+    r"|调用|接口|端点|缓存|重试|熔断|限流|日志|指标|锁|队列|超时|批量|合并|缓存命中"
+    r"|get|post|put|patch|delete|api|endpoint|cache|retry|timeout|lock|queue|log|metric)",
+    re.I,
+)
+_PRIORITY_RE = re.compile(
+    r"(优先|其次|先|再|后|第一|第二|优先|立刻|立即|马上|避免|不要|禁止|必须|应当|建议|改用|替换"
+    r"|至少|最多|不超过|以内|≥|≤|<=|>=|priority|first|before|after|avoid|never|must|should)",
+    re.I,
+)
+# A code identifier: snake_case with an underscore, CamelCase, or a .rs/.py/
+# .sh/.js name.  "worker_should_start", "WorldCache", "execute", "llm.rs".
+_IDENT_RE = re.compile(
+    r"(?:\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b[A-Z][a-z0-9]+[A-Z]\w*\b"
+    r"|\b\w+\.(?:rs|py|sh|js|mjs|ts|toml|yml|json|md|css|html)\b)"
 )
 # Slogans/summaries that contain no verifiable claim at all.
 _SLOGAN_RE = re.compile(
@@ -368,13 +415,22 @@ def _rel_path(raw: str) -> str | None:
 
 
 def file_anchors(text: str) -> list[str]:
+    """Repo-relative paths named by an answer (only ones that really exist).
+
+    A path is accepted when it exists under ROOT or under the directory this
+    script lives in (`.../scripts/continuous/../../`), so the check keeps
+    working when WHALE_ROOT points at a scratch/temp root (tests) while the
+    code being described lives in the checkout next to this file.
+    """
     anchors: list[str] = []
     for m in _ANCHOR_RE.finditer(text):
         rel = _rel_path(m.group(1))
         if not rel:
             continue
         try:
-            exists = os.path.isfile(os.path.join(ROOT, rel))
+            exists = os.path.isfile(os.path.join(ROOT, rel)) or os.path.isfile(
+                os.path.join(_SCRIPT_REPO_ROOT, rel)
+            )
         except OSError:
             exists = False
         if exists:
@@ -386,6 +442,44 @@ def file_anchors(text: str) -> list[str]:
 
 def answer_negates(content: str) -> bool:
     return bool(_NEGATION_RE.search(content))
+
+
+def classify(content: str, tag: str, source: str) -> tuple[str, list[str]]:
+    """Return ``(scope, anchors)`` or raise ``IngestSkip(reason)``.
+
+    scope is ``"code"`` (the answer is a repo finding: it must name a file or
+    an endpoint, so a worker can verify it by reading the code) or ``"game"``
+    (the answer is play/lane advice: verified against the live world by a
+    worker).  Anything that carries no verifiable claim at all -- a bare
+    slogan, a fragment, a chatty summary -- is skipped *here*, before it can
+    cost a claim or a dsh run.
+    """
+    tag = (tag or "").strip()
+    anchors = file_anchors(content)
+    if source == "findings":
+        # Findings written by dsh consult steps already carry file:line.
+        return ("code" if anchors else "game"), anchors
+    if anchors:
+        return "code", anchors
+    network = bool(_NET_RE.search(content))
+    if tag in CODE_TAGS:
+        # A code answer names a file, an identifier (`snake_case` / `CamelCase`),
+        # an endpoint, or a concrete priority/limit.  A bare generic suggestion
+        # ("加缓存", "注意边界") names nothing a worker could read, so it is the
+        # 答完即丢 case the gate exists for.
+        if network or _FINDING_RE.search(content) or _IDENT_RE.search(content) or _PRIORITY_RE.search(content):
+            return "code", []
+        raise IngestSkip("no-anchor")
+    # Game advice: it must carry an action, a priority or a constraint.
+    # "先烤后卖，腾仓 3 格" / "优先抢收小麦" / "给 execute 加熔断，失败 3 次后 30s 冷却"
+    # are all verifiable against the world; "紧急补货下单" (4 chars) is not.
+    if not (_ACTION_RE.search(content) or _PRIORITY_RE.search(content)):
+        raise IngestSkip("no-action")
+    return "game", []
+
+
+class IngestSkip(Exception):
+    """A source row that carries no verifiable claim (reason in ``args[0]``)."""
 
 
 def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, str]:
@@ -401,20 +495,10 @@ def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, 
         return None, "slogan"
     prompt = normalize_text(row.get("prompt") or row.get("prompt_text"))
     tag = str(row.get("tag") or "rpm")[:24]
-    network = bool(_NET_RE.search(content))
-    if source == "advisories":
-        # Play advice ("3 farming priorities") has no verifiable evidence: the
-        # worker could only restate it, which is exactly 答完即丢.  Only tagged
-        # code findings and untagged answers that name a location qualify.
-        if tag not in TAGS and not file_anchors(content) and not network:
-            return None, "no-evidence"
-        if not (_FINDING_RE.search(content) or network):
-            return None, "no-evidence"
-    anchors = file_anchors(content)
-    if source == "findings":
-        # Findings written by dsh consult steps already carry file:line.
-        if not anchors and not prompt:
-            return None, "no-evidence"
+    try:
+        scope, anchors = classify(content, tag, source)
+    except IngestSkip as exc:
+        return None, str(exc)
     jid = job_id(str(row.get("prompt_id") or source), content)
     job = {
         "id": jid,
@@ -427,6 +511,7 @@ def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, 
         "prompt": cap(prompt, PROMPT_CAP),
         "text": cap(redact(content), TEXT_CAP),
         "anchors": anchors,
+        "scope": scope,
         "board_id": board_id(content),
         "status": "open",
         "cycles": 0,
@@ -647,9 +732,28 @@ def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
         lines.append(f"### {i}. [{job.get('tag')}] job={job['id']} source={job.get('source')}")
         if job.get("prompt"):
             lines.append(f"- 证据·原始提问：{cap(job['prompt'], PROMPT_CAP)}")
+            # The prompt carries the file excerpt / metric the answer is about.
+            # Without it a code job whose answer only names a symbol is
+            # unverifiable (the worker would grep the whole repo).
+            lines.append(
+                "- 定位提示：答案可能只点了符号名；先用上面提问里的文件名/片段 grep 定位"
+                "（`grep -rn '<符号>' scripts crates mingyue`），再读那段代码。"
+            )
         if job.get("anchors"):
             lines.append("- 证据·涉及文件：" + ", ".join(job["anchors"]))
         lines.append(f"- 待核实答案：{cap(job.get('text') or '', TEXT_CAP)}")
+        if job.get("scope") == "game":
+            # No repo file:line exists for play advice; the evidence is the
+            # live world.  The worker settles it by checking state/mingyue and
+            # the work orders, not by editing code.
+            lines.append(
+                "- 证据类型：对局建议（无代码行号）。用 state/mingyue/{goals,comms,events}.jsonl"
+                "、state/alerts.jsonl、state/wo/ 与 mingyue 看板核实：该动作是否已做/是否可行/是否会冲突。"
+            )
+            lines.append(
+                "- applied 需给出可核验的证据（如 state/mingyue/...:行 或 工单回执 id）；"
+                "rejected 写「不成立」+原因；no-work 表示建议成立但当前无动作可做（引用证据原文）。"
+            )
         mode = "编辑（可在 worktree 落地）" if is_editor(wid) else "只读核实（不要编辑文件）"
         lines.append(f"- 你的角色：{mode}")
     return "\n".join(lines) + "\n"
