@@ -72,16 +72,24 @@ impl AccountLockGuard {
     }
 
     /// Explicitly release the lock early (also happens automatically on `Drop`).
-    pub fn release(mut self) {
-        self.release_inner();
+    ///
+    /// Returns `true` when the lock file is gone (removed now, already absent, or owned by a
+    /// different pid). On `false` the guard stays armed so `Drop` retries the removal.
+    pub fn release(mut self) -> bool {
+        self.release_inner()
     }
 
-    fn release_inner(&mut self) {
+    fn release_inner(&mut self) -> bool {
         if self.released {
-            return;
+            return true;
         }
-        self.released = true;
-        release_lock_file(&self.path, self.pid);
+        let ok = release_lock_file(&self.path, self.pid);
+        // Only mark released once the file is really gone; a failed unlink keeps the guard armed
+        // so `Drop` gets one more retry instead of leaking a stale lock until TTL expiry.
+        if ok {
+            self.released = true;
+        }
+        ok
     }
 }
 
@@ -256,12 +264,29 @@ fn remove_file_with_retry(path: &Path) {
     }
 }
 
-fn release_lock_file(path: &Path, expected_pid: u32) {
+/// Remove `path` iff it still belongs to `expected_pid`. Returns `true` when the file is gone
+/// afterwards (already absent, owned by someone else, or successfully removed).
+fn release_lock_file(path: &Path, expected_pid: u32) -> bool {
     if let Some(cur) = read_lock_info_with_retry(path) {
         if cur.pid == expected_pid {
-            remove_file_with_retry(path);
+            return remove_file_checked(path);
         }
     }
+    true
+}
+
+/// Like [`remove_file_with_retry`] but reports whether the file is gone afterwards.
+fn remove_file_checked(path: &Path) -> bool {
+    if !path.exists() {
+        return true;
+    }
+    if let Err(e) = fs::remove_file(path) {
+        if is_windows_sharing_violation(&e) || e.kind() == ErrorKind::PermissionDenied {
+            std::thread::sleep(Duration::from_millis(15));
+            let _ = fs::remove_file(path);
+        }
+    }
+    !path.exists()
 }
 
 #[inline]
