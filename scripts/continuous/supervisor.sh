@@ -210,7 +210,17 @@ DEPLOY_FP_FILE="$RUNTIME/workers/deploy.fingerprint"
 
 # Fingerprint of the LIVE $RUNTIME copies; prints nothing on any doubt.
 deploy_fingerprint() {
-  command -v sha256sum >/dev/null 2>&1 || return 1
+  # A transient PATH/tool blip here would silently mask a deploy change (both
+  # deploy_changed and the caller treat failure as "unknown"), so log it and
+  # give sha256sum one retry before giving up.
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    logf "[supervisor] deploy_fingerprint: sha256sum not on PATH, retrying in 1s"
+    sleep 1
+    command -v sha256sum >/dev/null 2>&1 || {
+      logf "[supervisor] deploy_fingerprint: sha256sum still missing, skipping deploy check"
+      return 1
+    }
+  fi
   local f fp
   for f in "${DEPLOY_FILES[@]}"; do
     [[ -f "$RUNTIME/$f" && -r "$RUNTIME/$f" ]] || return 1
@@ -286,6 +296,7 @@ backoff_delay() {
 # Recover the pid of an already-running instance of a loop script (e.g. after
 # the supervisor itself was restarted and pid files were lost).  Prints the
 # pid or nothing.
+RECOVER_TOTAL=0
 recover_pid() {
   local marker="$1" pid
   while IFS= read -r pid; do
@@ -337,7 +348,8 @@ start_bg() {
     found=$(recover_pid "$marker")
     if [[ -n "$found" ]] && pid_matches "$found" "$marker"; then
       echo "$found" >"$pidfile"
-      logf "[supervisor] $name already running pid=$found (recovered from cmdline)"
+      RECOVER_TOTAL=$((RECOVER_TOTAL + 1))
+      logf "[supervisor] $name already running pid=$found marker=$marker source=cmdline stale_pid=${pid:-none} supervisor_recover_total=$RECOVER_TOTAL"
       if (( last_start == 0 )); then
         state_put "$state" "failures=0" "last_start=$((now - 3600))" "next_start=0"
       fi

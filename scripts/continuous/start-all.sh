@@ -7,6 +7,90 @@ if [[ "$(basename "$HERE")" == "continuous" ]]; then
 else
   ROOT="$(dirname "$HERE")"
 fi
+# Self-test for the supervisor liveness branch (`if [[ -f "$RUNTIME/supervisor.pid" ]]`
+# below): a live supervisor.pid must exit 0 *before* launching a second
+# supervisor; a stale pid must be removed and fall through to a fresh start.
+# The branch is extracted verbatim from this file so the test cannot drift from
+# the code; the child shell sources pid_matches/alive from here and replaces the
+# nohup start with a marker, so nothing is ever started.  Dispatched before the
+# worktree guard because the test is read-only and must run from a worktree too.
+start_all_selftest() {
+  local tmp start_line end_line child out rc
+  tmp=$(mktemp -d) || return 1
+  trap 'rm -rf "$tmp"' RETURN
+  mkdir -p "$tmp/rt"
+  start_line=$(grep -n '^if \[\[ -f "\$RUNTIME/supervisor.pid" \]\]; then$' "$0" | head -n 1 | cut -d: -f1)
+  if [[ -n "$start_line" ]]; then
+    end_line=$(awk -v s="$start_line" 'NR>s && /^fi$/ {print NR; exit}' "$0")
+  fi
+  if [[ -z "${start_line:-}" || -z "${end_line:-}" ]]; then
+    echo "[start-all] SELFTEST FAIL: supervisor liveness branch not found" >&2
+    return 1
+  fi
+  # Harness: real pid_matches/alive + the extracted branch + the real launch
+  # line, with `nohup` shadowed by a shim so the launch is observed, not run.
+  child="$tmp/child.sh"
+  {
+    echo 'set -euo pipefail'
+    printf 'nohup() { echo launched; sleep 30 & }\n'
+    sed -n '/^pid_matches() {$/,/^alive() {/p' "$0"
+    sed -n "${start_line},${end_line}p" "$0"
+    sed -n "$((end_line + 1)),$((end_line + 20))p" "$0" | sed -n '/nohup bash "\$SUP"/p' | sed 's|^[[:space:]]*||'
+    echo 'kill %% 2>/dev/null || true'
+    echo 'echo reached-launch'
+  } >"$child"
+  if ! grep -q '^nohup bash "\$SUP"' "$child"; then
+    echo "[start-all] SELFTEST FAIL: could not find the supervisor launch line" >&2
+    return 1
+  fi
+  # run_case <label> <pid>; RUNTIME/SUP must be exported so the extracted branch
+  # sees them (a bare VAR=... prefix would only be a command assignment).
+  run_case() {
+    local label="$1" pid="$2"
+    out=$(env RUNTIME="$tmp/rt" SUP=/nonexistent/supervisor.sh bash "$child" 2>&1) && rc=0 || rc=$?
+    printf '%s\n' "$out"
+    case "$label" in
+      live)
+        [[ $rc -eq 0 && "$out" == *"supervisor already running pid=$pid"* && "$out" != *reached-launch* ]] || return 1
+        [[ "$(cat "$tmp/rt/supervisor.pid")" == "$pid" ]] || return 1 ;;
+      stale)
+        [[ $rc -eq 0 && "$out" == *reached-launch* && "$out" == *launched* ]] || return 1
+        [[ ! -e "$tmp/rt/supervisor.pid" ]] || return 1 ;;
+    esac
+  }
+  # Live: a real process whose cmdline carries the supervisor.sh marker (a sleep
+  # renamed via exec -a, so pid_matches has something genuine to match).
+  local live_pid dead_pid _
+  bash -c 'exec -a supervisor.sh sleep 30' &
+  live_pid=$!
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    grep -qa supervisor.sh "/proc/$live_pid/cmdline" 2>/dev/null && break
+    sleep 0.1
+  done
+  printf '%s\n' "$live_pid" >"$tmp/rt/supervisor.pid"
+  if ! run_case live "$live_pid"; then
+    kill "$live_pid" 2>/dev/null || true
+    echo "[start-all] SELFTEST FAIL: live supervisor.pid did not short-circuit" >&2
+    return 1
+  fi
+  kill "$live_pid" 2>/dev/null || true
+  wait "$live_pid" 2>/dev/null || true
+  # Stale: pid file present but the process is gone -> cleared, then launch.
+  bash -c 'exit 0' &
+  dead_pid=$!
+  wait "$dead_pid" 2>/dev/null || true
+  printf '%s\n' "$dead_pid" >"$tmp/rt/supervisor.pid"
+  if ! run_case stale "$dead_pid"; then
+    echo "[start-all] SELFTEST FAIL: stale supervisor.pid was not cleared" >&2
+    return 1
+  fi
+  echo "[start-all] SELFTEST PASS: live pid exits early, stale pid relaunches"
+}
+if [[ "${1:-}" == "--selftest" ]]; then
+  start_all_selftest
+  exit $?
+fi
+
 # Worktree guard: if this script lives in, or WHALE_ROOT points into, a
 # checkout under .runtime/worktrees/, .runtime resolves inside the worktree and
 # the continuous run splits from the live one (stale workers, dead gates).

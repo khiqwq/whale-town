@@ -182,12 +182,12 @@ if [[ "$MODE" == "edit" ]]; then
   # WORKDIR="$ROOT" and the edit landed in the shared main tree.  Assert the
   # worktree is registered and really on our branch before trusting it.
   wt_real=$(cd "$WT" 2>/dev/null && pwd -P || true)
+  wt_reg=$(git -C "$ROOT" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print substr($0,10)}' || true)
   wt_ok=0
-  while IFS= read -r wt_line; do
-    wt_path="${wt_line#worktree }"
-    [[ -n "$wt_path" && "$wt_path" == "$wt_line" ]] || continue
+  while IFS= read -r wt_path; do
+    [[ -n "$wt_path" ]] || continue
     [[ "$(cd "$wt_path" 2>/dev/null && pwd -P || true)" == "$wt_real" ]] && wt_ok=1
-  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
+  done <<<"$wt_reg"
   cur=$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
   if [[ "$wt_ok" != 1 || "$cur" != "$WT_BRANCH" ]]; then
     echo "$(date -Is) ERROR worker $WID worktree=$WT not registered on branch=$WT_BRANCH (registered=$wt_ok cur=${cur:-none}); refusing to edit shared tree" >>"$LOG"
