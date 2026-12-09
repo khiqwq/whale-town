@@ -67,6 +67,15 @@ if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
+# Nested-session guard: a dsh agent that runs this script from its bash tool
+# would start a second paid loop for the same WID (it has no inherited lock fd,
+# so flock cannot catch it).  Refuse when started inside a dsh session; the
+# supervisor starts workers from a plain shell, so it is unaffected.
+if [[ -n "${DSH_SESSION_ID:-}" && "${DSH_ALLOW_NESTED_LOOP:-0}" != "1" ]]; then
+  echo "$(date -Is) refusing to start worker $WID inside dsh session ${DSH_SESSION_ID} (set DSH_ALLOW_NESTED_LOOP=1 to override)" >>"$LOG"
+  exit 0
+fi
+
 WT="$RUNTIME/worktrees/w${WID}"
 mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers" "$RUNTIME/rpm"
 

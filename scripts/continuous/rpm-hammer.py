@@ -703,7 +703,16 @@ def parse_base_url(url: str) -> Endpoint:
 
 
 def is_paused() -> bool:
-    """True if RPM_PAUSED=1/true/yes or the pause sentinel file exists."""
+    """True if RPM_PAUSED=1/true/yes or the pause sentinel file exists.
+
+    An explicit .runtime/RPM_RESUME sentinel wins, so the operator can resume
+    without editing the protected .runtime/env (which holds RPM_PAUSED=1).
+    """
+    try:
+        if os.path.exists(os.path.join(ROOT, ".runtime", "RPM_RESUME")):
+            return False
+    except OSError:
+        pass
     if _env_flag("RPM_PAUSED", False):
         return True
     try:
