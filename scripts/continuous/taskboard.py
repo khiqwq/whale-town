@@ -46,9 +46,32 @@ CONSUMED = os.environ.get(
 MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
 TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
 MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """Parse an int env var, clamping to [low, high]; junk -> ``default``.
+
+    An unparsable value used to raise ValueError at import time, which killed
+    every ``taskboard.py --once`` run from supervisor.sh (``|| true`` hid it),
+    so the queue silently stopped draining.
+    """
+    try:
+        value = int(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        # _warn() is defined further down; this runs at import time.
+        print(
+            f"taskboard: WARN {name}={os.environ.get(name)!r} is not an int; "
+            f"using {default}",
+            file=sys.stderr,
+        )
+        value = default
+    return max(low, min(high, value))
+
+
 # Pending titles are re-injected into every dsh prompt; keep them short enough
-# that MAX_ITEMS of them cannot dominate the task text.
-TITLE_MAX = max(40, int(os.environ.get("RPM_TASKBOARD_TITLE_MAX", "200")))
+# that MAX_ITEMS of them cannot dominate the task text.  Capped at 200 so a
+# large RPM_TASKBOARD_TITLE_MAX cannot reintroduce the prompt bloat.
+TITLE_MAX = _env_int("RPM_TASKBOARD_TITLE_MAX", 200, 40, 200)
 
 # Answers that only restate the question or contain no actionable verb are not
 # tasks; they stay in responses.jsonl/insights but never reach the queue.
