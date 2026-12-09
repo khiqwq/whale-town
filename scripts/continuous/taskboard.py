@@ -111,7 +111,12 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
 
 
 def content_key(text: str) -> str:
-    return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
+    # ``str(text or "")`` like insight_key(): _iter_jsonl already drops non-str
+    # content, but content_key is a public helper and a bare ``None`` used to
+    # raise TypeError (not AttributeError) and abort the whole --once run.
+    return hashlib.sha256(
+        re.sub(r"\s+", "", str(text or "")).encode("utf-8")
+    ).hexdigest()[:16]
 
 
 def insight_key(text: str) -> str:
