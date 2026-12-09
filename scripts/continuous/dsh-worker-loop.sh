@@ -60,7 +60,7 @@ mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers" "$RUNTIME/r
 
 SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-5}"
 JITTER_SEC="${DSH_WORKER_JITTER_SEC:-5}"
-MAX_RUNS="${DSH_WORKER_MAX_RUNS:-50}"
+MAX_RUNS="${DSH_WORKER_MAX_RUNS:-1000}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 PAUSED_IDLE_SEC="${DSH_PAUSED_IDLE_SEC:-120}"
 QUICK_EXIT_BACKOFF="${DSH_QUICK_EXIT_BACKOFF_SEC:-300}"
@@ -125,6 +125,12 @@ GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
 SECTIONS="$RUNTIME/workers/sections"
 mkdir -p "$SECTIONS"
 MY_SECTION="$SECTIONS/$WID.md"
+
+# A run without a key dies in ~2s with MISSING_CREDENTIAL (quick-exit); the
+# supervisor gates on the same check, this is the worker-side backstop.
+credential_ok() {
+  command -v whale_has_credential >/dev/null 2>&1 && whale_has_credential
+}
 
 rpm_paused_now() {
   [[ -e "$PAUSED_FILE" ]] && return 0
@@ -278,6 +284,45 @@ print(json.dumps(out, ensure_ascii=False))
 PY
 }
 
+# True when the run's answer quotes a distinctive fragment of the job it was
+# given (an anchor path or a 6-char run of the answer text).  Verdicts on a
+# job the model never actually saw (e.g. "no-work: nothing to review" after a
+# credential error) are bluffs and must not settle it.
+content_seen() {
+  local final="$1" section="$2"
+  python3 - "$final" "$section" <<'PY' 2>/dev/null || return 0
+import re, sys
+final, section = sys.argv[1], sys.argv[2]
+norm = lambda t: re.sub(r"\s+", "", t).casefold()
+f = norm(final)
+if not f:
+    sys.exit(1)
+# Anchor paths listed by the consumer (ASCII prefix, so a locale quirk can
+# never hide the line).
+for aline in section.splitlines():
+    if not aline.startswith("- \u8bc1\u636e\u00b7\u6d89\u53ca\u6587\u4ef6"):
+        continue
+    body = aline.split("\uff1a", 1)[1] if "\uff1a" in aline else aline
+    for anchor in body.split(","):
+        anchor = anchor.strip().casefold()
+        if len(anchor) >= 6 and anchor in f:
+            sys.exit(0)
+line = ""
+for ln in section.splitlines():
+    if ln.startswith("- \u5f85\u6838\u5b9e\u7b54\u6848"):
+        body = ln.split("\uff1a", 1)[1] if "\uff1a" in ln else ln
+        line = norm(body)
+        break
+if len(line) < 12:
+    # No answer text to match: a substantial reply counts, a one-liner does not.
+    sys.exit(0 if len(f) >= 80 else 1)
+for i in range(0, len(line) - 6, 2):
+    if line[i : i + 6] in f:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 json_field() {
   local json="$1" key="$2"
   python3 -c 'import json,sys
@@ -330,7 +375,15 @@ while (( runs < MAX_RUNS )); do
 
   # 1) Claim exactly one job.  No claimable job -> idle without spending a
   #    request (this is the anti-空转 gate; the supervisor starts every loop).
+  if ! credential_ok; then
+    # No key -> `dsh` dies in ~2s with MISSING_CREDENTIAL; claiming a job for
+    # that run would only release it again (空转).  Idle without claiming.
+    echo "$(date -Is) worker $WID no CodeFlow credential (env/.runtime/env); idle ${PAUSED_IDLE_SEC}s (no request spent)" >>"$LOG"
+    sleep "$PAUSED_IDLE_SEC"
+    continue
+  fi
   rm -f "$MY_SECTION"
+  SECTION_TEXT=""
   if ! python3 "$CONSUMER" --wid "$WID" --claim --out "$MY_SECTION" >>"$LOG" 2>&1; then
     echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
   fi
@@ -400,7 +453,12 @@ except Exception: print("")' 2>/dev/null || true)
   fi
   rm -f "$EVENTS" 2>/dev/null || true
 
-  # 3) Verdict from the run's own final answer.
+  # 3) Verdict from the run's own final answer.  A worker that never saw the
+  #    job's content (credential error, empty answer, hit max_turns) must not
+  #    settle it: a verdict like "no-work: nothing to review" is not a review.
+  if [[ -z "${SECTION_TEXT:-}" ]]; then
+    SECTION_TEXT=$(sed -n '2,$p' "$MY_SECTION" 2>/dev/null | tr '\n' ' ' || true)
+  fi
   PARSE=$(python3 - "$FINAL_TEXT" <<'PY' 2>/dev/null || printf '%s\n%s\n' '' ''
 import re, sys
 text = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -449,6 +507,9 @@ PY
   elif [[ -z "$VERDICT" ]]; then
     echo "$(date -Is) worker $WID run=$runs rc=$rc finished without VERDICT (model err: ${ERR:0:160}); releasing job $JOB" >>"$LOG"
     python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "no verdict rc=$rc" >>"$LOG" 2>&1 || true
+  elif [[ -n "$SECTION_TEXT" ]] && ! content_seen "$FINAL_TEXT" "$SECTION_TEXT"; then
+    echo "$(date -Is) worker $WID run=$runs verdict=$VERDICT but never quoted the job; releasing $JOB" >>"$LOG"
+    python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "verdict without reading the job" >>"$LOG" 2>&1 || true
   else
     python3 "$CONSUMER" --commit --wid "$WID" --keys "$KEYS" --verdict "$VERDICT" \
       --evidence "$EVIDENCE" >>"$LOG" 2>&1 || true

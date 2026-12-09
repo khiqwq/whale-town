@@ -126,6 +126,14 @@ _FINDING_RE = re.compile(
     r"|if\s+|for\s+|while\s+|==|!=\s|\bNone\b|\bnull\b)"
 )
 _NEGATION_RE = re.compile(r"(不成立|不存在|无此|无法复现|not reproducible|does not exist)")
+# Performance findings ("去掉 transfer 前的 get_resident 双查") name no file:line,
+# so they were dropped as "no-evidence" and the game-lane advice (most of the
+# hammer's output) never reached a worker.  They are verifiable when they name
+# a concrete HTTP call/endpoint: the worker can grep the repo for it.
+_NET_RE = re.compile(
+    r"(https?://|/api/[\w/-]+|\b(GET|POST|PUT|PATCH|DELETE)\s+/[\w/{}-]+"
+    r"|`?[a-z_]{3,40}`?\s*(?:接口|端点|endpoint|请求|调用|API)|(?:接口|端点)\s*`?[a-z_]{3,40})"
+)
 # Slogans/summaries that contain no verifiable claim at all.
 _SLOGAN_RE = re.compile(
     r"^(紧急|优先|注意|建议|记住|保持|继续|加油|收到|明白|好的|ok|done|完成|无|暂无)"
@@ -393,13 +401,14 @@ def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, 
         return None, "slogan"
     prompt = normalize_text(row.get("prompt") or row.get("prompt_text"))
     tag = str(row.get("tag") or "rpm")[:24]
+    network = bool(_NET_RE.search(content))
     if source == "advisories":
         # Play advice ("3 farming priorities") has no verifiable evidence: the
         # worker could only restate it, which is exactly 答完即丢.  Only tagged
         # code findings and untagged answers that name a location qualify.
-        if tag not in TAGS and not file_anchors(content):
+        if tag not in TAGS and not file_anchors(content) and not network:
             return None, "no-evidence"
-        if not _FINDING_RE.search(content):
+        if not (_FINDING_RE.search(content) or network):
             return None, "no-evidence"
     anchors = file_anchors(content)
     if source == "findings":

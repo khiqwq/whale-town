@@ -3851,3 +3851,263 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
         ),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::util::DirtyTracker;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+    /// Temp state dir that never touches the real `state/` (see `playbook_block`'s
+    /// integration test in `tests/core_unit_suite.rs` for the same pattern).
+    struct TempStateDir {
+        path: PathBuf,
+    }
+
+    impl TempStateDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mingyue-tools-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self { path: dir }
+        }
+
+        fn state_dir(&self) -> PathBuf {
+            self.path.join("state")
+        }
+    }
+
+    impl Drop for TempStateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn test_cfg() -> Value {
+        json!({
+            "lanes": [
+                {"id": "hub", "name": "中枢", "residents": [], "verbs": [], "brain": true},
+                {"id": "farm", "name": "农田", "residents": [], "verbs": [], "brain": true},
+                {"id": "park", "name": "公园", "residents": [], "verbs": [], "brain": false}
+            ]
+        })
+    }
+
+    /// Minimal `HubContext` around a temp `state_dir`, wired exactly like
+    /// `app.rs` does (minus the LLM brains). Nothing here talks to the network.
+    fn test_ctx(state_dir: &Path) -> Arc<HubContext> {
+        use wt_protocol::{ClientConfig, CredentialStore, WhaleClient};
+
+        std::fs::create_dir_all(state_dir).unwrap();
+        let cred_dir = state_dir.join("credentials");
+        let cfg = test_cfg();
+        let dirty = Arc::new(DirtyTracker::new());
+        let bus = Arc::new(Bus::new(Some(state_dir.join("events.jsonl")), 64));
+        let policy = Arc::new(crate::policy::Policy::new(state_dir, dirty.clone()));
+        let world = Arc::new(WorldCache::new(state_dir, dirty.clone()));
+        let cred_store = Arc::new(CredentialStore::new(&cred_dir));
+        let client = WhaleClient::new(
+            ClientConfig::default()
+                .with_base_url("http://127.0.0.1:0")
+                .with_backoff_scale(0.05),
+        )
+        .unwrap();
+        let roster = Arc::new(crate::roster::Roster::new(
+            cfg.clone(),
+            &[],
+            state_dir,
+            dirty.clone(),
+        ));
+        let team = Arc::new(crate::team::Team::new(
+            state_dir,
+            bus.clone(),
+            roster.clone(),
+            dirty.clone(),
+        ));
+        let memory = Arc::new(crate::memory::Memory::new(state_dir, dirty.clone()));
+        let inbox = Arc::new(crate::inbox::Inbox::new(
+            client.clone(),
+            cred_store.clone(),
+            roster.clone(),
+        ));
+        let possess = crate::possess::Possession::new(
+            state_dir,
+            bus.clone(),
+            roster.clone(),
+            policy.clone(),
+            dirty.clone(),
+            45.0,
+        );
+        let wo_cfg = wt_wo::WoConfig::from_env()
+            .with_repo_root(state_dir)
+            .with_state_dir(state_dir)
+            .with_cred_dir(&cred_dir)
+            .with_base_url("http://127.0.0.1:0")
+            .with_backoff_scale(0.05);
+        let engine = crate::engine::Engine::new(
+            wt_wo::WoExecutor::with_shared(wo_cfg, client.clone(), cred_store.clone()),
+            "observe",
+            state_dir,
+            bus.clone(),
+            roster.clone(),
+            policy.clone(),
+            world.clone(),
+            dirty.clone(),
+        );
+        let accounts = crate::accounts::Accounts::new(
+            state_dir,
+            cred_dir,
+            cred_store.clone(),
+            client.clone(),
+            bus.clone(),
+            roster.clone(),
+            team.clone(),
+            policy.clone(),
+            dirty.clone(),
+            Arc::new(|_: &str| None),
+            Arc::new(|| "observe".to_string()),
+            "test".to_string(),
+            "res".to_string(),
+            1,
+        );
+        HubContext::new(
+            cfg,
+            true,
+            state_dir.to_path_buf(),
+            state_dir.to_path_buf(),
+            "http://127.0.0.1:0".to_string(),
+            dirty,
+            bus,
+            cred_store,
+            client,
+            world,
+            roster,
+            policy,
+            team,
+            memory,
+            inbox,
+            possess,
+            engine,
+            accounts,
+        )
+    }
+
+    fn non_empty_lines(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    // 1. done file -> ids set, and mark_focus_done sanitises + skips empties.
+    #[test]
+    fn focus_done_ids_roundtrip() {
+        let tmp = TempStateDir::new("focus-roundtrip");
+        let state_dir = tmp.state_dir();
+        let ctx = test_ctx(&state_dir);
+
+        let focus_dir = state_dir.join("rpm").join("focus");
+        std::fs::create_dir_all(&focus_dir).unwrap();
+        std::fs::write(focus_dir.join("2026-12-09.txt"), "a\n  b  \n\nc\n").unwrap();
+
+        let got = focus_done_ids(&ctx, "2026-12-09");
+        let want: HashSet<String> = ["a", "b", "c"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(got, want);
+        assert!(focus_done_ids(&ctx, "2026-12-08").is_empty());
+
+        mark_focus_done(&ctx, "2026-12-10", &["x  y", "", "z"]);
+        let lines = non_empty_lines(&focus_dir.join("2026-12-10.txt"));
+        assert_eq!(lines, vec!["x_y".to_string(), "z".to_string()]);
+        // The empty id must not be written at all (not even as a blank line).
+        let raw = std::fs::read_to_string(focus_dir.join("2026-12-10.txt")).unwrap();
+        assert_eq!(raw, "x_y\nz\n", "unexpected done file content: {raw:?}");
+
+        let got = focus_done_ids(&ctx, "2026-12-10");
+        let want: HashSet<String> = ["x_y", "z"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(got, want);
+
+        let _ = std::fs::remove_dir_all(&tmp.path);
+    }
+
+    // 2. Only unread CodeFlow focus broadcasts become focus pointers; newest
+    //    first; text bounded to 600 chars.
+    #[test]
+    fn fresh_focus_pointers_filters() {
+        let tmp = TempStateDir::new("focus-pointers");
+        let state_dir = tmp.state_dir();
+        let ctx = test_ctx(&state_dir);
+        let team = crate::team::Team::new(
+            &state_dir,
+            ctx.bus.clone(),
+            ctx.roster.clone(),
+            ctx.dirty.clone(),
+        );
+
+        // Not a focus pointer: ordinary chat from the hub.
+        let r = team.send("hub", "all", "普通聊天：今天一切正常", "chat", None);
+        assert_eq!(r.get("ok").and_then(Value::as_bool), Some(true), "{r}");
+
+        // `Team::send` cannot carry an `ids` array, so the pointer comes back
+        // with an empty ids vec.
+        let r = team.send("codeflow", "all", "【CodeFlow 顾问】- 把 X 改成 Y", "focus", None);
+        assert_eq!(r.get("ok").and_then(Value::as_bool), Some(true), "{r}");
+        let first = team.send("codeflow", "all", "【CodeFlow 顾问】- 把 Z 改成 W", "focus", None);
+        assert_eq!(first.get("ok").and_then(Value::as_bool), Some(true), "{first}");
+
+        // A long message must be bounded to <= 600 chars.
+        let long = format!("【CodeFlow 顾问】- {}", "很长的建议".repeat(400));
+        let r = team.send("codeflow", "all", &long, "focus", None);
+        assert_eq!(r.get("ok").and_then(Value::as_bool), Some(true), "{r}");
+
+        // A focus-looking message from the hub is not a CodeFlow pointer.
+        let r = team.send("hub", "all", "【CodeFlow 顾问】- 中枢冒充", "focus", None);
+        assert_eq!(r.get("ok").and_then(Value::as_bool), Some(true), "{r}");
+
+        let got = fresh_focus_pointers(&ctx, 10);
+        assert_eq!(got.len(), 3, "expected 3 focus pointers, got {got:?}");
+        assert!(got[0].0.contains("Z 改成 W"), "newest first: {got:?}");
+        assert!(got[1].0.contains("X 改成 Y"), "second newest: {got:?}");
+        assert!(got[2].0.starts_with("【CodeFlow"), "{got:?}");
+        assert!(got.iter().all(|(_, ids)| ids.is_empty()), "{got:?}");
+        for (text, _) in &got {
+            assert!(text.chars().count() <= 600, "pointer text not bounded: {}", text.chars().count());
+        }
+        assert!(!got.iter().any(|(t, _)| t.contains("普通聊天")));
+        assert!(!got.iter().any(|(t, _)| t.contains("中枢冒充")));
+
+        assert_eq!(fresh_focus_pointers(&ctx, 2).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&tmp.path);
+    }
+
+    // 3. mark_focus_done -> focus_done_ids roundtrip with distinct ids.
+    #[test]
+    fn mark_focus_done_then_done_ids() {
+        let tmp = TempStateDir::new("focus-mark");
+        let state_dir = tmp.state_dir();
+        let ctx = test_ctx(&state_dir);
+
+        mark_focus_done(&ctx, "2026-12-11", &["task-1", "task-2", "task-3"]);
+        let got = focus_done_ids(&ctx, "2026-12-11");
+        let want: HashSet<String> = ["task-1", "task-2", "task-3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(got, want);
+        assert!(focus_done_ids(&ctx, "2026-12-12").is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp.path);
+    }
+}
