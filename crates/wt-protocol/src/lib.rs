@@ -10,12 +10,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use reqwest::Method;
 
+// Types, then functions, then constants (rustfmt-stable grouping; no API change).
+pub use client::{classify_error, parse_api_error, redact_token};
 pub use client::{
-    classify_error, parse_api_error, redact_token, BackpressureLimiter, BackpressureSlot,
-    CircuitBreaker, CircuitState, ClientConfig, ErrorClass, LatencyTracker, OpClass,
-    ParsedApiError, RawHttpOutcome, TimeoutTiers, WhaleClient, WtApiError, BENIGN_WAKE_CODES,
-    DEFAULT_BASE_URL, MAX_TRANSIENT_WAIT_SEC,
+    BackpressureLimiter, BackpressureSlot, CircuitBreaker, CircuitState, ClientConfig, ErrorClass,
+    LatencyTracker, OpClass, ParsedApiError, RawHttpOutcome, TimeoutTiers, WhaleClient, WtApiError,
 };
+pub use client::{BENIGN_WAKE_CODES, DEFAULT_BASE_URL, MAX_TRANSIENT_WAIT_SEC};
 pub use creds::{AccountCred, CredError, CredentialStore};
 pub use domain::{
     batch_mining_crowding_exemption_pct, estimate_eat_recovery, grid_block, grid_block_with_dim,
