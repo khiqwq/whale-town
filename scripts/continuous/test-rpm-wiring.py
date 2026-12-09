@@ -323,6 +323,70 @@ def main() -> int:
             env=env_c, capture_output=True, text=True, check=True,
         ).stdout
         assert "cargo test -p wt-protocol" in got_c, got_c
+
+        # 12. Regression (答完即丢 空转): a consult row (--add-entries) was an
+        #     ordinary insight, so once its owner committed it the row became
+        #     claimable again after RPM_INSIGHT_REUSE_SEC and a worker re-derived
+        #     a done answer.  --owner must make it one-shot like an advisories
+        #     row, while the owner's own live (uncommitted) claim stays visible.
+        c_ins = os.path.join(tmp, "consult-insights.json")
+        c_con = os.path.join(tmp, "rpm", "consult.json")
+        env_c2 = dict(
+            env_zero,
+            RPM_INSIGHTS_PATH=c_ins,
+            RPM_CONSUMED_PATH=c_con,
+            DSH_ANALYZE_WORKERS="6",
+            DSH_EDIT_WORKERS="2",
+            # A supervisor-launched shell exports WHALE_ROOT; the consumer
+            # derives its advisories default from it, so leaving it inherited
+            # made this check claim a row from the *live* store instead of
+            # this temp dir (the consult row then looked missing).
+            WHALE_ROOT=tmp,
+        )
+        c_text = "`scripts/continuous/dsh-worker-loop.sh:660` consult row 空转 fixture"
+        ans = os.path.join(tmp, "consult-answer.txt")
+        Path(ans).write_text(c_text + "\n", encoding="utf-8")
+        add = subprocess.run(
+            [sys.executable, str(CONSUMER), "--add-entries", "--wid", "a4",
+             "--owner", "a4", "--texts-file", ans, "--print-keys"],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        c_key = add.stdout.splitlines()[0] if add.stdout.splitlines() else ""
+        assert c_key, f"--add-entries printed no key: {add.stderr}"
+        store = json.loads(Path(c_ins).read_text())
+        assert store["top"][0].get("owner") == "a4", store["top"][0]
+
+        def claim(wid):
+            return _parse_keys(subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", wid],
+                env=env_c2, capture_output=True, text=True, check=True,
+            ).stdout)
+
+        assert c_key in claim("a4"), "owner cannot see its own live consult claim"
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--commit", "--wid", "a4", "--keys", c_key],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        assert c_key not in claim("a4"), (
+            "committed consult row was re-offered to its owner (空转)"
+        )
+        assert c_key not in claim("e0"), (
+            "committed consult row was re-offered to another worker (空转)"
+        )
+
+        # 12b. ... and the same answer is not re-published with its old
+        #      consumed stamp attached (the duplicate was re-addable once the
+        #      row left rpm-insights.json, because only ``top`` was checked).
+        Path(c_ins).write_text(json.dumps({"top": []}), encoding="utf-8")
+        add2 = subprocess.run(
+            [sys.executable, str(CONSUMER), "--add-entries", "--wid", "a4",
+             "--owner", "a4", "--texts-file", ans, "--print-keys"],
+            env=env_c2, capture_output=True, text=True, check=True,
+        )
+        assert not add2.stdout.strip(), (
+            f"a consumed answer was re-added as a fresh claim: {add2.stdout!r}"
+        )
+        assert c_key not in claim("e0"), "re-added consumed row became claimable"
     print(
         "PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 "
         "re-dispatch) + write_stats() without explicit queues"
