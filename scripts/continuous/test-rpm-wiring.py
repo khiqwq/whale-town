@@ -95,6 +95,22 @@ def main() -> int:
         assert not again.splitlines()[0][len("KEYS:"):].strip(), (
             f"committed answer was re-fed immediately:\n{again}"
         )
+
+        # An answer that names a path which does not exist must say so: the
+        # worker cannot verify a location that was never written.
+        bogus = "scripts/continuous/nope.py:58 里 setattr 后重建路径"
+        assert adv.add("p2", "code", "review setattr", bogus, "stop", {}) is True
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "未核实路径" in out and "scripts/continuous/nope.py" in out, out
+        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        assert keys, out
     print("PASS hammer -> advisories -> consumer claim/commit")
     return 0
 

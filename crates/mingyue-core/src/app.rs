@@ -66,6 +66,37 @@ impl Default for AppOptions {
     }
 }
 
+/// Only accept a single filename stem for receipt lookups. `wo_id` arrives URL-decoded
+/// from the unauthenticated `/team/receipt/{wo_id}` route and is joined onto
+/// `state/wo/done`, so anything path-like must be rejected *before* the join.
+///
+/// Stricter than "no `/`": `.` and `..` are refused outright, a dot may only separate
+/// interior runs (`a.b` ok, `.a` / `a.` / `a..b` not), and every other char must be
+/// ASCII alphanumeric, `-` or `_`.
+fn is_safe_receipt_id(wo_id: &str) -> bool {
+    if wo_id.is_empty() || wo_id.len() > 96 || wo_id == "." || wo_id == ".." {
+        return false;
+    }
+    let mut prev: Option<char> = None;
+    let mut prev_dot = false;
+    for c in wo_id.chars() {
+        let ok = if c == '.' {
+            !prev_dot && prev.is_some()
+        } else {
+            c.is_ascii_alphanumeric() || c == '-' || c == '_'
+        };
+        if !ok {
+            return false;
+        }
+        prev_dot = c == '.';
+        prev = Some(c);
+    }
+    // First and last char must be alphanumeric (no leading dot already covered above).
+    let first = wo_id.chars().next().unwrap_or_default();
+    let last = prev.unwrap_or_default();
+    first.is_ascii_alphanumeric() && last.is_ascii_alphanumeric()
+}
+
 pub struct MingyueApp {
     pub ctx: Arc<HubContext>,
     pub tools: Arc<ToolRegistry>,
@@ -835,6 +866,9 @@ impl MingyueApp {
     }
 
     pub fn receipt(&self, wo_id: &str) -> Option<Value> {
+        if !is_safe_receipt_id(wo_id) {
+            return None;
+        }
         let paths = &self.ctx.engine.executor().config().paths;
         for dry in [false, true] {
             let p = paths.receipt_path(wo_id, dry);
@@ -1405,5 +1439,28 @@ impl MingyueApp {
             }
             other => json!({"ok": false, "error": format!("未知操作 {other}")}),
         }
+    }
+}
+
+#[cfg(test)]
+mod receipt_id_tests {
+    use super::is_safe_receipt_id;
+
+    #[test]
+    fn accepts_single_filename_stems() {
+        for ok in ["wo_01", "WO-2", "a", "wo.2026.01", "lst_22657e2e71"] {
+            assert!(is_safe_receipt_id(ok), "{ok:?} should be accepted");
+        }
+    }
+
+    #[test]
+    fn rejects_traversal_and_path_like_ids() {
+        for bad in [
+            "", ".", "..", "...", "a.", "a..b", ".a", "a/../b", "../etc/passwd", "a/b", "a\\b",
+            "a b", "a\0b", "wo.1.",
+        ] {
+            assert!(!is_safe_receipt_id(bad), "{bad:?} must be rejected");
+        }
+        assert!(!is_safe_receipt_id(&"a".repeat(97)));
     }
 }
