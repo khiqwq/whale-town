@@ -47,7 +47,9 @@ def pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return pathlib.Path(f'/proc/{int(pid)}').exists()
+        # kill(pid, 0) raised EPERM only because the process exists but is owned
+        # by another user, so it is alive regardless of /proc visibility.
+        return True
     except Exception:
         return False
 

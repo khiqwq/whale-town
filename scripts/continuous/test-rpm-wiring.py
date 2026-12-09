@@ -62,8 +62,15 @@ def main() -> int:
             ("INSIGHTS_PATH", os.path.join(tmp, "insights.json")),
         ):
             setattr(hammer, name, value)
-        hammer.ADVISORIES = hammer.AdvisoryQueue(adv_path)
+        # ADVISORIES/RESPONSES are bound at import time to the *old* paths, so
+        # rebuilding them from hammer.<PATH> here is what keeps the test off the
+        # live files -- and lets the consumer (which reads adv_path) see rows.
+        hammer.ADVISORIES = hammer.AdvisoryQueue(hammer.ADVISORIES_PATH)
         hammer.RESPONSES = hammer.ResponseStore(hammer.RESPONSES_PATH)
+        assert hammer.ADVISORIES.path == adv_path, (
+            f"ADVISORIES queue still points at {hammer.ADVISORIES.path}; "
+            "rebind it from ADVISORIES_PATH like RESPONSES"
+        )
         adv = hammer.ADVISORIES
         text = "`crates/mingyue-core/src/engine.rs:42` verb_label 兜底分支缺单测"
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is True

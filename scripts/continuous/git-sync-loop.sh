@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 # Durable, single-instance git sync loop.
 set -euo pipefail
+
+# Temporary hold: this loop auto-commits AND `git push origin HEAD:main`s every
+# cycle, which violates the "no push / edits only on your own branch" rule for
+# the current read-only analysis run.  Set GIT_SYNC_HOLD=0 (or delete this
+# block) to restore normal behaviour.  Placed before any git invocation.
+if [[ "${GIT_SYNC_HOLD:-1}" != "0" ]]; then
+  echo "$(date -Is) git-sync HOLD active (GIT_SYNC_HOLD=${GIT_SYNC_HOLD:-1}); no commit/push" >&2
+  while [[ -e "${WHALE_ROOT:-/workspace/whale-town}/.runtime/GIT_SYNC_HOLD" ]]; do sleep 30; done
+  exit 0
+fi
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
 LOG="$RUNTIME/logs/git-sync.log"
