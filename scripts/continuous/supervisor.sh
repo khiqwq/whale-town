@@ -65,10 +65,13 @@ export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
-if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
+if [[ -e "$RUNTIME/RPM_RESUME" ]]; then
+  export RPM_PAUSED=0
+  rm -f "$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+elif [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
-  printf 'paused_at=%s reason=supervisor:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+  printf 'paused_at=%s reason=%s:RPM_PAUSED=%s\n' "$(date -Is)" "supervisor" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
 fi
 SELF_PID="$$"
 STRAY_REAP="${DSH_STRAY_REAP:-1}"

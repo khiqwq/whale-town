@@ -435,6 +435,26 @@ fn test_lint_rules_starter_shapes_presence_evidence_and_v15_exemptions() {
     let rep = lint_json(&w_starter, None, &store, &opts);
     assert!(rep.errors.iter().any(|e| e.contains("个人储物柜仅限本人")));
 
+    // 1b. `wh`/`grid` roots both put the grid id in segment[0] (no literal `"grid"` prefix segment),
+    //     so `all_referenced_grids` must keep both ids for receipt snapshot trimming.
+    let w_wh = make_order(
+        "WO-T-whgrid",
+        "mfarm",
+        json!([{"eat": {"food": "POTATO", "tier": "FINE", "qty": 1}}]),
+        json!([r#"me.block == "3,3""#]),
+        json!([
+            r#"delta(wh["A:3,3:0,0"].goods.POTATO.FINE) == -1"#,
+            r#"delta(grid["A:3,3:1,1"].ore) == 1"#
+        ]),
+        "测试 tape:unit",
+        None,
+    );
+    let rep_wh = lint_json(&w_wh, None, &store, &opts);
+    assert!(rep_wh.errors.is_empty(), "unexpected errors: {:?}", rep_wh.errors);
+    let grids = rep_wh.all_referenced_grids();
+    assert!(grids.contains("A:3,3:0,0"), "wh grid missing from {grids:?}");
+    assert!(grids.contains("A:3,3:1,1"), "grid grid missing from {grids:?}");
+
     // 2. Multiple shape errors collected in one pass
     let w_bad = make_order(
         "WO-T-bad",
