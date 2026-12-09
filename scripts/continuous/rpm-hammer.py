@@ -130,8 +130,11 @@ FALLBACK_MAX_TOKENS = max(
     MAX_TOKENS, _env_int("RPM_FALLBACK_MAX_TOKENS", MAX_TOKENS * 4)
 )
 # DeepSeek-V4 Flash burns reasoning into max_tokens; force none so content can
-# finish with stop.  If the server rejects the field we fall back globally.
-REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
+# finish with stop.  Any other value (or an empty one, which omitted the field
+# from the payload) is thinking -- clamp to "none" instead of trusting env.
+REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip().lower()
+if REASONING_EFFORT != "none":
+    REASONING_EFFORT = "none"
 
 # How often the built-in pool (grounded excerpt windows) is rebuilt in-process.
 POOL_REFRESH_SEC = max(0, _env_int("RPM_POOL_REFRESH_SEC", 600))
@@ -773,6 +776,9 @@ class Stats:
         self.pause_episodes = 0
         # Re-asks issued for a prompt whose previous answer was unusable.
         self.reasks = 0
+        # Prompts skipped *before* a slot because every answer would be "cap"
+        # (0 requests spent; the old path paid for the request and dropped it).
+        self.saturated_skips = 0
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
         self.attempt_window: deque[float] = deque(maxlen=MAX_WINDOW)
         self.usable_window: deque[float] = deque(maxlen=MAX_WINDOW)
@@ -892,6 +898,10 @@ class Stats:
     def record_reask(self) -> None:
         with self.lock:
             self.reasks += 1
+
+    def record_saturated_skip(self) -> None:
+        with self.lock:
+            self.saturated_skips += 1
 
     def snapshot(self) -> dict:
         now = time.monotonic()
@@ -1141,6 +1151,21 @@ class ResponseStore:
         except OSError as exc:
             log_rare(f"responses load failed: {exc}")
 
+    def saturated(self, prompt_id: str) -> bool:
+        """True when this prompt can no longer yield a persisted answer.
+
+        ``record`` returns "cap" for every further answer once a prompt has
+        ``MAX_UNIQUE_PER_PROMPT`` distinct contents, so each extra request for
+        it is spent and thrown away (答完即丢).  The worker asks this before
+        taking a slot and skips the prompt instead.
+        """
+        with self.lock:
+            self._ensure_loaded()
+            return (
+                len(self.per_prompt.get(str(prompt_id), ()))
+                >= MAX_UNIQUE_PER_PROMPT
+            )
+
     def record(
         self,
         prompt_id: str,
@@ -1220,9 +1245,9 @@ class AdvisoryQueue:
     ``advisories`` in stats but never wrote the file, so every answer that was
     not re-read from responses.jsonl was effectively discarded (答完即丢).
 
-    One line per unique (prompt_id, content) pair, same dedupe key as
-    ResponseStore, so the queue and responses.jsonl never disagree.  The file
-    is truncated to its newest tail once it grows past RPM_ADVISORIES_MAX_BYTES.
+    One line per unique content (see ``_key``): the same insight answered for
+    two prompts is one work item.  The file is truncated to its newest tail
+    once it grows past RPM_ADVISORIES_MAX_BYTES.
     """
 
     def __init__(self, path: str = ADVISORIES_PATH) -> None:
@@ -1233,6 +1258,17 @@ class AdvisoryQueue:
         self.duplicates = 0
         self.errors = 0
         self._loaded = False
+
+    @staticmethod
+    def _key(prompt_id: str, content: str) -> str:
+        """Content-only dedupe key, matching rpm-consumer.py's ``insight_key``.
+
+        The consumer keys advisories rows on the normalized text alone (it
+        cannot see ``prompt_id``), so keying on ``(prompt_id, content)`` here
+        wrote the same insight once per prompt: N identical rows, N worker
+        runs, N-1 of them only able to answer NO-WORK (答完即丢 空转).
+        """
+        return dedupe_key(re.sub(r"\s+", " ", str(content or "")).strip())
 
     def _ensure_loaded(self) -> None:
         if self._loaded:
@@ -1253,7 +1289,7 @@ class AdvisoryQueue:
                     prompt_id = str(row.get("prompt_id") or "")
                     content = row.get("content")
                     if prompt_id and isinstance(content, str):
-                        self.seen.add(ResponseStore._key(prompt_id, content))
+                        self.seen.add(self._key(prompt_id, content))
         except FileNotFoundError:
             pass
         except OSError as exc:
@@ -1311,7 +1347,7 @@ class AdvisoryQueue:
         if len(text) < 2:
             return False
         prompt_id = str(prompt_id)
-        key = ResponseStore._key(prompt_id, text)
+        key = self._key(prompt_id, text)
         with self.lock:
             self._ensure_loaded()
             if key in self.seen:
@@ -1883,7 +1919,12 @@ def perform(
                 # Feed the reviewed work queue too: taskboard.py reads
                 # advisories.jsonl, so a persisted answer reaches a dsh worker
                 # even after responses.jsonl rotates past it.
-                if outcome == "persisted":
+                # Not just "persisted": a duplicate confirms a row that is
+                # already in responses.jsonl, which rotates and is then
+                # invisible to the consumer -- the answer existed only in the
+                # rotated file.  The advisory queue dedupes on its own, so
+                # re-offering a duplicate here is free, not 空转.
+                if outcome in ("persisted", "duplicate"):
                     ok = ADVISORIES.add(
                         prompt_id,
                         tag,
@@ -1998,6 +2039,15 @@ def worker(endpoint: Endpoint) -> None:
         # Honour RPM_PAUSED / .runtime/RPM_PAUSED before spending a slot.
         if not wait_while_paused():
             break
+        # Never spend a slot on a prompt whose every answer would be "cap":
+        # pick first, then reserve.  next_prompt() round-robins, so a saturated
+        # prompt is skipped for the others instead of costing a request.
+        item = next_prompt()
+        if RESPONSES.saturated(item["prompt_id"]):
+            STATS.record_saturated_skip()
+            if not stop.wait(0.05):
+                continue
+            break
         if not STATS.try_start_request():
             # Another worker owns the final request; it will set stop.
             break
@@ -2008,7 +2058,6 @@ def worker(endpoint: Endpoint) -> None:
             STATS.finish_request()
             break
         try:
-            item = next_prompt()
             tries = 1
             while True:
                 outcome = perform(
@@ -2497,6 +2546,11 @@ def selftest() -> int:
             assert adv.add("p1", "code", "q", "答案一", "stop", {}) is True
             assert adv.add("p1", "code", "q", "答案一 ", "stop", {}) is False
             assert adv.add("p1", "code", "q", "答案二", "stop", {}) is True
+            # The same insight answered for a *different* prompt is still one
+            # work item: the consumer keys rows on content alone, so a
+            # (prompt_id, content) key here wrote N rows that only one worker
+            # could ever act on (the rest could only answer NO-WORK).
+            assert adv.add("p2", "code", "other", "答案二", "stop", {}) is False
             restarted = AdvisoryQueue(adv_path)
             assert restarted.add("p1", "code", "q", "答案一", "stop", {}) is False
             with open(adv_path, encoding="utf-8") as handle:
@@ -2507,6 +2561,11 @@ def selftest() -> int:
             assert payload["advisories_written"] == 2
             assert payload["advisories_queue"] == adv_path
         print("PASS advisories work queue")
+
+        # reasoning_effort is never anything but "none" on the wire, whatever
+        # the environment says: an empty/typo'd RPM_REASONING_EFFORT used to
+        # omit the field (CodeFlow reads that as thinking) or send it verbatim.
+        assert REASONING_EFFORT == "none", REASONING_EFFORT
 
         # Playbook: published in the "- [tag] text" shape that
         # crates/mingyue-core/src/tools.rs::playbook_block parses, and never
