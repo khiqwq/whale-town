@@ -486,6 +486,8 @@ while (( runs < MAX_RUNS )); do
   # commit keys for a run that never answered.
   RUN_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-run-${WID}.XXXXXX" 2>/dev/null || true)
   DSH_RESUME_SID=""
+  # Reset per run: a resume output from a previous run must never be replayed.
+  RESUMED_OUT=""
   {
     echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
@@ -532,14 +534,26 @@ while (( runs < MAX_RUNS )); do
       if [[ -n "$SID" ]]; then
         echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
         resume_rc=0
+        RESUME_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-resume-${WID}.XXXXXX" 2>/dev/null || true)
         timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --session-id "$SID" \
           --approval-policy never --permission-mode danger-full-access \
-          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" >>"$LOG" 2>&1 \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" \
+          >"${RESUME_OUT_FILE:-/dev/null}" 2>&1 \
           || resume_rc=$?
+        # Tee the resume into the log AND into this run's output, so LAST_OUT /
+        # the NO-WORK scan below see the conclusion the resume produced.
+        if [[ -n "${RESUME_OUT_FILE:-}" && -s "$RESUME_OUT_FILE" ]]; then
+          cat "$RESUME_OUT_FILE" >>"$LOG" 2>/dev/null || true
+          RUN_OUT+=$'\n'"$(tail -n 2000 "$RESUME_OUT_FILE" 2>/dev/null || true)"
+        fi
         echo "dsh_resume_exit:$resume_rc" >>"$LOG"
         # A failed resume must not count as "finished": keep the keys
         # claimable instead of blocking them for RPM_INSIGHT_REUSE_SEC.
         if [[ "$resume_rc" -ne 0 ]]; then rc=124; fi
+        # Only a SUCCESSFUL resume replaces the conclusion; otherwise this run
+        # keeps its original LAST_OUT below.
+        if [[ -s "${RESUME_OUT_FILE:-}" ]]; then RESUMED_OUT="$RESUME_OUT_FILE"; fi
+        rm -f "${RESUME_OUT_FILE:-}" 2>/dev/null || true
       fi
     fi
   fi
@@ -547,8 +561,15 @@ while (( runs < MAX_RUNS )); do
   cd "$ROOT"
   # Keep the final message (the 结论 the next run replays) before discarding the
   # per-run file.  The log itself is append-only and shared across runs.
-  if [[ "$MODE" == "analyze" && -s "$RUN_OUT_FILE" ]]; then
-    tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+  # Ordering matters: this used to run BEFORE the transient-error resume above,
+  # so a resumed run's conclusion was never replayed -- 答完即丢 at the last hop.
+  # After a successful resume the resume's own output is the real conclusion.
+  if [[ "$MODE" == "analyze" ]]; then
+    if [[ -n "${RESUMED_OUT:-}" ]]; then
+      tail -c "$REPLAY_CHARS" "$RESUMED_OUT" >"$LAST_OUT" 2>/dev/null || true
+    elif [[ -s "$RUN_OUT_FILE" ]]; then
+      tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+    fi
   fi
   rm -f "$RUN_OUT_FILE" 2>/dev/null || true
 
