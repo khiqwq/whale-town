@@ -281,6 +281,16 @@ fn playbook_block(ctx: &HubContext) -> String {
     let Ok(txt) = std::fs::read_to_string(path) else {
         return String::new();
     };
+    format_playbook(&txt)
+}
+
+/// Render the playbook markdown as a bounded advisory block ('' when empty).
+///
+/// Every entry must point at a real location: an advisory that names no
+/// `path`/`file:line` cannot be verified, so workers can only answer 不成立
+/// and the CodeFlow request that produced it was spent for nothing.  Entries
+/// are emitted verbatim (never rewritten) so the file:line stays clickable.
+fn format_playbook(txt: &str) -> String {
     let mut lines: Vec<String> = Vec::new();
     for raw in txt.lines() {
         let line = raw.trim();
@@ -289,6 +299,12 @@ fn playbook_block(ctx: &HubContext) -> String {
         }
         let line = line.trim_start_matches('-').trim();
         if line.is_empty() {
+            continue;
+        }
+        // A bare `[tag]` + prose with no location marker (a file path such as
+        // `crates/x.rs` or `x.rs:12`) is unverifiable: skip it rather than
+        // burn a worker run on it.
+        if !line.contains(".rs") && !line.contains(".py") && !line.contains(".sh") {
             continue;
         }
         let clipped: String = line.chars().take(180).collect();
@@ -3921,4 +3937,45 @@ fn build_all_40_tools() -> Vec<Arc<dyn AgentTool>> {
             },
         ),
     ]
+}
+
+#[cfg(test)]
+mod playbook_tests {
+    use super::format_playbook;
+
+    #[test]
+    fn keeps_located_entries_and_drops_unverifiable_ones() {
+        let txt = "# 团队顾问建议\n\
+                   <!-- ts=1 unique=2 -->\n\
+                   - [code] 把 WorldCache 键改为 u64 哈希\n\
+                   - [code] crates/wt-protocol/src/creds.rs:50 加 skip_serializing\n\
+                   - [code] 建议改 scripts/continuous/rpm-hammer.py 的调度\n";
+        let block = format_playbook(txt);
+        assert!(block.contains("creds.rs:50"), "{block}");
+        assert!(block.contains("rpm-hammer.py"), "{block}");
+        // No file/line => a worker can only answer 不成立, so it must not
+        // reach the prompt at all.
+        assert!(!block.contains("WorldCache"), "{block}");
+        assert!(!block.contains("ts=1"), "{block}");
+    }
+
+    #[test]
+    fn empty_or_unlocated_playbook_renders_nothing() {
+        assert_eq!(format_playbook(""), "");
+        assert_eq!(format_playbook("# 只有标题\n- [code] 没有位置\n"), "");
+    }
+
+    #[test]
+    fn caps_entries_and_clips_each_line() {
+        let long = format!("- [code] crates/x.rs:1 {}", "a".repeat(400));
+        let txt = (0..20)
+            .map(|_| long.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let block = format_playbook(&txt);
+        // One header separator plus 9 entry separators = 10 entries.
+        assert_eq!(block.matches("\n- ").count(), 10, "{block}");
+        // 10 clipped entries + header + separators, far below 10 raw lines.
+        assert!(block.chars().count() < 10 * 190, "entries not clipped");
+    }
 }

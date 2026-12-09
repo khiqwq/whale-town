@@ -58,14 +58,17 @@ impl FromStr for QualityTier {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "NORMAL" => Ok(QualityTier::Normal),
-            "FINE" => Ok(QualityTier::Fine),
-            "RARE" => Ok(QualityTier::Rare),
-            other => Err(format!(
-                "invalid quality tier {other:?}, expected NORMAL/FINE/RARE"
-            )),
-        }
+        let trimmed = s.trim();
+        // Drive parsing from `ALL` + `as_str` so the accepted spellings can never
+        // drift from the serialized ones.
+        Self::ALL
+            .into_iter()
+            .find(|t| t.as_str().eq_ignore_ascii_case(trimmed))
+            // Report the caller's original input (trimmed), so `" rare "`-style
+            // typos surface as typed.
+            .ok_or_else(|| {
+                format!("invalid quality tier {trimmed:?}, expected NORMAL/FINE/RARE")
+            })
     }
 }
 
@@ -969,6 +972,28 @@ mod tests {
         assert!(!is_base_resource("RUBBER"));
         assert!(!is_base_resource(""));
         assert!(!is_base_resource("  "));
+    }
+
+    #[test]
+    fn test_quality_tier_from_str_trims_and_reports_original_input() {
+        assert_eq!(" rare ".parse::<QualityTier>(), Ok(QualityTier::Rare));
+        assert_eq!("Fine".parse::<QualityTier>(), Ok(QualityTier::Fine));
+        let err = " nope ".parse::<QualityTier>().unwrap_err();
+        // Reports the caller's trimmed input, not the upper-cased temporary.
+        assert!(err.contains("\"nope\""), "{err}");
+        assert!(!err.contains("NOPE"), "{err}");
+    }
+
+    #[test]
+    fn test_quality_tier_all_round_trips_through_display_and_from_str() {
+        assert_eq!(QualityTier::ALL.len(), 3);
+        assert!(QualityTier::ALL
+            .iter()
+            .all(|t| t.to_string().parse::<QualityTier>().ok() == Some(*t)));
+        // Multiplier stays aligned with the documented tiers.
+        for t in QualityTier::ALL {
+            assert!((1.0..=1.5).contains(&t.multiplier()), "{t}: {}", t.multiplier());
+        }
     }
 
     #[test]
