@@ -440,6 +440,31 @@ def file_anchors(text: str) -> list[str]:
     return anchors
 
 
+def unverified_paths(text: str) -> list[str]:
+    """Repo paths the answer names that do NOT exist (bounded, ordered).
+
+    The counterpart of ``file_anchors``: those are the paths a worker can read.
+    These are the ones it must disprove first, so a fabricated location in an
+    answer does not cost a run spent guessing where the code is.
+    """
+    found: list[str] = []
+    for m in _ANCHOR_RE.finditer(text or ""):
+        rel = _rel_path(m.group(1))
+        if not rel or rel in found:
+            continue
+        try:
+            exists = os.path.isfile(os.path.join(ROOT, rel)) or os.path.isfile(
+                os.path.join(_SCRIPT_REPO_ROOT, rel)
+            )
+        except OSError:
+            exists = False
+        if not exists:
+            found.append(rel)
+        if len(found) >= 3:
+            break
+    return found
+
+
 def answer_negates(content: str) -> bool:
     return bool(_NEGATION_RE.search(content))
 
@@ -741,6 +766,19 @@ def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
             )
         if job.get("anchors"):
             lines.append("- 证据·涉及文件：" + ", ".join(job["anchors"]))
+        # `anchors` only holds paths that exist on disk, so a code answer that
+        # names a file is still unanchored when the file does not exist (the
+        # model invents paths routinely).  `build_job` never stores the raw
+        # `content`, only the redacted/capped `text`, so paths are read from
+        # `text`; an anchor regex match sits near the start of the answer, well
+        # inside TEXT_CAP, and a "[redacted]" marker is never a repo path.
+        source = job.get("text") or ""
+        unverified = [] if "[redacted]" in source else unverified_paths(source)
+        if unverified:
+            lines.append(
+                "- 证据·未核实路径（答案点名但仓库里不存在；先 `ls`/`grep` 确认，"
+                "确认不存在就是 rejected「不成立」）：" + ", ".join(unverified)
+            )
         lines.append(f"- 待核实答案：{cap(job.get('text') or '', TEXT_CAP)}")
         if job.get("scope") == "game":
             # No repo file:line exists for play advice; the evidence is the

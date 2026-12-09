@@ -95,6 +95,36 @@ def main() -> int:
         assert not again.splitlines()[0][len("KEYS:"):].strip(), (
             f"committed answer was re-fed immediately:\n{again}"
         )
+
+        # An answer that names a path which does not exist must say so: the
+        # worker cannot verify a location that was never written.
+        bogus = "scripts/continuous/nope.py:58 里 setattr 后重建路径"
+        assert adv.add("p2", "code", "review setattr", bogus, "stop", {}) is True
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "未核实路径" in out and "scripts/continuous/nope.py" in out, out
+        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        assert keys, out
+
+        # A real path in the answer must still reach the worker as `涉及文件`
+        # (it comes from `anchors`), never be downgraded to `未核实路径`.
+        assert adv.add("p3", "code", "review real path", "见 scripts/continuous/rpm-consumer.py 的 render_section", "stop", {}) is True
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a1"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "涉及文件：scripts/continuous/rpm-consumer.py" in out, out
+        assert "未核实路径" not in out, out
     print("PASS hammer -> advisories -> consumer claim/commit")
     return 0
 
