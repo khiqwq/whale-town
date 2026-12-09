@@ -18,12 +18,10 @@ pub const MIN_SAFE_HUNGER_AFTER_MOVES: u32 = 60;
 
 /// Quality tier for crops, goods, and cooked dishes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
 pub enum QualityTier {
-    #[serde(rename = "NORMAL")]
     Normal,
-    #[serde(rename = "FINE")]
     Fine,
-    #[serde(rename = "RARE")]
     Rare,
 }
 
@@ -959,6 +957,19 @@ pub fn is_valid_resident_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_quality_tier_serde_matches_as_str() {
+        for t in QualityTier::ALL {
+            let wire = format!("\"{}\"", t.as_str());
+            assert_eq!(serde_json::to_string(&t).unwrap(), wire, "{t}");
+            assert_eq!(
+                serde_json::from_str::<QualityTier>(&wire).unwrap(),
+                t,
+                "{t}"
+            );
+        }
+    }
 
     #[test]
     fn test_is_base_resource_case_and_whitespace_insensitive() {
