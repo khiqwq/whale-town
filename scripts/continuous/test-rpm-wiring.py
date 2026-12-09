@@ -30,6 +30,18 @@ HAMMER = HERE / "rpm-hammer.py"
 CONSUMER = HERE / "rpm-consumer.py"
 
 
+def _parse_keys(stdout: str) -> str:
+    """Claimed keys from a consumer render, asserting the ``KEYS:`` header.
+
+    Only the first render was header-checked; the other five call sites
+    sliced line 0 unconditionally, so a blank/garbled first line silently
+    yielded a shifted string (and for the "must be empty" checks, a *pass*).
+    """
+    first = stdout.splitlines()[0] if stdout.splitlines() else ""
+    assert first.startswith("KEYS:"), stdout
+    return first[len("KEYS:"):].strip()
+
+
 def _load_hammer():
     spec = importlib.util.spec_from_file_location("rpm_hammer", HAMMER)
     mod = importlib.util.module_from_spec(spec)
@@ -45,6 +57,10 @@ def main() -> int:
             os.environ,
             RPM_ADVISORIES_PATH=adv_path,
             RPM_INSIGHTS_PATH=os.path.join(tmp, "insights.json"),  # absent
+            # The worker supervisor exports this, so a runner started from that
+            # shell leaked the live store in and hid the advisories row: every
+            # selection then saw the live "top" instead of this test's queue.
+            RPM_CONSUMER_ADVISORIES="1",
             RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "consumed.json"),
             DSH_ANALYZE_WORKERS="1",
             # n_workers = analyze + edit; the slice stride must be 1 so a
@@ -80,8 +96,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env, capture_output=True, text=True, check=True,
         ).stdout
-        assert out.startswith("KEYS:"), out
-        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        keys = _parse_keys(out)
         assert keys, f"answer in advisories.jsonl was not claimable:\n{out}"
         assert "verb_label" in out, out
 
@@ -96,7 +111,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env, capture_output=True, text=True, check=True,
         ).stdout
-        assert not again.splitlines()[0][len("KEYS:"):].strip(), (
+        assert not _parse_keys(again), (
             f"committed answer was re-fed immediately:\n{again}"
         )
 
@@ -113,7 +128,7 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
         ).stdout
-        assert not refed.splitlines()[0][len("KEYS:"):].strip(), (
+        assert not _parse_keys(refed), (
             f"committed advisory was re-fed after REUSE_SEC=0 (空转):\n{refed}"
         )
         # ... while a fresh, uncommitted advisory is still claimable.
@@ -123,9 +138,44 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env_zero, capture_output=True, text=True, check=True,
         ).stdout
-        keys2 = fresh.splitlines()[0][len("KEYS:"):].strip()
+        keys2 = _parse_keys(fresh)
         assert keys2 and "settle" in fresh, f"uncommitted advisory not claimable:\n{fresh}"
         assert keys not in keys2, fresh
+
+        # 5b. Regression (空转, NO-WORK re-offer loop): a worker that answered
+        #     NO-WORK/不成立 for a row only left it to the 600s dispatch hold,
+        #     after which the same row came round again and every re-run could
+        #     only re-answer NO-WORK.  --reject must retire the row at once
+        #     while leaving it *unworked* (no ts_consumed, cycles 0).
+        env_rej = dict(
+            env, RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "reject.json")
+        )
+        # A fresh claim under env_rej may hand out *both* rows (the earlier
+        # text row was never committed and its hold lives in env's own file),
+        # so reject whatever this consumer file actually claims -- and require
+        # that claim to include the text2 row this check is about.
+        keys_rej = _parse_keys(
+            subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", "a0"],
+                env=env_rej, capture_output=True, text=True, check=True,
+            ).stdout
+        )
+        assert keys2.split(",")[0] in keys_rej.split(","), keys_rej
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--reject", "--wid", "a0", "--keys", keys_rej],
+            env=env_rej, capture_output=True, text=True, check=True,
+        )
+        entries = json.loads(Path(env_rej["RPM_CONSUMED_PATH"]).read_text())["entries"]
+        assert entries[keys2.split(",")[0]].get("rejects") == 1, entries
+        assert not entries[keys2.split(",")[0]].get("ts_consumed"), entries
+        refed_rej = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=dict(env_rej, RPM_INSIGHT_REUSE_SEC="0"),
+            capture_output=True, text=True, check=True,
+        ).stdout
+        assert not _parse_keys(refed_rej), (
+            f"rejected (NO-WORK) advisory was re-fed (空转):\n{refed_rej}"
+        )
 
         # 6. Regression (空转 at the stats hop): the hammer's reporter called
         #    write_stats(path) without responses/advisories, so build_stats_payload
@@ -161,7 +211,7 @@ def main() -> int:
                 [sys.executable, str(CONSUMER), "--wid", wid],
                 env=env_w, capture_output=True, text=True, check=True,
             ).stdout
-            assert got.splitlines()[0][len("KEYS:"):].strip(), (
+            assert _parse_keys(got), (
                 f"{wid} got an empty section while a claimable row existed:\n{got}"
             )
 
