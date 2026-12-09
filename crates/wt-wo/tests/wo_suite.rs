@@ -2189,6 +2189,12 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     )
     .unwrap();
     assert_eq!(run_cli_lint(&cli_wo_file, &cfg), 0);
+    // Unparseable file -> `REJECT` summary and the shared reject exit code.
+    let bad_wo_file = tmp.join("WO-CLI-BAD.json");
+    fs::write(&bad_wo_file, "{ not json").unwrap();
+    assert_eq!(CLI_EXIT_REJECT, 2);
+    assert_eq!(run_cli_lint(&bad_wo_file, &cfg), CLI_EXIT_REJECT);
+    assert_eq!(run_cli_lint(&tmp.join("WO-CLI-MISSING.json"), &cfg), CLI_EXIT_REJECT);
     // Dry-run via CLI succeeds without `WTX_ACTOR`
     assert_eq!(run_cli_run(&cli_wo_file, true, &cfg).await, 0);
     // Live CLI without matching `WTX_ACTOR` returns exit code 2 (`NOT_EXECUTOR`)
