@@ -2329,3 +2329,19 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// 7. `POST_EXEMPT_VERBS` lookup-table invariant
+// ============================================================================
+
+/// The table is a hand-maintained literal scanned linearly by `is_step_post_exempt`;
+/// a sorted, duplicate-free list keeps it binary-searchable (and greppable) later.
+#[test]
+fn post_exempt_verbs_sorted_and_unique() {
+    assert!(
+        POST_EXEMPT_VERBS.windows(2).all(|w| w[0] < w[1]),
+        "POST_EXEMPT_VERBS must be strictly sorted (a duplicate or an out-of-order entry \
+         silently changes `contains` results): {:?}",
+        POST_EXEMPT_VERBS
+    );
+}

@@ -52,7 +52,9 @@ export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 WID="${1:?worker id}"
 MODE="${2:-analyze}"
 LOG="${3:-$RUNTIME/logs/dsh-worker-${WID}.log}"
-if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
+# Exact name, not substring: `*"1"*` also matched dsh-worker-10.log, so worker
+# 1 was told its own log was foreign and re-derived the canonical path anyway.
+if [[ "$(basename "$LOG")" != "dsh-worker-${WID}.log" ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
@@ -150,8 +152,11 @@ CONSULT_COUNT="$CONSULT_DIR/.total"
 # only the first is ever worked: the extra claimable rows are re-offered to
 # every worker and each of those runs can only answer NO-WORK (答完即丢 空转).
 # Keep at most this many lines of one answer as claimable insights.
-CONSULT_LINES="${DSH_CONSULT_LINES:-2}"
-[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=2
+# Default 1: a run works only its first key (the header line), so line 2 was
+# published as a claimable row nobody ever worked -- it stayed pending until
+# expiry and was re-offered to other workers (答完即丢 空转).
+CONSULT_LINES="${DSH_CONSULT_LINES:-1}"
+[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=1
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
