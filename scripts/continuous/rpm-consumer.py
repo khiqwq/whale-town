@@ -34,13 +34,15 @@ Modes
         Mark those insights as answered NO-WORK/不成立 by ``a3``: they stay
         unworked but are never offered again (no 600s re-offer loop).
 
-    rpm-consumer.py --add-entries --wid a3 [--tag code] --texts-file PATH
+    rpm-consumer.py --add-entries --wid a3 [--owner a3] [--tag code] --texts-file PATH
         Turn answers a worker just got from CodeFlow into claimable insights:
         each line of PATH becomes ``{"tag", "text", "hits", "ts"}`` appended
         to the front of ``rpm-insights.json`` (the hammer prepends its own
-        rows on every rewrite, so the order is preserved).  Rows already in
-        ``RPM_CONSUMED_PATH`` are skipped, and the file is only rewritten when
-        at least one row is new, so one answer is consumed exactly once.
+        rows on every rewrite, so the order is preserved).  A row is skipped
+        when its text is already in the store OR already has a
+        ``RPM_CONSUMED_PATH`` entry, and the file is only rewritten when at
+        least one row is new, so one answer is consumed exactly once.
+        ``--owner`` marks the row one-shot (see Selection below).
 
     rpm-consumer.py --status
         Print a short JSON summary (for debugging / write-status).
@@ -55,6 +57,10 @@ Selection
 * a committed ``advisories.jsonl`` row is a one-shot work item: it is never
   claimable again, even after ``RPM_INSIGHT_REUSE_SEC`` (its content cannot
   change, so re-dispatching it only makes a worker re-derive a done answer);
+  a consult row (``--add-entries --owner``) is one-shot the same way;
+* when the queue is shorter than the fleet, the slice advances by
+  ``n_workers % len(items)`` (a bare ``n_workers`` stride collapsed to
+  ``items[offset % n]`` and made every other row unreachable);
 * insights are sorted by ``(-hits, -ts, tag)``;
 * ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
 * worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
@@ -107,6 +113,9 @@ INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
 )
 CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
     RUNTIME, "rpm", "consumed.json"
+)
+TASKBOARD_PATH = os.environ.get("RPM_TASKBOARD_PATH") or os.path.join(
+    RUNTIME, "taskboard.json"
 )
 ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
     ROOT, "state", "rpm", "advisories.jsonl"
@@ -302,6 +311,25 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+# Business-line ("play") prompts -- farm/trade/meals/warehouse/purchase/
+# outreach/market/risk -- ask for a slogan or a price line.  Nothing turns
+# those into hub state: taskboard.py queues them as board rows no one
+# completes, and tools.rs::format_playbook only injects entries that name a
+# file, so a play answer never reaches a lane.  It stayed unspent in the
+# queue until TTL and, if claimed, cost a worker a run that could only
+# answer NO-WORK.
+PLAY_TAGS = frozenset(
+    {"farm", "trade", "meals", "warehouse", "purchase", "outreach", "market", "risk"}
+)
+
+
+def is_play_lane(tag: str) -> bool:
+    """True for business-line prompts (env ``RPM_CONSUMER_PLAY_LANES=0`` to re-enable)."""
+    if env_flag("RPM_CONSUMER_PLAY_LANES", True):
+        return False
+    return str(tag or "").strip().lower() in PLAY_TAGS
+
+
 def load_advisories(now: float) -> list[dict[str, Any]]:
     """Unique, unworked answers from the hammer's durable queue.
 
@@ -322,6 +350,7 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
         return []
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
+    by_key: dict[str, dict[str, Any]] = {}
     with fh:
         for line in fh:
             line = line.strip()
@@ -340,10 +369,21 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
             if not text or looks_secret(text):
                 continue
             tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
-            if is_synthetic_slogan(tag, text):
+            if is_synthetic_slogan(tag, text) or is_play_lane(tag):
                 continue
             key = insight_key(text)
+            # Rows are newest-last: keep the newest ts for a repeated key.
+            # The old "first wins" kept the *oldest* ts, so a re-persisted
+            # answer (a consult repeated seconds after its first commit) was
+            # dropped by the MAX_AGE_SEC window as if it were stale.
             if key in seen:
+                if key in by_key:
+                    try:
+                        ts_new = int(row.get("ts") or 0)
+                    except (TypeError, ValueError):
+                        ts_new = 0
+                    if ts_new > by_key[key]["ts"]:
+                        by_key[key]["ts"] = ts_new
                 continue
             seen.add(key)
             try:
@@ -367,6 +407,7 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
                     "crate": crate,
                 }
             )
+            by_key[key] = items[-1]
     items.sort(key=lambda it: -it["ts"])
     return items
 
@@ -415,17 +456,27 @@ def load_insights(now: float) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             ts = 0
         tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(entry.get("tag") or "rpm"))[:TAG_CAP]
-        if is_synthetic_slogan(tag, text):
+        # Same gate as load_advisories: a play answer is not code work.
+        if is_synthetic_slogan(tag, text) or is_play_lane(tag):
             continue
-        items.append(
-            {
-                "tag": tag or "rpm",
-                "text": text,
-                "hits": hits,
-                "ts": ts,
-                "key": insight_key(text),
-            }
-        )
+        item: dict[str, Any] = {
+            "tag": tag or "rpm",
+            "text": text,
+            "hits": hits,
+            "ts": ts,
+            "key": insight_key(text),
+        }
+        owner = str(entry.get("owner") or "").strip()
+        if owner:
+            # A consult answer (--add-entries --owner): one-shot, see
+            # is_workable().  Rows persisted before ``owner`` existed are still
+            # recognised by their ``source`` marker.
+            item["src"] = "consult"
+            item["owner"] = owner
+        elif str(entry.get("source") or "").startswith("consult:"):
+            item["src"] = "consult"
+            item["owner"] = str(entry.get("source") or "")[len("consult:"):]
+        items.append(item)
     items.sort(key=lambda it: (-it["hits"], -it["ts"], it["tag"]))
     return items
 
@@ -580,23 +631,29 @@ def is_workable(
     never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
     """
     src = str(item.get("src") or "insights")
+    # A worker's OWN un-worked claim (the consult answer it just persisted, or
+    # a section it never got to work) is still new work for that worker:
+    # ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the worker that
+    # created it idled while the row sat unclaimed -- the "answered then
+    # thrown away" 空转 this gate exists to stop.  ``mark_dispatched`` stamps
+    # ``ts_worked`` without ``ts_consumed``, so that exact shape is the live
+    # claim; ``cycles``/``rejects`` guard against rescuing a finished or
+    # NO-WORK row, which is retired for everyone (including its owner).
+    own_live_claim = False
     if entry and wid:
-        # A worker's OWN un-worked claim (consult answer it persisted this run,
-        # or a section it never got to work) is still new work for that
-        # worker.  ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the
-        # worker that created it idled while the row sat unclaimed -- the
-        # "answered then thrown away" 空转 this gate exists to stop.
         try:
-            own_unworked = (
+            own_live_claim = (
                 int(entry.get("ts_consumed") or 0) <= 0
+                and int(entry.get("ts_worked") or 0) > 0
                 and int(entry.get("cycles") or 0) <= 0
+                and int(entry.get("rejects") or 0) <= 0
                 and str(entry.get("wid") or "") == wid
             )
         except (TypeError, ValueError):
-            own_unworked = False
-        if own_unworked:
-            entry = None
-    if not is_available_for(entry, "", now, src):
+            own_live_claim = False
+    if own_live_claim:
+        return True
+    if not is_available_for(entry, wid, now, src):
         return False
     if entry:
         try:
@@ -606,8 +663,9 @@ def is_workable(
         max_cycles = max(1, env_int("RPM_MAX_WORK_CYCLES", 1))
         # An advisories row is a one-shot work item: once committed it stays
         # spent even when the cycle cap is raised, because re-offering it only
-        # re-derives an answer that already exists (空转).
-        if src == "advisories" and int(entry.get("ts_consumed") or 0) > 0:
+        # re-derives an answer that already exists (空转).  A consult row is
+        # the same: its text cannot change either.
+        if src in ("advisories", "consult") and int(entry.get("ts_consumed") or 0) > 0:
             return False
         if cycles >= max_cycles:
             return False
@@ -652,8 +710,19 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
     # An empty queue means "nothing to do", not a crash: range() still yields
     # one stride and ``items[start]`` raised IndexError, so the consumer exited
     # 1 with no section and the worker logged "consumer failed" on every round.
+    # ... but the stride must be taken modulo the *queue length* as well.
+    # ``(offset + stride * total) % len(items)`` with a queue shorter than the
+    # fleet (``len(items) < total``) collapses: for every stride, ``stride*8``
+    # is 0 mod a divisor of 8, so each worker only ever saw ``items[offset % n]``
+    # and rows 1..n-1 -- including the worker's own fresh consult -- were never
+    # claimable (答完即丢).  Advance by ``total % len(items)`` instead, which is
+    # the same disjoint walk when the queue is long enough and still covers
+    # every index when it is not.
+    step = total % len(items) if items else 0
+    if step == 0:
+        step = 1
     for stride in range(0, len(items)):
-        start = (offset + stride * total) % len(items)
+        start = (offset + stride * step) % len(items)
         item = items[start]
         entry = consumed.get(item["key"])
         if not is_workable(item, entry, now, wid):
@@ -678,7 +747,11 @@ def read_section_file(path: str) -> str:
     """Return a runner-supplied section, normalized; '' when absent/unusable.
 
     The runner already wrote ``KEYS:``/``##`` blocks, so the text is passed
-    through verbatim (only secret-looking lines are dropped).
+    through verbatim (only secret-looking lines are dropped).  A section that
+    carries entries but no ``KEYS:`` header gets one derived from its
+    ``(key=<hex>)`` markers: the loop reads the keys from line 1 alone, so
+    without it the run's work was committed with no key -- the claim was never
+    stamped and the same row came round again (答完即丢 空转).
     """
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -691,15 +764,77 @@ def read_section_file(path: str) -> str:
     text = "\n".join(kept).rstrip("\n") + "\n"
     if "\n## " not in "\n" + text:
         return ""
+    if not text.startswith("KEYS:"):
+        keys: list[str] = []
+        for found in re.findall(r"key=([0-9a-f]{8,64})", text):
+            if found not in keys:
+                keys.append(found)
+        text = f"KEYS:{','.join(keys)}\n" + text
     return text
+
+
+def load_taskboard(limit: int = 3) -> list[dict]:
+    """Newest pending taskboard rows, as claimable items (see ``taskboard.py``).
+
+    A taskboard row used to be *printed into every prompt* but never selected
+    into a worker's ``KEYS:`` section, so no run could ``--commit`` it: the
+    board could not drain and its rows (``meals``/``farm`` ones included) only
+    burned dsh runs that could not close them (答完即丢 at the last hop).  The
+    row's ``key`` is the consumer key (``taskboard.py`` stores it exactly for
+    this), so a selected row is committed like any insight.  Returns ``[]`` on
+    a missing/corrupt board: the board is optional, never fatal.
+    """
+    try:
+        with open(TASKBOARD_PATH, encoding="utf-8", errors="replace") as fh:
+            rows = (json.load(fh) or {}).get("pending") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+    items = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        key = str(row.get("key") or "").strip()
+        title = " ".join(str(row.get("title") or "").split())
+        # An un-keyed row could never be committed, i.e. could never drain.
+        if not re.fullmatch(r"[0-9a-f]{8,64}", key) or not title:
+            continue
+        items.append(
+            {
+                "key": key,
+                "tag": str(row.get("tag") or "taskboard"),
+                "text": title,
+                "hits": 0,
+                "ts": int(row.get("ts") or 0),
+                "src": "taskboard",
+            }
+        )
+    items.sort(key=lambda it: -it["ts"])
+    return items[:limit]
 
 
 def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None) -> int:
     if source:
         text = read_section_file(source)
+        # Stamp the dispatch exactly like the select() path: without it a
+        # section-file claim carried no ts_worked, so ``is_workable``'s
+        # own-un-worked rescue could never fire and the row was hidden from
+        # its owner for DISPATCH_HOLD_SEC while its section was still open.
+        keys = [k for k in text.split("\n", 1)[0][len("KEYS:"):].split(",") if k]
+        if keys:
+            mark_dispatched(wid, keys, int(time.time()))
     else:
         now = time.time()
         picked = select(wid, now)
+        if not picked:
+            # Insights first (fresh CodeFlow answers), then the reviewed
+            # taskboard queue: with an empty insight store a worker idled even
+            # though the board held rows nobody could claim.
+            consumed = load_consumed()
+            picked = [
+                it
+                for it in load_taskboard()
+                if is_workable(it, consumed.get(it["key"]), now, wid)
+            ]
         keys = [p["key"] for p in picked]
         if picked:
             mark_dispatched(wid, keys, int(now))
@@ -716,6 +851,12 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
                     f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key']}) "
                     f"{cap_text(item['text'])}"
                 )
+                if item.get("src") == "taskboard":
+                    # Verbatim loop wording: this row was printed into every
+                    # prompt but never claimable, so it was never started.
+                    lines.append(
+                        "   来源：工作流待办（taskboard）；核实后落地或回答 NO-WORK。"
+                    )
                 if item.get("src") == "advisories" and item.get("ctx"):
                     lines.append(f"   问题：{cap_text(item['ctx'], 120)}")
                 if item.get("crate"):
@@ -769,6 +910,57 @@ def mark_dispatched(wid: str, keys: list[str], now: int) -> None:
             write_consumed(entries)
 
 
+def resolve_key(key: str) -> str:
+    """Canonical insight key for a ``KEYS:`` token (advisory rows only).
+
+    The dsh loop commits/rejects *every* key in ``KEYS:``.  The contract for
+    ``KEYS:`` is "keys the run must settle", so a NO-WORK consult row lands in
+    ``is_workable`` as a live claim; with an all-hex ``KEYS:`` line the loop's
+    ``sed '1s/^KEYS://p'`` strips the prefix and hands the leading digits of
+    the first key to ``--commit``, which ``cmd_commit`` accepts as a malformed
+    (non-hex-length) key and writes a bogus tombstone entry (observed:
+    ``"updated": 1796...`` in consumed.json).  A ``KEYS:`` token that is a
+    prefix of exactly one unspent advisory row is resolved to that row's
+    ``insight_key``; anything else is returned unchanged.
+    """
+    key = (key or "").strip()
+    if not key or not re.fullmatch(r"[0-9a-f]{8,64}", key):
+        return key
+    try:
+        now = time.time()
+        if not env_flag("RPM_CONSUMER_ADVISORIES", True):
+            return key
+        age = file_age_sec(ADVISORIES_PATH)
+        if age is None or age > MAX_AGE_SEC:
+            return key
+        matches: set[str] = set()
+        with open(ADVISORIES_PATH, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                content = row.get("content")
+                if not isinstance(content, str):
+                    continue
+                text = normalize_text(content)
+                if not text or looks_secret(text):
+                    continue
+                tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
+                if is_synthetic_slogan(tag, text) or is_play_lane(tag):
+                    continue
+                full = insight_key(text)
+                if full != key and full.startswith(key):
+                    matches.add(full)
+        if len(matches) == 1:
+            return matches.pop()
+    except OSError:
+        return key
+    return key
+
+
 def cmd_reject(wid: str, keys: list[str]) -> int:
     """Record that ``wid`` answered NO-WORK/不成立 for ``keys``.
 
@@ -785,7 +977,11 @@ def cmd_reject(wid: str, keys: list[str]) -> int:
         entries = load_consumed()
         n = 0
         for key in keys:
-            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
+            key = resolve_key(key)
+            # A shorter token is not a key at all (it used to be written as a
+            # tombstone entry, e.g. the digits a stripped `KEYS:` header left
+            # behind); drop it rather than record a fake "worked" row.
+            if not re.fullmatch(r"[0-9a-f]{32,64}", key):
                 log(f"ignoring malformed key {key[:16]!r}")
                 continue
             entry = entries.get(key)
@@ -822,7 +1018,11 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
         entries = load_consumed()
         n_new = n_upd = 0
         for key in keys:
-            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
+            key = resolve_key(key)
+            # A shorter token is not a key at all (it used to be written as a
+            # tombstone entry, e.g. the digits a stripped `KEYS:` header left
+            # behind); drop it rather than record a fake "worked" row.
+            if not re.fullmatch(r"[0-9a-f]{32,64}", key):
                 log(f"ignoring malformed key {key[:16]!r}")
                 continue
             entry = entries.get(key)
@@ -840,7 +1040,13 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
                 entry["ts_worked"] = now
                 entry["wid"] = wid
                 entry["cycles"] = int(entry.get("cycles") or 0) + 1
-                entry.setdefault("ts_first_seen", now)
+                # ``setdefault`` kept the original dispatch stamp, so an entry
+                # committed inside DISPATCH_HOLD_SEC (the consult flow works
+                # its row seconds after --add-entries) looked like a *live
+                # claim* in is_workable: its own worker re-claimed it, committed
+                # it again (cycles=2, never worked) and only then saw the reuse
+                # window.  Refresh the stamp on a real commit.
+                entry["ts_first_seen"] = now
                 n_upd += 1
         if not (n_new or n_upd):
             # Every key was malformed after sanitizing: leave the file alone
@@ -852,8 +1058,79 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
     return 0
 
 
+def cmd_export(path: str, limit: int = 24) -> int:
+    """The unspent insight queue, best first -- what a worker should see.
+
+    The dsh loop used to print the first 3 rows of ``rpm-insights.json``, which
+    is the *in-memory* aggregate: it holds rows this consumer has already
+    worked (``ts_consumed``/``cycles``) and rows whose key was committed as a
+    claim, and it rotates independently of ``advisories.jsonl``.  The worker
+    therefore re-read the same three finished answers every run while the
+    claimable queue sat elsewhere -- a workflow break at the last hop
+    (答完即丢).  This lists exactly ``select()``'s deliverable rows, minus
+    this worker's own fresh claim (it is already in its work section).
+    """
+    wid = (os.environ.get("RPM_EXPORT_WID") or "").strip()
+    now = time.time()
+    try:
+        items = load_advisories(now) + load_insights(now)
+        consumed = load_consumed()
+    except Exception as exc:  # noqa: BLE001 - export is best-effort context
+        log(f"export failed: {exc}")
+        return 1
+    lines: list[str] = []
+    for item in items:
+        entry = consumed.get(item["key"])
+        # ``is_workable`` lets a worker re-claim its OWN un-worked row (it is
+        # its live claim, already in the work section).  Listing it here as
+        # well would print the same answer twice in one prompt, so drop it.
+        if wid and entry and int(entry.get("ts_consumed") or 0) <= 0 \
+                and int(entry.get("rejects") or 0) <= 0 \
+                and str(entry.get("wid") or "") == wid:
+            continue
+        if not is_workable(item, entry, now, wid):
+            continue
+        text = cap_text(item["text"], 200)
+        lines.append(f"- [{item['tag']}] {text}")
+        if len(lines) >= max(1, int(limit)):
+            break
+    board: list[str] = []
+    try:
+        with open(TASKBOARD_PATH, encoding="utf-8", errors="replace") as fh:
+            rows = (json.load(fh) or {}).get("pending") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = " ".join(str(row.get("title") or "").split())[:140]
+            if title:
+                board.append(f"- [{row.get('tag', 'rpm')}] {title}")
+            if len(board) >= 3:
+                break
+    except (OSError, ValueError, AttributeError):
+        pass
+    out = ""
+    if lines:
+        out += "\n\n【CodeFlow 待办答案（未消费，按命中排序；低可信，先核实）】\n" + "\n".join(lines)
+    if board:
+        out += "\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n" + "\n".join(board)
+    if path == "-":
+        sys.stdout.write(out)
+        return 0
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(out)
+    except OSError as exc:
+        log(f"cannot write export: {exc}")
+        return 1
+    return 0
+
+
 def cmd_add_entries(
-    wid: str, texts_path: str, tag: str, print_keys: bool = False
+    wid: str,
+    texts_path: str,
+    tag: str,
+    print_keys: bool = False,
+    owner: str = "",
 ) -> int:
     """Publish CodeFlow answers a worker persisted as claimable insights.
 
@@ -862,6 +1139,22 @@ def cmd_add_entries(
     answers and then works only the first needs the keys to commit *that* one:
     without them the loop committed nothing, so the worked row was re-offered
     to every worker (答完即丢 空转).
+
+    ``owner`` (the worker that persisted the answer) is stored on the row as
+    ``"owner"`` and surfaces as ``src="consult"`` in ``select()``.  A consult
+    row is a *one-shot* work item like an advisories row: once the owner has
+    worked it (``ts_consumed``) it is never re-offered.  Without this a
+    committed consult row stayed claimable after ``RPM_INSIGHT_REUSE_SEC`` and
+    workers re-derived a done answer (答完即丢 空转).  Rows with an owner are
+    also never moved to ``state/rpm/advisories.jsonl`` by the hammer (see
+    ``advisory_lane_rows`` there): they belong to the consult flow.
+
+    A row is added only when its text is not already in the store AND has no
+    ``consumed.json`` entry.  The old check only looked at ``top``, so a
+    duplicate answer whose row had been rotated out of ``rpm-insights.json``
+    was re-added with its old consumed stamp attached -- and the owner, whose
+    live claim is not what ``is_available_for`` hides, re-claimed and re-worked
+    it (答完即丢 空转).
     """
     try:
         with open(texts_path, encoding="utf-8", errors="replace") as fh:
@@ -891,11 +1184,16 @@ def cmd_add_entries(
         top = data.get("top")
         top = top if isinstance(top, list) else []
         entries = load_consumed()
+        # A row whose key already has a consumed.json entry (committed,
+        # rejected, or handed out) is not new work: the store only carried
+        # ``top``, so once a spent row rotated out of it the same answer was
+        # re-added with its old stamp attached and re-claimed by its owner
+        # (答完即丢 空转).  Re-adding it would also reset the one-shot state.
         existing = {
             insight_key(str(e.get("text") or ""))
             for e in top
             if isinstance(e, dict)
-        }
+        } | set(entries)
         fresh: list[dict[str, Any]] = []
         fresh_keys: list[str] = []
         for text in texts:
@@ -903,16 +1201,19 @@ def cmd_add_entries(
             if key in entries or key in existing:
                 continue
             fresh_keys.append(key)
-            fresh.append(
-                {
-                    "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
-                    or "code",
-                    "text": text,
-                    "hits": 1,
-                    "ts": now,
-                    "source": f"consult:{wid}",
-                }
-            )
+            row: dict[str, Any] = {
+                "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
+                or "code",
+                "text": text,
+                "hits": 1,
+                "ts": now,
+                "source": f"consult:{wid}",
+            }
+            if owner:
+                # Machine-readable owner; ``source`` above is kept as-is so
+                # existing readers (playbook, stats) do not change shape.
+                row["owner"] = owner
+            fresh.append(row)
             existing.add(key)
         if not fresh:
             log(f"add-entries wid={wid}: nothing new")
@@ -1013,8 +1314,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="append answers from --texts-file to the insight store as claimable rows",
     )
+    ap.add_argument(
+        "--export",
+        metavar="PATH",
+        help="write the still-unconsumed insights (and taskboard rows) a dsh "
+        "worker should see, best first; PATH '-' prints to stdout",
+    )
+    ap.add_argument("--export-limit", type=int, default=24, help="max rows for --export")
     ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
     ap.add_argument("--texts-file", help="one answer per line for --add-entries")
+    ap.add_argument(
+        "--owner",
+        default="",
+        help="--add-entries: worker that persisted the answer; makes the row a "
+        "one-shot consult item (never re-offered once committed)",
+    )
     ap.add_argument(
         "--print-keys",
         action="store_true",
@@ -1025,12 +1339,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.status:
         return cmd_status()
 
+    if args.export:
+        return cmd_export(args.export, args.export_limit)
+
     wid = (args.wid or "").strip()
     if args.add_entries:
         if not args.texts_file:
             ap.error("--add-entries requires --texts-file")
         return cmd_add_entries(
-            wid or "runner", args.texts_file, args.tag, args.print_keys
+            wid or "runner",
+            args.texts_file,
+            args.tag,
+            args.print_keys,
+            owner=(args.owner or "").strip(),
         )
     if args.commit or args.mark or args.reject:
         if not wid:

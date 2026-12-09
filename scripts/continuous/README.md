@@ -78,6 +78,13 @@ Every link must exist or the answer is "答完即丢":
   `RPM_INSIGHT_REUSE_SEC`.  A heartbeat ticker keeps long runs marked alive.
 * `rpm-ctl.sh pause|resume|status|smoke` — one-key control. Pause is the safe
   default; resume only after `status` shows persisted > 0 and a fresh focus.
+  The sentinel file is the source of truth: start-all/supervisor only *add* a
+  pause, never re-create one after `resume` deleted it from a stale inherited
+  `RPM_PAUSED=1` (an empty/0/false value is "not paused").
+* A consult reservation (`DSH_CONSULT_MAX_TOTAL`) is refunded when no request
+  reached CodeFlow (`http=000` timeout, 502/503/504/521/522/524); 4xx still
+  counts. A row whose answer is already in `consumed.json` is never re-added by
+  `--add-entries` (no re-work of a spent answer).
 
 ## Verification
 
