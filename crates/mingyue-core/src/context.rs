@@ -277,6 +277,25 @@ impl HubContext {
         out
     }
 
+    /// First awake resident in `block` whose credential is usable, returned as `(slug, token)`.
+    ///
+    /// `awake_blocks()` only remembers one slug per block. If that resident has no credential
+    /// (e.g. partially imported roster), block/market scanners must fall through to another
+    /// awake teammate in the same block instead of silently skipping the whole block.
+    fn awake_probe(&self, block: &str) -> Option<(String, String)> {
+        self.roster
+            .all_residents()
+            .into_iter()
+            .filter(|r| r.status == "awake" && r.block.as_deref() == Some(block))
+            .find_map(|r| {
+                self.cred_store
+                    .get(&r.slug)
+                    .ok()
+                    .filter(|c| !c.permanent_token.trim().is_empty())
+                    .map(|c| (r.slug, c.permanent_token))
+            })
+    }
+
     /// Sweep one resident's `/me` (or `/me?detail=full`), updating `Roster`, checking foreign moves,
     /// inbox hints, and official `system_notice`s.
     pub async fn sweep_one(self: &Arc<Self>, slug: &str) {
@@ -599,16 +618,13 @@ impl HubContext {
     }
 
     pub async fn scan_block(&self, block: &str) -> bool {
-        let Some(slug) = self.awake_blocks().get(block).cloned() else {
-            return false;
-        };
-        let Ok(cred) = self.cred_store.get(&slug) else {
+        let Some((slug, token)) = self.awake_probe(block) else {
             return false;
         };
         let query = [("detail", "full")];
         let Ok(info) = self
             .client
-            .get_json("/block/info", &cred.permanent_token, Some(&query))
+            .get_json("/block/info", &token, Some(&query))
             .await
         else {
             return false;
@@ -750,21 +766,31 @@ impl HubContext {
         true
     }
 
+    /// Cached `our_listings` snapshot for `block`, used when no live probe is possible.
+    fn cached_our_listings(&self, block: &str) -> Vec<Value> {
+        self.world
+            .market
+            .read()
+            .get(block)
+            .and_then(|m| m.get("our_listings"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Targeted, fail-safe fetch of all open listings owned by ANY team resident (awake, sleeping,
     /// or out-of-block!) in `block` via `?seller_id=<rid>`:
     /// - Queries only candidate team sellers (typically 1-3 requests total instead of 15+ concurrent `?mine=true`),
     ///   preventing 429 bursts and covering sleeping/relocated sellers;
+    /// - When no awake resident in `block` has a usable credential, or no candidate seller maps to
+    ///   `block`, returns the cached snapshot instead of wiping `our_listings` to `[]`;
     /// - On transient network/429 error for a seller, retains their previously cached `our_listings` instead of silently dropping to `[]`;
     /// - When a seller's listing returns `200 OK` empty while `Roster` still marks an item as `LISTED` in `block`,
     ///   immediately triggers `sweep_soon(seller, true)` so `get_resident` clears the sold item & updates coins!
     pub async fn fetch_our_listings_in_block(&self, block: &str) -> Vec<Value> {
-        let Some(probe_slug) = self.awake_blocks().get(block).cloned() else {
-            return Vec::new();
+        let Some((_probe_slug, probe_token)) = self.awake_probe(block) else {
+            return self.cached_our_listings(block);
         };
-        let Ok(probe_cred) = self.cred_store.get(&probe_slug) else {
-            return Vec::new();
-        };
-        let probe_token = probe_cred.permanent_token.clone();
 
         let all_res = self.roster.all_residents();
         let mut slug_by_rid: HashMap<String, String> = HashMap::new();
@@ -836,7 +862,9 @@ impl HubContext {
             .filter_map(|sl| rid_by_slug.get(&sl).cloned().map(|rid| (sl, rid)))
             .collect();
         if cand_pairs.is_empty() {
-            return Vec::new();
+            // No roster/tracked/cached seller can be mapped to this block. Keep the last known
+            // snapshot rather than destructively clearing it on incomplete roster data.
+            return self.cached_our_listings(block);
         }
 
         let futs = cand_pairs.into_iter().map(|(sl, rid)| {
@@ -917,7 +945,7 @@ impl HubContext {
     }
 
     pub async fn scan_market(&self, block: &str) -> bool {
-        let Some(slug) = self.awake_blocks().get(block).cloned() else {
+        let Some((slug, token)) = self.awake_probe(block) else {
             return false;
         };
         let blk_age = {
@@ -930,9 +958,6 @@ impl HubContext {
         if blk_age > 180.0 && !self.scan_block(block).await {
             return false;
         }
-        let Ok(cred) = self.cred_store.get(&slug) else {
-            return false;
-        };
 
         // Run general top-2-page scan (200 newest listings), parallel `mine=true` scan, and `/merchants` concurrently!
         let general_fut = async {
@@ -947,7 +972,7 @@ impl HubContext {
                 ];
                 match self
                     .client
-                    .get_json("/trade-post/listings", &cred.permanent_token, Some(&q))
+                    .get_json("/trade-post/listings", &token, Some(&q))
                     .await
                 {
                     Ok(resp) => {
@@ -976,7 +1001,7 @@ impl HubContext {
         let merch_fut = async {
             match self
                 .client
-                .get_json("/merchants", &cred.permanent_token, None)
+                .get_json("/merchants", &token, None)
                 .await
             {
                 Ok(r) => extract_list(&r, &["items", "merchants", "orders"]),
