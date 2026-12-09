@@ -71,8 +71,11 @@ pub fn check_receipt(
     fleet_path: Option<&Path>,
     config: &WoConfig,
 ) -> CheckReport {
+    // `target` is normally a bare `wo_id`, but it may also be a direct receipt file path. Only a
+    // regular file counts as a direct path: a cwd directory (or other non-file entry) that happens
+    // to be named exactly like the `wo_id` must fall back to `state/wo/done/<wo_id>.json`.
     let direct = Path::new(target);
-    let resolved_path = if direct.exists() {
+    let resolved_path = if direct.is_file() {
         direct.to_path_buf()
     } else {
         config.paths.receipt_path(target, false)
@@ -95,23 +98,7 @@ pub fn check_receipt(
     let raw = match fs::read_to_string(&resolved_path) {
         Ok(s) => s,
         Err(e) => {
-            let detail = format!("回执读取失败：{e}");
-            let line = format_summary_line(
-                target,
-                "FAILED",
-                &detail,
-                Some(&resolved_path),
-                &config.repo_root,
-            );
-            return CheckReport {
-                wo_id: target.to_string(),
-                verdict: CheckVerdict::Failed,
-                detail: detail.clone(),
-                problems: vec![detail],
-                receipt_path: Some(resolved_path),
-                line,
-                exit_code: 1,
-            };
+            return failed_report(target, format!("回执读取失败：{e}"), resolved_path, config);
         }
     };
 
@@ -119,23 +106,7 @@ pub fn check_receipt(
     let rc: WoReceipt = match serde_json::from_str(clean) {
         Ok(r) => r,
         Err(e) => {
-            let detail = format!("回执 JSON 解析失败：{e}");
-            let line = format_summary_line(
-                target,
-                "FAILED",
-                &detail,
-                Some(&resolved_path),
-                &config.repo_root,
-            );
-            return CheckReport {
-                wo_id: target.to_string(),
-                verdict: CheckVerdict::Failed,
-                detail: detail.clone(),
-                problems: vec![detail],
-                receipt_path: Some(resolved_path),
-                line,
-                exit_code: 1,
-            };
+            return failed_report(target, format!("回执 JSON 解析失败：{e}"), resolved_path, config);
         }
     };
 
@@ -252,6 +223,25 @@ pub fn check_receipt(
         receipt_path: Some(resolved_path),
         line,
         exit_code: 0,
+    }
+}
+
+/// Builds the `FAILED` report shared by the receipt read/parse error paths.
+fn failed_report(
+    target: &str,
+    detail: String,
+    path: PathBuf,
+    config: &WoConfig,
+) -> CheckReport {
+    let line = format_summary_line(target, "FAILED", &detail, Some(&path), &config.repo_root);
+    CheckReport {
+        wo_id: target.to_string(),
+        verdict: CheckVerdict::Failed,
+        detail: detail.clone(),
+        problems: vec![detail],
+        receipt_path: Some(path),
+        line,
+        exit_code: 1,
     }
 }
 
