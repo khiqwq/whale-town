@@ -93,10 +93,16 @@ pub struct CredentialStore {
 impl fmt::Debug for CredentialStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let guard = self.cache.read();
+        // Snapshot the counts and release the lock before formatting: a field
+        // formatter never touches `self`, so holding the read guard across
+        // `debug_struct` only risks a re-entrant deadlock (e.g. a `Debug` impl
+        // elsewhere that locks the same store on the same thread).
+        let (accounts_cached, rids_cached) = (guard.by_slug.len(), guard.by_rid.len());
+        drop(guard);
         f.debug_struct("CredentialStore")
             .field("cred_dir", &self.cred_dir)
-            .field("accounts_cached", &guard.by_slug.len())
-            .field("rids_cached", &guard.by_rid.len())
+            .field("accounts_cached", &accounts_cached)
+            .field("rids_cached", &rids_cached)
             .finish()
     }
 }

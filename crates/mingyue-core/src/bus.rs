@@ -50,12 +50,11 @@ impl Bus {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
+            // `read_tail_jsonl` already returns at most `keep` records, so no trimming is
+            // needed here (the old `pop_front` branch could never run).
             for ev in read_tail_jsonl(path, 4 * 1024 * 1024, keep) {
                 if let Some(s) = ev.get("seq").and_then(Value::as_u64) {
                     max_seq = max_seq.max(s);
-                }
-                if events.len() >= keep {
-                    events.pop_front();
                 }
                 events.push_back(ev);
             }

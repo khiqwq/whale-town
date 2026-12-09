@@ -7,6 +7,7 @@
 //! - Async `WoExecutor`, offline receipt verifier `check_receipt`, and CLI helpers (`exec.rs`, `check.rs`).
 
 pub mod check;
+pub mod exam_state;
 pub mod exec;
 pub mod expr;
 pub mod guards;
@@ -19,6 +20,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub use check::{
     check_receipt, format_verbs_table, run_cli_check, run_cli_lint, run_cli_run, run_cli_verbs,
     CheckReport, CheckVerdict,
+};
+pub use exam_state::{
+    corrupt_path, expires_at, hash_ok, is_live, is_unfinished, prev_path, recover_at_startup,
+    stamp_hash, RecoveryStats, STATE_ANSWERED, STATE_OPEN, STATE_RECOVERY,
 };
 pub use exec::{sha256_hex, WoEventCallback, WoExecutor};
 pub use expr::{
