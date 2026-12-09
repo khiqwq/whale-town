@@ -6,7 +6,30 @@
 # and refuses to start when a required file is missing.  Every copy is
 # tmp + mv, which is atomic; a running interpreter keeps the old inode open.
 set -euo pipefail
+
+# Worktree guard: run from a checkout under .runtime/worktrees/ and $ROOT
+# resolves inside the worktree, so the whole runtime (state, locks, logs, the
+# .runtime copies) silently splits from the live one and workers keep running
+# stale code.  Refuse before touching anything.
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+case "$HERE" in
+  */.runtime/worktrees/*)
+    echo "[sync-runtime] ERROR: refusing to sync from a worktree ($HERE)" >&2
+    echo "[sync-runtime] a worktree has its own .runtime; syncing here splits state/locks/logs from the live runtime" >&2
+    echo "[sync-runtime] run it from the main workspace instead:" >&2
+    echo "[sync-runtime]   bash /workspace/whale-town/scripts/continuous/sync-runtime.sh" >&2
+    exit 1
+    ;;
+esac
+
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
+case "$ROOT" in
+  */.runtime/worktrees/*)
+    echo "[sync-runtime] ERROR: refusing to sync with WHALE_ROOT in a worktree ($ROOT)" >&2
+    echo "[sync-runtime] a worktree has its own .runtime; syncing there splits state/locks/logs from the live runtime" >&2
+    exit 1
+    ;;
+esac
 RUNTIME="$ROOT/.runtime"
 SRC="$ROOT/scripts/continuous"
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
@@ -35,6 +58,8 @@ FILES=(
 OPTIONAL_FILES=(
   dsh-codeflow.patch.yml
   README.md
+  test-rpm-wiring.py
+  test-loop-wiring.py
 )
 
 missing=()
@@ -66,3 +91,7 @@ for name in "${FILES[@]}" "${OPTIONAL_FILES[@]}"; do
 done
 
 echo "[sync-runtime] synced $copied files (${#FILES[@]} required) at $(date -Is)"
+# Stable fingerprint of what was deployed (same 8 files, same order, same
+# recipe as start-all.sh and supervisor.sh deploy_fingerprint()).  Callers grep
+# this to detect a change; keep the "synced N files" line above unchanged.
+echo "[sync-runtime] fingerprint=$(cd "$SRC" && sha256sum "${FILES[@]}" | sha256sum | cut -c1-16)"

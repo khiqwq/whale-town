@@ -92,22 +92,7 @@ pub fn check_receipt(target: &str, fleet_path: Option<&Path>, config: &WoConfig)
         Ok(s) => s,
         Err(e) => {
             let detail = format!("回执读取失败：{e}");
-            let line = format_summary_line(
-                target,
-                "FAILED",
-                &detail,
-                Some(&resolved_path),
-                &config.repo_root,
-            );
-            return CheckReport {
-                wo_id: target.to_string(),
-                verdict: CheckVerdict::Failed,
-                detail: detail.clone(),
-                problems: vec![detail],
-                receipt_path: Some(resolved_path),
-                line,
-                exit_code: 1,
-            };
+            return failed_report(target, detail, resolved_path, config);
         }
     };
 
@@ -116,22 +101,7 @@ pub fn check_receipt(target: &str, fleet_path: Option<&Path>, config: &WoConfig)
         Ok(r) => r,
         Err(e) => {
             let detail = format!("回执 JSON 解析失败：{e}");
-            let line = format_summary_line(
-                target,
-                "FAILED",
-                &detail,
-                Some(&resolved_path),
-                &config.repo_root,
-            );
-            return CheckReport {
-                wo_id: target.to_string(),
-                verdict: CheckVerdict::Failed,
-                detail: detail.clone(),
-                problems: vec![detail],
-                receipt_path: Some(resolved_path),
-                line,
-                exit_code: 1,
-            };
+            return failed_report(target, detail, resolved_path, config);
         }
     };
 
@@ -253,6 +223,33 @@ pub fn check_receipt(target: &str, fleet_path: Option<&Path>, config: &WoConfig)
     }
 }
 
+/// Builds the `FAILED` report shared by every pre-verification receipt error
+/// (unreadable file, unparseable JSON).  Keeps the `FAILED` label, the
+/// `exit_code: 1` and the `detail`/`problems` pairing bound in one place.
+fn failed_report(
+    wo_id: &str,
+    detail: String,
+    receipt_path: PathBuf,
+    config: &WoConfig,
+) -> CheckReport {
+    let line = format_summary_line(
+        wo_id,
+        CheckVerdict::Failed.as_str(),
+        &detail,
+        Some(&receipt_path),
+        &config.repo_root,
+    );
+    CheckReport {
+        wo_id: wo_id.to_string(),
+        verdict: CheckVerdict::Failed,
+        problems: vec![detail.clone()],
+        detail,
+        receipt_path: Some(receipt_path),
+        line,
+        exit_code: 1,
+    }
+}
+
 /// Returns `true` ONLY for verbs whose successful HTTP execution unconditionally modifies `coins`
 /// (and thus MUST leave an entry in `/me/ledger`).
 ///
@@ -360,8 +357,23 @@ pub fn run_cli_verbs() -> i32 {
     0
 }
 
+/// Exit code of the `wo lint` / `wo run` CLI helpers for a rejected work order
+/// (`REJECT` summary line).  `0` is `LINT_OK` / `OK`.
+pub const CLI_EXIT_REJECT: i32 = 2;
+
+/// Prints the `REJECT` summary line for `wo_id` with `reason` and returns
+/// [`CLI_EXIT_REJECT`].  Shared by every CLI pre-flight failure so the exit
+/// code and the verdict word stay bound in one place.
+fn reject_cli(wo_id: &str, reason: &str, config: &WoConfig) -> i32 {
+    println!(
+        "{}",
+        format_summary_line(wo_id, "REJECT", reason, None, &config.repo_root)
+    );
+    CLI_EXIT_REJECT
+}
+
 /// CLI helper: `wo lint <file>` — runs offline static validation, prints warnings/errors and
-/// final summary line, and returns exit code (`0` = `LINT_OK`, `2` = `REJECT`).
+/// final summary line, and returns exit code (`0` = `LINT_OK`, `CLI_EXIT_REJECT` = `REJECT`).
 pub fn run_cli_lint(file: &Path, config: &WoConfig) -> i32 {
     let stem = file
         .file_stem()
@@ -369,36 +381,12 @@ pub fn run_cli_lint(file: &Path, config: &WoConfig) -> i32 {
         .unwrap_or("WO-UNKNOWN");
     let raw = match fs::read_to_string(file) {
         Ok(s) => s,
-        Err(e) => {
-            println!(
-                "{}",
-                format_summary_line(
-                    stem,
-                    "REJECT",
-                    &format!("工单无法解析：{e}"),
-                    None,
-                    &config.repo_root
-                )
-            );
-            return 2;
-        }
+        Err(e) => return reject_cli(stem, &format!("工单无法解析：{e}"), config),
     };
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     let wo_val: Value = match serde_json::from_str(clean) {
         Ok(v) => v,
-        Err(e) => {
-            println!(
-                "{}",
-                format_summary_line(
-                    stem,
-                    "REJECT",
-                    &format!("工单无法解析：{e}"),
-                    None,
-                    &config.repo_root
-                )
-            );
-            return 2;
-        }
+        Err(e) => return reject_cli(stem, &format!("工单无法解析：{e}"), config),
     };
 
     let cred_store = CredentialStore::new(&config.cred_dir);
@@ -411,17 +399,7 @@ pub fn run_cli_lint(file: &Path, config: &WoConfig) -> i32 {
         for err in &rep.errors {
             println!("  error: {err}");
         }
-        println!(
-            "{}",
-            format_summary_line(
-                wo_id,
-                "REJECT",
-                &format!("{} 处错误", rep.errors.len()),
-                None,
-                &config.repo_root
-            )
-        );
-        return 2;
+        return reject_cli(wo_id, &format!("{} 处错误", rep.errors.len()), config);
     }
 
     let detail = format!(
@@ -449,17 +427,7 @@ pub async fn run_cli_run(file: &Path, dry_run: bool, config: &WoConfig) -> i32 {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("WO-UNKNOWN");
-            println!(
-                "{}",
-                format_summary_line(
-                    stem,
-                    "REJECT",
-                    &format!("HTTP 客户端初始化失败：{e}"),
-                    None,
-                    &config.repo_root
-                )
-            );
-            return 2;
+            return reject_cli(stem, &format!("HTTP 客户端初始化失败：{e}"), config);
         }
     };
     let res = executor.execute_file(file, dry_run, None).await;

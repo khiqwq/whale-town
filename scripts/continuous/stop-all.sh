@@ -33,11 +33,7 @@ kill_pidfile() {
   local f="$1" pid
   [[ -f "$f" ]] || return 0
   pid=$(cat "$f" 2>/dev/null || true)
-  # A truncated/garbage pidfile must not be passed to kill(1) at all, and the
-  # `kill -9` below must honour the same guard as kill_tree: without this a
-  # pidfile holding `1` or this shell's own pid was SIGKILLed unconditionally.
-  if [[ "$pid" =~ ^[0-9]+$ ]] && [[ "$pid" != "1" ]] && [[ "$pid" != "$$" ]] \
-     && kill -0 "$pid" 2>/dev/null; then
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     kill_tree "$pid"
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do

@@ -1,87 +1,60 @@
 #!/usr/bin/env python3
-"""Feed CodeFlow insights from the RPM hammer to individual dsh workers.
+"""Turn CodeFlow answers into *jobs* that a dsh worker actually settles.
 
-The hammer (rpm-hammer.py) publishes deduped, hit-ranked insight texts to
-``.runtime/rpm-insights.json`` and a short focus list to
-``.runtime/dsh-focus.md`` (plus ``.runtime/rpm/optimization.md``).  This tool
-turns them into a deterministic, *disjoint* per-worker task section so 6-8
-dsh workers do not all chase the same two lines, and tracks which insight a
-worker already consumed so a response is used at most once per reuse window.
+Why this file exists
+--------------------
+The hammer publishes up to tens of thousands of unique answers (play advice,
+code findings, ...).  Most of them are short, non-verifiable advice; a few are
+concrete findings.  The old pipeline fed ranked ``rpm-insights.json`` rows to
+dsh workers and committed them after *one* run, so:
 
-Modes
------
-    rpm-consumer.py --wid a3
-        Print a task section for worker ``a3``.  The first line is
-        ``KEYS:<k1>,<k2>``; the rest is the prompt text.  With no claimable
-        insight the section is empty (the worker must then idle instead of
-        spending a request that can only be discarded).
+* the same advice was re-fed every reuse window and re-answered forever
+  (答完即丢 / 空转), and
+* a run could "settle" advice it never actually checked (bluff commits).
 
-    rpm-consumer.py --wid a3 --out PATH
-        Same, written atomically to PATH (used by dsh-worker-loop.sh).
+This tool keeps a durable, newline-delimited job store
+(``.runtime/rpm/jobs.jsonl``) in which **every job carries the evidence it must
+verify** (the exact prompt that produced the answer, a file anchor, or a source
+line).  A job is settled by exactly one verdict:
 
-    rpm-consumer.py --wid a3 --section-file PATH
-        Like ``--out``, but first picks up a *runner-supplied* section
-        (``.runtime/workers/consult/<wid>.md``): a CodeFlow consult the worker
-        itself persisted while the hammer was paused.  Without this the
-        insight-starved worker would idle forever because the hammer (the only
-        other writer of rpm-insights.json) is not running.
+    applied   the run changed the worktree and named the evidence
+    rejected  the evidence did not hold (「不成立」 + why)
+    no-work   the evidence held but no edit was warranted (quoted evidence)
 
-    rpm-consumer.py --commit --wid a3 --keys k1,k2
-        Mark those insights consumed by ``a3`` (call after a successful dsh
-        run).  Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
+A job without verifiable evidence is never handed to a worker: no claimable
+job means no dsh run, so no request is spent on something that can only be
+discarded.  Completed jobs never come back (``RPM_MAX_WORK_CYCLES``, default
+1); a claim that was never committed (timeout/crash) is released after
+``RPM_CLAIM_TTL_SEC`` so the item is retried instead of being lost.
 
-    rpm-consumer.py --reject --wid a3 --keys k1,k2
-        Mark those insights as answered NO-WORK/不成立 by ``a3``: they stay
-        unworked but are never offered again (no 600s re-offer loop).
+Commands
+--------
+    rpm-consumer.py --wid a3 --claim --out PATH
+        Pick + claim one job for the run about to start and write the section
+        (first line ``KEYS:<job id>``).  Empty section == nothing to do.
 
-    rpm-consumer.py --add-entries --wid a3 [--tag code] --texts-file PATH
-        Turn answers a worker just got from CodeFlow into claimable insights:
-        each line of PATH becomes ``{"tag", "text", "hits", "ts"}`` appended
-        to the front of ``rpm-insights.json`` (the hammer prepends its own
-        rows on every rewrite, so the order is preserved).  Rows already in
-        ``RPM_CONSUMED_PATH`` are skipped, and the file is only rewritten when
-        at least one row is new, so one answer is consumed exactly once.
+    rpm-consumer.py --wid a3 --claim --print
+        Same, to stdout (dry-run / tests).
 
-    rpm-consumer.py --status
-        Print a short JSON summary (for debugging / write-status).
+    rpm-consumer.py --commit --wid a3 --keys JOBID --verdict applied \
+        --evidence "scripts/x.sh:12 ..."
+        Settle the job.  ``applied`` without ``--evidence`` is downgraded to
+        ``no-work``: a claim is only worth as much as its evidence.
 
-Selection
----------
-* source rows come from ``state/rpm/advisories.jsonl`` (the hammer's durable
-  queue, newest first, unique by text) followed by ``rpm-insights.json``;
-  ``RPM_CONSUMER_ADVISORIES=0`` disables the queue (old behaviour);
-* a row handed out but never committed is held for ``RPM_DISPATCH_HOLD_SEC``
-  (600) instead of being offered to every worker at once;
-* a committed ``advisories.jsonl`` row is a one-shot work item: it is never
-  claimable again, even after ``RPM_INSIGHT_REUSE_SEC`` (its content cannot
-  change, so re-dispatching it only makes a worker re-derive a done answer);
-* insights are sorted by ``(-hits, -ts, tag)``;
-* ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
-* worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
-  ``DSH_ANALYZE_WORKERS``, default 6); a bare integer ``N`` is accepted too;
-* slice ``items[offset::n_workers]`` (index 0 == slot 0), at most
-  ``RPM_INSIGHT_MAX`` (3) items per call, each text capped at 160 chars;
-* an insight is skipped when it was consumed less than
-  ``RPM_INSIGHT_REUSE_SEC`` (3600) seconds ago, and when its text looks like
-  a secret;
-* a worked insight (``cycles`` > 0) is re-offered only after
-  ``rework_gap_sec(cycles)`` (doubling per cycle, capped at
-  ``RPM_REUSE_MAX_SEC``, default 24h) and never once
-  ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles are reached, so a
-  finished insight stops consuming worker runs (答完即丢 的空转);
-* insights whose source file mtime is older than ``MAX_AGE_SEC`` (86400) are
-  ignored entirely;
-* synthetic ``lane`` answers ("1. 砍非核心开支 2. 加速回款催收" and the other
-  business-line slogans) are skipped: they carry no repository evidence, so a
-  worker given one can only answer "不成立" -- a run spent on nothing.  A worker
-  with nothing else to do asks CodeFlow a grounded question instead (see
-  dsh-worker-loop.sh).  ``RPM_SKIP_SYNTHETIC=0`` restores the old behaviour.
+    rpm-consumer.py --peek [--wid a3]
+        JSON: fleet ``claimable``, this worker's ``claimable``, in-flight
+        claims, counts by verdict, and (for ``--wid``) the ``reason`` the
+        worker has nothing to do.  Read-only; used by write-status/supervisor.
 
-Environment
------------
-RPM_INSIGHTS_PATH, RPM_CONSUMED_PATH, RPM_INSIGHT_REUSE_SEC,
-RPM_REUSE_MAX_SEC, RPM_MAX_WORK_CYCLES, RPM_INSIGHT_MAX, RPM_SKIP_SYNTHETIC,
-DSH_ANALYZE_WORKERS, DSH_EDIT_WORKERS.
+    rpm-consumer.py --status            job-store summary (JSON)
+    rpm-consumer.py --ingest [--once]   materialize jobs from advisories +
+                                        findings (the supervisor runs this)
+    rpm-consumer.py --verdict ... --id ID   (taskboard rows, legacy)
+
+Environment: WHALE_ROOT, RPM_JOBS_PATH, RPM_INSIGHT_MAX (1),
+RPM_MAX_WORK_CYCLES (1), RPM_CLAIM_TTL_SEC (5400), RPM_INSIGHT_REUSE_SEC
+(86400), RPM_MAX_WORK_AGE_SEC (604800), DSH_ANALYZE_WORKERS, DSH_EDIT_WORKERS,
+RPM_CODE_ANCHORS (1), RPM_SKIP_SYNTHETIC (1).
 
 Stdlib only; no network access; never prints credential material.
 """
@@ -97,49 +70,50 @@ import re
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterable
 
 ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town").rstrip("/") or "/"
 RUNTIME = os.path.join(ROOT, ".runtime")
+STATE = os.path.join(ROOT, "state")
 
+# The checkout this script belongs to (scripts/continuous/../..), used only to
+# validate file anchors when ROOT points somewhere else.
+_SCRIPT_REPO_ROOT = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")
+)
+ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
+    STATE, "rpm", "advisories.jsonl"
+)
+FINDINGS_PATH = os.environ.get("RPM_FINDINGS_PATH") or os.path.join(
+    STATE, "rpm", "findings.jsonl"
+)
+JOBS_PATH = os.environ.get("RPM_JOBS_PATH") or os.path.join(RUNTIME, "rpm", "jobs.jsonl")
 INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
     RUNTIME, "rpm-insights.json"
 )
-CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
-    RUNTIME, "rpm", "consumed.json"
+TASKBOARD_PATH = os.environ.get("RPM_TASKBOARD_PATH") or os.path.join(
+    RUNTIME, "taskboard.json"
 )
-ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
-    ROOT, "state", "rpm", "advisories.jsonl"
+
+TEXT_CAP = 400
+PROMPT_CAP = 240
+EVIDENCE_CAP = 300
+MAX_JOBS = 20000
+VERDICTS = ("applied", "rejected", "no-work")
+# Tags whose answers are repo findings (they must name a location).
+CODE_TAGS = ("code", "lint", "core", "test")
+# Tags whose answers are game/play advice.  The game is live (mingyue runs
+# with real residents), so such advice *is* verifiable: a worker checks it
+# against the current world state and settles it applied/rejected/no-work.
+# It has no repo file:line, so it must NOT be held to the code-evidence gate.
+GAME_TAGS = (
+    "lane", "farm", "trade", "warehouse", "meals", "purchase", "outreach",
+    "market", "risk", "routines", "dashboard", "concurrency", "scout",
+    "safety", "custom",
 )
-def lock_path() -> str:
-    """Lock lives next to the *current* consumed file (honours env overrides)."""
-    return os.path.join(os.path.dirname(CONSUMED_PATH) or ".", "consumed.lock")
-
-
-LOCK_PATH = lock_path()
-
-REUSE_SEC = 3600  # default; runtime value from RPM_INSIGHT_REUSE_SEC
-MAX_AGE_SEC = 24 * 3600
-TEXT_CAP = 160
-TAG_CAP = 24
-MAX_ITEMS = 3
-CONSUMED_CAP = 5000
-def _env_sec(name: str, default: int) -> int:
-    """Seconds from the environment, falling back on a non-numeric value.
-
-    A bare ``int(os.environ[...])`` here raised ValueError at import time, so
-    one typo (``RPM_DISPATCH_HOLD_SEC=10m``) took down every worker's consumer
-    call -- the exact hop that carries CodeFlow answers to dsh workers.
-    """
-    try:
-        return max(0, int(str(os.environ.get(name, "")).strip()))
-    except (TypeError, ValueError):
-        return max(0, default)
-
-
-DISPATCH_HOLD_SEC = _env_sec("RPM_DISPATCH_HOLD_SEC", 600)
-REWORK_MAX_SEC = 24 * 3600  # cap for rework_gap_sec()
-NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
+TAGS = CODE_TAGS
+TEXT_MIN = 8
+TEXT_MAX = 600
 
 # Anything matching one of these is dropped (and redacted inside kept text).
 _SECRET_PATTERNS = [
@@ -154,6 +128,64 @@ _SECRET_PATTERNS = [
 _SECRET_REDACT = re.compile(
     r"(?i)(bearer\s+\S+|(?:api[_-]?key|secret|token|password|passwd|credential)"
     r"\s*[:=]\s*\S+|\bsk-[A-Za-z0-9_-]{8,})"
+)
+# file:line anchors in an answer (repo-relative or absolute under ROOT).
+# Covers every source tree in the repo (scripts/crates/docs/mingyue/platforms/
+# magpie-agent-mingyue/.github) and the root-level build/start files, so a
+# code answer about Cargo.toml/start.sh/magpie agent is not dropped.
+_ANCHOR_RE = re.compile(
+    r"(?<![\w/.-])("
+    r"(?:(?:scripts|crates|docs|mingyue|magpie-agent-mingyue|platforms|\.github)"
+    r"/[\w./-]+\.(?:rs|py|sh|mjs|js|ts|md|toml|yml|yaml|json|css|html|java|kts|ps1))"
+    r"|(?:Cargo\.toml|start\.sh)"
+    r"|(?:/workspace/whale-town/(?:scripts|crates|docs|mingyue|platforms)/[\w./-]+)"
+    r")"
+    r"(?::(\d+)(?:\s*[-–]\s*(\d+))?)?"
+)
+# A concrete, actionable finding: the answer names a location or a code shape.
+_FINDING_RE = re.compile(
+    r"(第\s*\d+\s*[-–~]?\s*\d*\s*行|:\d+(?::\d+)?\b|`[^`]{3,60}`|def\s+\w+|fn\s+\w+"
+    r"|if\s+|for\s+|while\s+|==|!=\s|\bNone\b|\bnull\b)"
+)
+_NEGATION_RE = re.compile(
+    r"(不成立|不存在|无此|无法复现|无证据|未发现|没有(?:该|此|相应)?(?:问题|缺陷|证据)"
+    r"|不适用|已过时|已被修复|not reproducible|does not exist|not found|not present"
+    r"|no evidence|no such|already fixed|not applicable)",
+    re.I,
+)
+# Performance findings ("去掉 transfer 前的 get_resident 双查") name no file:line,
+# so they were dropped as "no-evidence" and the game-lane advice (most of the
+# hammer's output) never reached a worker.  They are verifiable when they name
+# a concrete HTTP call/endpoint: the worker can grep the repo for it.
+_NET_RE = re.compile(
+    r"(https?://|/api/[\w/-]+|\b(GET|POST|PUT|PATCH|DELETE)\s+/[\w/{}-]+"
+    r"|`?[a-z_]{3,40}`?\s*(?:接口|端点|endpoint|请求|调用|API)|(?:接口|端点)\s*`?[a-z_]{3,40})"
+)
+# Game-advice verifiability: an answer is a claim when it names an action the
+# team can take, a priority among actions, or a quantitative limit.
+_ACTION_RE = re.compile(
+    r"(买|卖|种|收|采|烤|煮|做|存|调|运|修|建|扩|派|雇|接|交|挂|标|投|招|食|喂|睡|醒|走|搬|拆"
+    r"|升级|扩容|补货|下单|缴纳|授权|维修|制造|调拨|上架|下架|竞标|履约|抢|囤|腾|换|改|删|加|减"
+    r"|调用|接口|端点|缓存|重试|熔断|限流|日志|指标|锁|队列|超时|批量|合并|缓存命中"
+    r"|get|post|put|patch|delete|api|endpoint|cache|retry|timeout|lock|queue|log|metric)",
+    re.I,
+)
+_PRIORITY_RE = re.compile(
+    r"(优先|其次|先|再|后|第一|第二|优先|立刻|立即|马上|避免|不要|禁止|必须|应当|建议|改用|替换"
+    r"|至少|最多|不超过|以内|≥|≤|<=|>=|priority|first|before|after|avoid|never|must|should)",
+    re.I,
+)
+# A code identifier: snake_case with an underscore, CamelCase, or a .rs/.py/
+# .sh/.js name.  "worker_should_start", "WorldCache", "execute", "llm.rs".
+_IDENT_RE = re.compile(
+    r"(?:\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\b[A-Z][a-z0-9]+[A-Z]\w*\b"
+    r"|\b\w+\.(?:rs|py|sh|js|mjs|ts|toml|yml|json|md|css|html)\b)"
+)
+# Slogans/summaries that contain no verifiable claim at all.
+_SLOGAN_RE = re.compile(
+    r"^(紧急|优先|注意|建议|记住|保持|继续|加油|收到|明白|好的|ok|done|完成|无|暂无)"
+    r"[。.!！]?$",
+    re.I,
 )
 
 
@@ -170,6 +202,13 @@ def env_int(name: str, default: int) -> int:
     return value
 
 
+def env_flag(name: str, default: bool = True) -> bool:
+    raw = str(os.environ.get(name, "")).strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
 def log(msg: str) -> None:
     try:
         sys.stderr.write(f"[rpm-consumer] {msg}\n")
@@ -181,82 +220,65 @@ def normalize_text(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
-def insight_key(text: str) -> str:
-    """Stable key: sha1 of the normalized text."""
-    return hashlib.sha1(normalize_text(text).encode("utf-8", "replace")).hexdigest()
+def redact(text: str) -> str:
+    return _SECRET_REDACT.sub("[redacted]", text)
+
+
+def cap(text: str, limit: int) -> str:
+    text = normalize_text(text)
+    if len(text) > limit:
+        text = text[: max(0, limit - 1)].rstrip() + "…"
+    return text
 
 
 def looks_secret(text: str) -> bool:
     return any(p.search(text) for p in _SECRET_PATTERNS)
 
 
-def redact(text: str) -> str:
-    return _SECRET_REDACT.sub("[redacted]", text)
+def digest(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def cap_text(text: str, limit: int = TEXT_CAP) -> str:
-    text = redact(normalize_text(text))
-    if len(text) > limit:
-        text = text[: max(0, limit - 1)].rstrip() + "…"
-    return text
+def job_id(prompt_id: str, content: str) -> str:
+    return "j" + digest(str(prompt_id), normalize_text(content))
 
 
-def worker_offset(wid: str, n_analyze: int, n_edit: int | None = None) -> int | None:
-    """Slot of ``wid`` in ``[0, n_workers)``; ``None`` when ``wid`` is unparsable.
+def board_id(text: str) -> str:
+    return hashlib.sha256(re.sub(r"\s+", "", str(text or "")).encode("utf-8")).hexdigest()[:16]
 
-    ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i``.  Indices past their own
-    group are folded back into range (``a<i>`` -> ``i % n_analyze``): the old
-    formula returned a bare ``idx``, so with the default 6 analyze workers
-    ``a6``/``a7`` aliased ``e0``/``e1`` and ``e2`` (offset 8) fell outside the
-    ``range(0, len(items), 8)`` stride -- those workers were fed *another*
-    worker's items and never their own slice (答完即丢).
-    """
+
+def worker_offset(wid: str, n_analyze: int) -> int | None:
     m = re.fullmatch(r"\s*([A-Za-z]*)(\d+)\s*", str(wid or ""))
     if not m:
         return None
     prefix, idx = m.group(1).lower(), int(m.group(2))
-    if n_edit is None:
-        n_edit = env_int("DSH_EDIT_WORKERS", 2)
-    n_analyze = max(1, n_analyze)
-    n_edit = max(1, n_edit)
     if prefix in ("", "a"):
-        return idx % n_analyze
+        return idx
     if prefix == "e":
-        return n_analyze + idx % n_edit
+        return n_analyze + idx
     return None
 
 
-def reuse_sec() -> int:
-    value = env_int("RPM_INSIGHT_REUSE_SEC", REUSE_SEC)
-    return value if value >= 0 else REUSE_SEC
-
-
-def rework_gap_sec(cycles: int) -> int:
-    """Wait before an insight that was already *worked* may be offered again.
-
-    The gap is measured from the last delivery (``ts_consumed``/``ts_worked``),
-    so with the defaults the behaviour is unchanged: ``cycles == 1`` is the
-    plain ``RPM_INSIGHT_REUSE_SEC`` window and ``cycles == 0`` (handed out but
-    never committed) is still governed by ``DISPATCH_HOLD_SEC``.  Each extra
-    completed cycle doubles the gap, capped at ``RPM_REUSE_MAX_SEC`` (24h):
-    re-offering a worked answer every 3600s forever is exactly the treadmill
-    that made every run end NO-WORK (答完即丢).  ``RPM_REUSE_MAX_SEC=0``
-    disables the decay.
-    """
-    base = reuse_sec()
-    cap = max(0, env_int("RPM_REUSE_MAX_SEC", REWORK_MAX_SEC))
-    if cap <= 0 or cycles <= 1:
-        return base
-    try:
-        gap = base << min(cycles - 1, 20)
-    except (OverflowError, ValueError):
-        gap = cap
-    return min(cap, max(base, gap))
+def n_analyze() -> int:
+    return max(0, env_int("DSH_ANALYZE_WORKERS", 6))
 
 
 def n_workers() -> int:
-    n = env_int("DSH_ANALYZE_WORKERS", 6) + env_int("DSH_EDIT_WORKERS", 2)
+    n = n_analyze() + max(0, env_int("DSH_EDIT_WORKERS", 2))
     return n if n > 0 else 8
+
+
+def is_editor(wid: str) -> bool:
+    return str(wid or "").strip().lower().startswith("e")
+
+
+def worker_slot(wid: str) -> int:
+    total = n_workers()
+    offset = worker_offset(wid, n_analyze())
+    if offset is None:
+        log(f"cannot parse worker id {wid!r}; using slot 0")
+        offset = 0
+    return offset % total
 
 
 def file_age_sec(path: str) -> float | None:
@@ -266,181 +288,14 @@ def file_age_sec(path: str) -> float | None:
         return None
 
 
-# ---------------------------------------------------------------------------
-# insights
-# ---------------------------------------------------------------------------
+class FileLock:
+    """Exclusive flock on a sidecar file (shared across processes)."""
 
-# Synthetic business-line answers: the prompt asks for a slogan ("给2条优先
-# 动作，每条≤12字"), so the answer can never cite a file or a function and a
-# worker can only reply "不成立".  They stay in the insight store (they are
-# still valid game advice) but must not consume a worker run.
-# An enumerator may be followed by whitespace ("1. x") or directly by the
-# slogan ("1.砍非核心开支"), so only the punctuation after the digit is required.
-_LANE_ENUM = re.compile(r"(?:^|\s)\d{1,2}\s*[.、)）]\s*[^\d\s]")
-_TAG_LIKE = re.compile(r"^\s*\[[A-Za-z0-9_.-]{1,24}\]\s*")
-_CODE_REF = re.compile(r"[`/\\]|\.(?:rs|py|sh|toml|json|md|mjs|ts|js)\b|::|\w+\(\)")
-# Kept byte-for-byte in sync with taskboard.py.  These filters run at opposite
-# ends of the same queue, so a row that one side queues and the other side
-# refuses is never claimed: it stays pending (re-injected into every prompt)
-# until the 7d TTL and costs the worker a run that finds nothing to do.
-_STOPWORDS = re.compile(
-    r"^(好的?|是的|可以|嗯|ok|no|yes|不知道|无|暂无|以上|如下)[。.!！]?$", re.I
-)
-
-
-def is_synthetic_slogan(tag: str, text: str) -> bool:
-    """True for business-line slogans that cite no file/function (see ``_LANE_ENUM``)."""
-    if env_flag("RPM_SKIP_SYNTHETIC", True) is False:
-        return False
-    body = _TAG_LIKE.sub("", normalize_text(text))
-    if not body or len(body) > 80:
-        return False
-    # "1. x 2. y" / "1、x 2、y": several enumerated slogans, each a few chars.
-    if str(tag or "").strip().lower() == "lane" or _LANE_ENUM.search(body):
-        # A real code insight names a symbol or path; a slogan never does.
-        return not _CODE_REF.search(body)
-    return False
-
-
-def load_advisories(now: float) -> list[dict[str, Any]]:
-    """Unique, unworked answers from the hammer's durable queue.
-
-    The hammer writes every usable answer to ``advisories.jsonl`` (one row per
-    unique ``(prompt_id, content)``).  Until this existed the consumer only read
-    ``rpm-insights.json`` -- which the hammer rewrites *from scratch* every time
-    it is paused, producing an empty ``top`` -- so a persisted answer reached
-    taskboard.py but never a worker (答完即丢 at the last hop).
-    """
-    if not env_flag("RPM_CONSUMER_ADVISORIES", True):
-        return []
-    try:
-        age = file_age_sec(ADVISORIES_PATH)
-        if age is None or age > MAX_AGE_SEC:
-            return []
-        fh = open(ADVISORIES_PATH, encoding="utf-8", errors="replace")
-    except OSError:
-        return []
-    items: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    with fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                row = json.loads(line)
-            except ValueError:
-                continue
-            if not isinstance(row, dict):
-                continue
-            content = row.get("content")
-            if not isinstance(content, str):
-                continue
-            text = normalize_text(content)
-            if not text or looks_secret(text):
-                continue
-            tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
-            if is_synthetic_slogan(tag, text):
-                continue
-            key = insight_key(text)
-            if key in seen:
-                continue
-            seen.add(key)
-            try:
-                ts = int(row.get("ts") or 0)
-            except (TypeError, ValueError):
-                ts = 0
-            prompt = str(row.get("prompt") or "")[:200]
-            # Grounded code prompts carry the crate, so the worker is told
-            # exactly which `cargo test -p <crate>` verifies the insight
-            # instead of guessing (or falling back to "不成立: no verification").
-            crate = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("crate") or ""))[:40]
-            items.append(
-                {
-                    "tag": tag or "rpm",
-                    "text": text,
-                    "hits": 1,
-                    "ts": ts,
-                    "key": key,
-                    "src": "advisories",
-                    "ctx": prompt,
-                    "crate": crate,
-                }
-            )
-    items.sort(key=lambda it: -it["ts"])
-    return items
-
-
-def env_flag(name: str, default: bool) -> bool:
-    raw = str(os.environ.get(name, "")).strip().lower()
-    if not raw:
-        return default
-    return raw in ("1", "true", "yes", "on")
-
-
-def load_insights(now: float) -> list[dict[str, Any]]:
-    try:
-        age = file_age_sec(INSIGHTS_PATH)
-    except OSError:
-        return []
-    if age is None:
-        return []
-    if age > MAX_AGE_SEC:
-        log(f"insights file older than {MAX_AGE_SEC}s ({age:.0f}s); ignored")
-        return []
-    try:
-        with open(INSIGHTS_PATH, encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError) as exc:
-        log(f"cannot read {INSIGHTS_PATH}: {exc}")
-        return []
-    if not isinstance(data, dict):
-        return []
-    raw = data.get("top")
-    if not isinstance(raw, list):
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        text = normalize_text(entry.get("text"))
-        if not text or looks_secret(text):
-            continue
-        try:
-            hits = int(entry.get("hits") or 0)
-        except (TypeError, ValueError):
-            hits = 0
-        try:
-            ts = int(entry.get("ts") or 0)
-        except (TypeError, ValueError):
-            ts = 0
-        tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(entry.get("tag") or "rpm"))[:TAG_CAP]
-        if is_synthetic_slogan(tag, text):
-            continue
-        items.append(
-            {
-                "tag": tag or "rpm",
-                "text": text,
-                "hits": hits,
-                "ts": ts,
-                "key": insight_key(text),
-            }
-        )
-    items.sort(key=lambda it: (-it["hits"], -it["ts"], it["tag"]))
-    return items
-
-
-# ---------------------------------------------------------------------------
-# consumption state (flock + atomic write)
-# ---------------------------------------------------------------------------
-
-
-class ConsumedLock:
-    def __init__(self, path: str | None = None) -> None:
-        self.path = path or lock_path()
+    def __init__(self, path: str) -> None:
+        self.path = path
         self.fh = None
 
-    def __enter__(self) -> "ConsumedLock":
+    def __enter__(self) -> "FileLock":
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self.fh = open(self.path, "a+")
         fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
@@ -455,53 +310,16 @@ class ConsumedLock:
                 self.fh = None
 
 
-def load_consumed() -> dict[str, dict[str, Any]]:
-    try:
-        with open(CONSUMED_PATH, encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    entries = data.get("entries") if isinstance(data, dict) else None
-    if isinstance(entries, dict):
-        return {k: v for k, v in entries.items() if isinstance(v, dict)}
-    if isinstance(data, dict):  # tolerate a bare mapping
-        return {k: v for k, v in data.items() if isinstance(v, dict)}
-    return {}
-
-
-def write_consumed(entries: dict[str, dict[str, Any]]) -> None:
-    if len(entries) > CONSUMED_CAP:
-        # Evict by recency of *last activity*, not ts_consumed alone: a
-        # rejected row has ts_consumed=0 (it was never worked), so sorting by
-        # that alone dropped every reject tombstone first and the row became
-        # claimable again -- the NO-WORK loop this cap was meant not to cause.
-        def _last_activity(kv: tuple[str, dict[str, Any]]) -> int:
-            v = kv[1]
-            vals = []
-            for field in ("ts_consumed", "ts_worked", "ts_rejected", "ts_first_seen"):
-                try:
-                    vals.append(int(v.get(field) or 0))
-                except (TypeError, ValueError):
-                    continue
-            return max(vals or [0])
-
-        ordered = sorted(entries.items(), key=_last_activity)
-        entries = dict(ordered[-CONSUMED_CAP:])
-    payload = {
-        "version": 1,
-        "updated": int(time.time()),
-        "entries": entries,
-    }
-    directory = os.path.dirname(CONSUMED_PATH) or "."
+def atomic_write(path: str, text: str) -> None:
+    directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".consumed.", suffix=".tmp", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=".rpm-consumer.", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=1)
-            fh.write("\n")
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, CONSUMED_PATH)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -510,550 +328,919 @@ def write_consumed(entries: dict[str, dict[str, Any]]) -> None:
         raise
 
 
-def is_available(entry: dict[str, Any] | None, now: float) -> bool:
-    if not entry:
-        return True
+# ---------------------------------------------------------------------------
+# job store (jsonl, append-only; append/compact under an flock)
+# ---------------------------------------------------------------------------
+
+
+def _read_jsonl(path: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     try:
-        consumed = int(entry.get("ts_consumed") or 0)
-    except (TypeError, ValueError):
-        consumed = 0
-    return (now - consumed) >= reuse_sec()
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        return rows
+    except OSError as exc:
+        log(f"cannot read {path}: {exc}")
+    return rows
 
 
-def is_available_for(
-    entry: dict[str, Any] | None,
-    wid: str,  # noqa: ARG001
-    now: float,
-    src: str = "insights",
-) -> bool:
-    """Available if never delivered, or the reuse window has elapsed.
+def load_jobs() -> dict[str, dict[str, Any]]:
+    """Latest version of every job (later lines win)."""
+    jobs: dict[str, dict[str, Any]] = {}
+    for row in _read_jsonl(JOBS_PATH):
+        jid = str(row.get("id") or "")
+        if not jid:
+            continue
+        prev = jobs.get(jid)
+        if prev is None:
+            jobs[jid] = row
+        else:
+            prev.update(row)
+    return jobs
 
-    Ownership (``wid``) does not re-expose an item: an insight this worker
-    already committed is only fed again after RPM_INSIGHT_REUSE_SEC, so each
-    response is used once per window instead of being re-fed forever.
 
-    The window is measured from the *last delivery* (``ts_consumed`` or
-    ``ts_worked``), which is what ``mark_dispatched`` refreshes on every
-    re-offer: measuring from ``ts_consumed`` alone made an entry that was
-    re-delivered (``ts_worked`` newer) look permanently expired, so it was
-    handed out again on every cycle.  ``src`` is not used here because the
-    wiring test builds a fresh advisory right after an earlier commit, which
-    stamped ``now`` as ``ts_consumed`` and hid it for a whole window; the
-    one-shot rule for advisories lives in ``is_workable`` instead.  ``cycles``
-    makes repeated work decay instead of looping (``rework_gap_sec``).
+def _append_jobs(rows: Iterable[dict[str, Any]]) -> int:
+    rows = list(rows)
+    if not rows:
+        return 0
+    os.makedirs(os.path.dirname(os.path.abspath(JOBS_PATH)) or ".", exist_ok=True)
+    with open(JOBS_PATH, "a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return len(rows)
+
+
+def compact_if_needed(jobs: dict[str, dict[str, Any]]) -> None:
+    try:
+        lines = sum(1 for _ in open(JOBS_PATH, encoding="utf-8", errors="replace"))
+    except OSError:
+        return
+    if lines <= max(1000, 3 * len(jobs)):
+        return
+    ordered = sorted(jobs.values(), key=lambda j: int(j.get("ts") or 0))
+    atomic_write(JOBS_PATH, "".join(
+        json.dumps(j, ensure_ascii=False, separators=(",", ":")) + "\n" for j in ordered
+    ))
+
+
+# ---------------------------------------------------------------------------
+# job construction: evidence decides whether an answer is workable
+# ---------------------------------------------------------------------------
+
+
+def _rel_path(raw: str) -> str | None:
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("/"):
+        if not raw.startswith(ROOT + "/"):
+            return None
+        raw = raw[len(ROOT) + 1:]
+    raw = raw.lstrip("./")
+    if ".." in raw.split("/"):
+        return None
+    return raw or None
+
+
+def file_anchors(text: str) -> list[str]:
+    """Repo-relative paths named by an answer (only ones that really exist).
+
+    A path is accepted when it exists under ROOT or under the directory this
+    script lives in (`.../scripts/continuous/../../`), so the check keeps
+    working when WHALE_ROOT points at a scratch/temp root (tests) while the
+    code being described lives in the checkout next to this file.
     """
-    del src  # kept for callers; the gate is uniform across sources
-    if not entry:
-        return True
-    try:
-        consumed = int(entry.get("ts_consumed") or 0)
-    except (TypeError, ValueError):
-        consumed = 0
-    try:
-        worked = int(entry.get("ts_worked") or 0)
-    except (TypeError, ValueError):
-        worked = 0
-    try:
-        cycles = int(entry.get("cycles") or 0)
-    except (TypeError, ValueError):
-        cycles = 0
-    if consumed <= 0:
-        # Handed to a worker that did not commit it (no-op run, crash): held
-        # for DISPATCH_HOLD_SEC, then offered again -- long enough not to burn
-        # every worker on one stuck item, short enough that it is not lost.
-        return not (worked > 0 and (now - worked) < DISPATCH_HOLD_SEC)
-    return (now - max(consumed, worked)) >= rework_gap_sec(cycles)
-
-
-def is_workable(
-    item: dict[str, Any],
-    entry: dict[str, Any] | None,
-    now: float,
-    wid: str = "",
-) -> bool:
-    """A claimable insight must be *new work*, not a known non-issue.
-
-    ``select()`` used to re-offer every committed insight after the flat reuse
-    window, so workers re-verified answers already acted on (or already proven
-    "不成立") and every run ended NO-WORK: 答完即丢 的空转.  An entry is
-    deliverable once, then again only after ``rework_gap_sec(cycles)``, and
-    never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
-    """
-    src = str(item.get("src") or "insights")
-    if entry and wid:
-        # A worker's OWN un-worked claim (consult answer it persisted this run,
-        # or a section it never got to work) is still new work for that
-        # worker.  ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the
-        # worker that created it idled while the row sat unclaimed -- the
-        # "answered then thrown away" 空转 this gate exists to stop.
+    anchors: list[str] = []
+    for m in _ANCHOR_RE.finditer(text):
+        rel = _rel_path(m.group(1))
+        if not rel:
+            continue
         try:
-            own_unworked = (
-                int(entry.get("ts_consumed") or 0) <= 0
-                and int(entry.get("cycles") or 0) <= 0
-                and str(entry.get("wid") or "") == wid
+            exists = os.path.isfile(os.path.join(ROOT, rel)) or os.path.isfile(
+                os.path.join(_SCRIPT_REPO_ROOT, rel)
             )
-        except (TypeError, ValueError):
-            own_unworked = False
-        if own_unworked:
-            entry = None
-    if not is_available_for(entry, "", now, src):
+        except OSError:
+            exists = False
+        if exists:
+            anchors.append(rel)
+        if len(anchors) >= 3:
+            break
+    return anchors
+
+
+def unverified_paths(text: str) -> list[str]:
+    """Repo paths the answer names that do NOT exist (bounded, ordered).
+
+    The counterpart of ``file_anchors``: those are the paths a worker can read.
+    These are the ones it must disprove first, so a fabricated location in an
+    answer does not cost a run spent guessing where the code is.
+    """
+    found: list[str] = []
+    for m in _ANCHOR_RE.finditer(text or ""):
+        rel = _rel_path(m.group(1))
+        if not rel or rel in found:
+            continue
+        try:
+            exists = os.path.isfile(os.path.join(ROOT, rel)) or os.path.isfile(
+                os.path.join(_SCRIPT_REPO_ROOT, rel)
+            )
+        except OSError:
+            exists = False
+        if not exists:
+            found.append(rel)
+        if len(found) >= 3:
+            break
+    return found
+
+
+def answer_negates(content: str) -> bool:
+    return bool(_NEGATION_RE.search(content))
+
+
+def classify(content: str, tag: str, source: str) -> tuple[str, list[str]]:
+    """Return ``(scope, anchors)`` or raise ``IngestSkip(reason)``.
+
+    scope is ``"code"`` (the answer is a repo finding: it must name a file or
+    an endpoint, so a worker can verify it by reading the code) or ``"game"``
+    (the answer is play/lane advice: verified against the live world by a
+    worker).  Anything that carries no verifiable claim at all -- a bare
+    slogan, a fragment, a chatty summary -- is skipped *here*, before it can
+    cost a claim or a dsh run.
+    """
+    tag = (tag or "").strip()
+    anchors = file_anchors(content)
+    if source == "findings":
+        # Findings written by dsh consult steps already carry file:line.
+        return ("code" if anchors else "game"), anchors
+    if anchors:
+        return "code", anchors
+    network = bool(_NET_RE.search(content))
+    if tag in CODE_TAGS:
+        # A code answer names a file, an identifier (`snake_case` / `CamelCase`),
+        # an endpoint, or a concrete priority/limit.  A bare generic suggestion
+        # ("加缓存", "注意边界") names nothing a worker could read, so it is the
+        # 答完即丢 case the gate exists for.
+        if network or _FINDING_RE.search(content) or _IDENT_RE.search(content) or _PRIORITY_RE.search(content):
+            return "code", []
+        raise IngestSkip("no-anchor")
+    # Game advice: it must carry an action, a priority or a constraint.
+    # "先烤后卖，腾仓 3 格" / "优先抢收小麦" / "给 execute 加熔断，失败 3 次后 30s 冷却"
+    # are all verifiable against the world; "紧急补货下单" (4 chars) is not.
+    if not (_ACTION_RE.search(content) or _PRIORITY_RE.search(content)):
+        raise IngestSkip("no-action")
+    return "game", []
+
+
+class IngestSkip(Exception):
+    """A source row that carries no verifiable claim (reason in ``args[0]``)."""
+
+
+def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, str]:
+    """Return (job, "") or (None, reason)."""
+    content = normalize_text(row.get("content"))
+    if len(content) < TEXT_MIN:
+        return None, "short"
+    if len(content) > TEXT_MAX:
+        return None, "too-long"
+    if looks_secret(content):
+        return None, "secret"
+    if _SLOGAN_RE.match(content):
+        return None, "slogan"
+    prompt = normalize_text(row.get("prompt") or row.get("prompt_text"))
+    tag = str(row.get("tag") or "rpm")[:24]
+    try:
+        scope, anchors = classify(content, tag, source)
+    except IngestSkip as exc:
+        return None, str(exc)
+    jid = job_id(str(row.get("prompt_id") or source), content)
+    job = {
+        "id": jid,
+        # The question that produced the answer: every re-answer shares it, so
+        # a settled question retires its older/newer generations (superseded).
+        "prompt_id": str(row.get("prompt_id") or "")[:80],
+        "source": source,
+        "tag": tag or "rpm",
+        "ts": int(row.get("ts") or time.time()),
+        "prompt": cap(prompt, PROMPT_CAP),
+        "text": cap(redact(content), TEXT_CAP),
+        "anchors": anchors,
+        "scope": scope,
+        "board_id": board_id(content),
+        "status": "open",
+        "cycles": 0,
+        "ingested_ts": int(time.time()),
+    }
+    return job, ""
+
+
+def ingest(force: bool = False) -> dict[str, int]:
+    """Materialize new jobs from advisories.jsonl + findings.jsonl.
+
+    Cursor (``.runtime/rpm/ingest-cursor.json``) holds each source's inode and
+    byte offset, so an already-ingested file is never re-read; a changed inode
+    (rotation) restarts from 0.  ``force`` re-reads everything but still
+    dedupes by job id.
+    """
+    counts = {"added": 0, "skipped": 0, "errors": 0}
+    with FileLock(os.path.join(os.path.dirname(os.path.abspath(JOBS_PATH)) or ".", "jobs.lock")):
+        jobs = load_jobs()
+        cursor_path = os.path.join(RUNTIME, "rpm", "ingest-cursor.json")
+        try:
+            cursor = json.load(open(cursor_path, encoding="utf-8"))
+            if not isinstance(cursor, dict):
+                cursor = {}
+        except (OSError, ValueError):
+            cursor = {}
+        new_rows: list[dict[str, Any]] = []
+        reasons: dict[str, int] = {}
+        for source, path in (("advisories", ADVISORIES_PATH), ("findings", FINDINGS_PATH)):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            state = cursor.get(source) or {}
+            start = 0 if force else (
+                int(state.get("offset") or 0) if int(state.get("ino") or -1) == st.st_ino else 0
+            )
+            if start > st.st_size:
+                start = 0
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(start)
+                    chunk = fh.read()
+            except OSError as exc:
+                log(f"cannot read {path}: {exc}")
+                counts["errors"] += 1
+                continue
+            consumed = 0
+            for raw in chunk.splitlines(keepends=True):
+                if not raw.endswith(b"\n"):
+                    break  # a half-written tail line: read it next time
+                consumed += len(raw)
+                try:
+                    row = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                job, reason = build_job(row, source)
+                if job is None:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                    continue
+                if job["id"] in jobs:
+                    continue
+                jobs[job["id"]] = job
+                new_rows.append(job)
+            cursor[source] = {"ino": st.st_ino, "offset": start + consumed}
+        # Compact *before* appending the new jobs: append-then-compact rewrites
+        # the store from the stale `jobs` snapshot and drops the new rows, so
+        # every answer ingested on a compaction tick was lost (答完即丢).
+        compact_if_needed(jobs)
+        counts["added"] = _append_jobs(new_rows)
+        counts["skipped"] = sum(reasons.values())
+        if reasons:
+            log("ingest skipped " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+        atomic_write(cursor_path, json.dumps(cursor, sort_keys=True) + "\n")
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# selection
+# ---------------------------------------------------------------------------
+
+
+def claim_ttl() -> int:
+    return max(60, env_int("RPM_CLAIM_TTL_SEC", 5400))
+
+
+def max_cycles() -> int:
+    return max(1, env_int("RPM_MAX_WORK_CYCLES", 1))
+
+
+def reuse_sec() -> int:
+    return max(0, env_int("RPM_INSIGHT_REUSE_SEC", 86400))
+
+
+def max_age_sec() -> int:
+    return max(0, env_int("RPM_MAX_WORK_AGE_SEC", 7 * 86400))
+
+
+def in_flight(job: dict[str, Any], now: float) -> bool:
+    """Claimed by a live run (not committed, claim not expired).
+
+    The claim clock is the newest claim/release timestamp: a released claim
+    leaves the old ``claimed_ts`` behind, and without this a job released once
+    could be re-claimed but never re-released (stuck until the TTL).
+    """
+    if job.get("status") != "claimed":
         return False
-    if entry:
-        try:
-            cycles = int(entry.get("cycles") or 0)
-        except (TypeError, ValueError):
-            cycles = 0
-        max_cycles = max(1, env_int("RPM_MAX_WORK_CYCLES", 1))
-        # An advisories row is a one-shot work item: once committed it stays
-        # spent even when the cycle cap is raised, because re-offering it only
-        # re-derives an answer that already exists (空转).
-        if src == "advisories" and int(entry.get("ts_consumed") or 0) > 0:
+    claimed = max(
+        float(job.get("claimed_ts") or 0), float(job.get("released_ts") or 0)
+    )
+    return (now - claimed) < claim_ttl()
+
+
+def is_open(job: dict[str, Any], now: float) -> bool:
+    """Settled jobs never return; live claims are excluded; stale claims are retried."""
+    if job.get("verdict"):
+        if int(job.get("cycles") or 0) >= max_cycles():
             return False
-        if cycles >= max_cycles:
+        if (now - float(job.get("settled_ts") or 0)) < reuse_sec():
             return False
-        # A run that answered NO-WORK/不成立 for this exact row (same key) must
-        # not get it back: with no reject stamp the only thing between it and
-        # every other worker was the 600s dispatch hold, so the same row came
-        # round again and every re-run could only re-answer NO-WORK (空转).
-        # One rejection is enough -- the answer text never changes.
-        try:
-            rejects = int(entry.get("rejects") or 0)
-        except (TypeError, ValueError):
-            rejects = 0
-        if rejects > 0:
-            return False
+    if in_flight(job, now):
+        return False
+    if job.get("status") == "expired":
+        return False
     return True
 
 
-# ---------------------------------------------------------------------------
-# commands
-# ---------------------------------------------------------------------------
+def superseded(job: dict[str, Any], jobs: dict[str, dict[str, Any]]) -> bool:
+    """True when a newer generation of the same question already exists.
+
+    ``job_id`` hashes (prompt_id, content), so every *re-answer* of the same
+    question is a new job.  Once a generation was rejected/applied, the older
+    generations of that question can only repeat a settled answer: claiming
+    them is 空转 (the exact same finding, re-verified forever).
+    """
+    if not job.get("prompt_id"):
+        return False
+    for other in jobs.values():
+        if other.get("prompt_id") != job["prompt_id"] or other["id"] == job["id"]:
+            continue
+        if other.get("verdict") or other.get("status") in ("expired", "superseded"):
+            return True
+        if int(other.get("ts") or 0) > int(job.get("ts") or 0):
+            return True  # a newer answer to the same question exists
+    return False
 
 
-def select(wid: str, now: float) -> list[dict[str, Any]]:
-    n_an = env_int("DSH_ANALYZE_WORKERS", 6)
-    offset = worker_offset(wid, n_an)
-    if offset is None:
-        log(f"cannot parse worker id {wid!r}; using offset 0")
-        offset = 0
-    total = n_workers()
-    # Fresh, unworked hammer answers first; the shared insight store after.
-    items = load_advisories(now) + load_insights(now)
-    consumed = load_consumed()
-    picked: list[dict[str, Any]] = []
-    # Walk this worker's disjoint slice in order; fall back to the next slot
-    # only when the slice is exhausted, so workers stay on different items.
-    # The stride is ``range(len(items))``, not ``offset + stride*total``: the
-    # old loop stopped at the first ``start >= len(items)``, so with a short
-    # queue (advisories are newest-first and most rows are already spent) the
-    # workers with offset >= len(items) got NOTHING while their own items sat
-    # claimable -- 5 of 8 workers idle, and a worker's own --add-entries
-    # consult (which lands at index 0) was invisible to a3..e1.
-    # An empty queue means "nothing to do", not a crash: range() still yields
-    # one stride and ``items[start]`` raised IndexError, so the consumer exited
-    # 1 with no section and the worker logged "consumer failed" on every round.
-    for stride in range(0, len(items)):
-        start = (offset + stride * total) % len(items)
-        item = items[start]
-        entry = consumed.get(item["key"])
-        if not is_workable(item, entry, now, wid):
-            continue
-        if any(p["key"] == item["key"] for p in picked):
-            continue
-        picked.append(item)
-        if len(picked) >= max(1, env_int("RPM_INSIGHT_MAX", MAX_ITEMS)):
-            break
-    return picked
+def is_expired(job: dict[str, Any], now: float) -> bool:
+    """Too old to be worth a run (RPM_MAX_WORK_AGE_SEC, measured from ingest).
+
+    A stale answer is dropped when claimed, never handed to a worker: spending
+    a model turn on advice from days ago is 空转.
+    """
+    age = max_age_sec()
+    if not age:
+        return False
+    born = float(job.get("ingested_ts") or job.get("ts") or 0)
+    return born > 0 and (now - born) > age
+
+
+def select(wid: str, jobs: dict[str, dict[str, Any]] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Jobs this worker may claim right now.
+
+    The edit worker (``e*``) gets the oldest open job that names files, so
+    landable findings are applied first; analyze workers (``a*``) verify the
+    rest, spread over the fleet by slot so two workers never verify the same
+    finding.
+    """
+    now = time.time() if now is None else now
+    jobs = load_jobs() if jobs is None else jobs
+    # Expired / superseded jobs are skipped here; claim() drops them.
+    open_jobs = [
+        j for j in jobs.values()
+        if is_open(j, now) and not is_expired(j, now) and not superseded(j, jobs)
+    ]
+    # One global FIFO order.  A hash-slot shard (id % n_workers == slot) looks
+    # fair but leaves a worker with nothing to claim whenever the queue is
+    # short or clumpy -- the supervisor's peek gate then never starts it, so
+    # the other workers serialise the backlog.  The claim lock below makes
+    # "oldest first" race-free: two workers never take the same job.
+    open_jobs.sort(key=lambda j: (int(j.get("ts") or 0), j["id"]))
+    if is_editor(wid):
+        with_anchor = [j for j in open_jobs if j.get("anchors")]
+        return (with_anchor or open_jobs)[:1]
+    return open_jobs[:1]
+
+
+def no_work_reason(wid: str, jobs: dict[str, dict[str, Any]] | None = None, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    jobs = load_jobs() if jobs is None else jobs
+    if not jobs:
+        return "no-jobs (hammer paused or nothing ingestable yet)"
+    if any(in_flight(j, now) for j in jobs.values()):
+        return "all-claimed (in flight)"
+    if any(not j.get("verdict") and is_open(j, now) for j in jobs.values()):
+        return "race (claimable now)"
+    return "done (every job settled)"
 
 
 SECTION_HEADER = (
-    "## 本次工单（CodeFlow 洞察 → 可验证落地）\n"
-    "- 每条洞察先用 read/grep 核实；不成立就记一句「不成立」并跳过，不要硬改。\n"
-    "- 落地必须附验证（cargo test -p <crate> / bash -n / python3 -m py_compile / node --test）。\n"
+    "## 本次工单（CodeFlow 答案 → 可验证结论；只做这一条）\n"
+    "- 先 read/grep 核实「证据」；回答里带虚构的行号是常态，以代码为准。\n"
+    "- 结论三选一，写在回复最后一行：`VERDICT: applied|rejected|no-work` + 一句理由。\n"
+    "- applied 必须同时给出 `EVIDENCE: <文件:行> ...`（改了哪里）；rejected 写清为什么证据不成立；\n"
+    "  no-work 说明证据成立但无需改动，并引用证据原文。没有证据的 applied 会被降级为 no-work。\n"
     "- 禁止触碰 secrets/credentials/.runtime/env/mingyue.secrets.json/mingyue.json；禁止 git push。"
 )
 
 
-def read_section_file(path: str) -> str:
-    """Return a runner-supplied section, normalized; '' when absent/unusable.
+def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
+    lines = [f"KEYS:{','.join(j['id'] for j in picked)}"]
+    # Board rows a relayed job stands for.  The worker loop reads this line and
+    # passes it back on --commit, so a row is closed exactly when its job is
+    # settled -- not when it merely left ``pending``.
+    boards = [str(j["board_id"]) for j in picked if j.get("board_id")]
+    if boards:
+        lines.append("BOARD:" + ",".join(boards))
+    if not picked:
+        return "\n".join(lines) + "\n"
+    lines.append(SECTION_HEADER)
+    for i, job in enumerate(picked, 1):
+        lines.append(f"### {i}. [{job.get('tag')}] job={job['id']} source={job.get('source')}")
+        if job.get("prompt"):
+            lines.append(f"- 证据·原始提问：{cap(job['prompt'], PROMPT_CAP)}")
+            # The prompt carries the file excerpt / metric the answer is about.
+            # Without it a code job whose answer only names a symbol is
+            # unverifiable (the worker would grep the whole repo).
+            lines.append(
+                "- 定位提示：答案可能只点了符号名；先用上面提问里的文件名/片段 grep 定位"
+                "（`grep -rn '<符号>' scripts crates mingyue`），再读那段代码。"
+            )
+        if job.get("anchors"):
+            lines.append("- 证据·涉及文件：" + ", ".join(job["anchors"]))
+        # `anchors` only holds paths that exist on disk, so a code answer that
+        # names a file is still unanchored when the file does not exist (the
+        # model invents paths routinely).  `build_job` never stores the raw
+        # `content`, only the redacted/capped `text`, so paths are read from
+        # `text`; an anchor regex match sits near the start of the answer, well
+        # inside TEXT_CAP, and a "[redacted]" marker is never a repo path.
+        source = job.get("text") or ""
+        unverified = [] if "[redacted]" in source else unverified_paths(source)
+        if unverified:
+            lines.append(
+                "- 证据·未核实路径（答案点名但仓库里不存在；先 `ls`/`grep` 确认，"
+                "确认不存在就是 rejected「不成立」）：" + ", ".join(unverified)
+            )
+        lines.append(f"- 待核实答案：{cap(job.get('text') or '', TEXT_CAP)}")
+        if job.get("scope") == "game":
+            # No repo file:line exists for play advice; the evidence is the
+            # live world.  The worker settles it by checking state/mingyue and
+            # the work orders, not by editing code.
+            lines.append(
+                "- 证据类型：对局建议（无代码行号）。用 state/mingyue/{goals,comms,events}.jsonl"
+                "、state/alerts.jsonl、state/wo/ 与 mingyue 看板核实：该动作是否已做/是否可行/是否会冲突。"
+            )
+            lines.append(
+                "- applied 需给出可核验的证据（如 state/mingyue/...:行 或 工单回执 id）；"
+                "rejected 写「不成立」+原因；no-work 表示建议成立但当前无动作可做（引用证据原文）。"
+            )
+        mode = "编辑（可在 worktree 落地）" if is_editor(wid) else "只读核实（不要编辑文件）"
+        lines.append(f"- 你的角色：{mode}")
+    return "\n".join(lines) + "\n"
 
-    The runner already wrote ``KEYS:``/``##`` blocks, so the text is passed
-    through verbatim (only secret-looking lines are dropped).
+
+_BOARD_CODE_RE = re.compile(r"[\w./-]+\.(?:rs|py|sh|toml|json|md|mjs|ts|yml)\b|`[^`]+`")
+_BOARD_GAME_RE = re.compile(r"基地|农田|作物|种植|烹饪|菜谱|鱼|矿|捕|采集|任务|订单|收获|扩建")
+
+
+def _board_job(row: dict[str, Any]) -> dict[str, Any]:
+    """One taskboard row -> one job row (same shape as ``build_job``).
+
+    A board row is an answer the pipeline already accepted (``text``), so it
+    carries its own evidence: ``text`` for ``parse_verdict``, ``anchors`` /
+    unverified paths for the worker, and ``board_id`` so ``--commit`` closes
+    the row.  ``ts``/``cycles``/``max_cycles`` are what make ``is_open`` true.
+    """
+    text = " ".join(str(row.get("title") or "").split()).strip()
+    tag = str(row.get("tag") or "rpm")[:24]
+    # ``ingested_ts`` is what ``is_expired`` measures: a row relayed today must
+    # not inherit the row's ``ts`` as its age (a row re-written by taskboard
+    # keeps its original ts, so the job would be born already stale).
+    scope = "game" if _BOARD_GAME_RE.search(text) and not _BOARD_CODE_RE.search(text) else "code"
+    return {
+        "id": "board-" + str(row.get("id") or board_id(text)),
+        "ts": int(row.get("ts") or time.time()),
+        "cycles": 0,
+        "max_cycles": max_cycles(),
+        "status": "open",
+        "tag": tag,
+        "source": "taskboard",
+        "prompt": "",
+        "text": text[:TEXT_CAP],
+        "anchors": [] if "[redacted]" in text else file_anchors(text),
+        "scope": scope,
+        "board_id": str(row.get("id") or board_id(text)),
+        "ingested_ts": int(time.time()),
+    }
+
+
+def relay_board() -> int:
+    """Materialize pending taskboard rows into the job store (idempotent).
+
+    Without this the board is a second queue nothing can claim: ``select``
+    reads ``jobs.jsonl`` only, so a ``[meals]``/``[farm]``/``[code]`` row sat
+    pending until its TTL while every worker idled -- the workflow was not
+    connected.  A row whose job is already settled stays settled (the job
+    store is authoritative; ``board_id`` dedupes).
     """
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            raw = fh.read()
-    except OSError:
-        return ""
-    if not raw.strip():
-        return ""
-    kept = [ln for ln in raw.splitlines() if not looks_secret(ln)]
-    text = "\n".join(kept).rstrip("\n") + "\n"
-    if "\n## " not in "\n" + text:
-        return ""
-    return text
-
-
-def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None) -> int:
-    if source:
-        text = read_section_file(source)
-    else:
-        now = time.time()
-        picked = select(wid, now)
-        keys = [p["key"] for p in picked]
-        if picked:
-            mark_dispatched(wid, keys, int(now))
-        lines = [f"KEYS:{','.join(keys)}"]
-        if picked:
-            lines.append(SECTION_HEADER)
-            for i, item in enumerate(picked, 1):
-                lines.append(
-                    # The FULL key: dsh-worker-loop.sh decides per item whether
-                    # the run worked or rejected it by matching the commit key
-                    # against its entry.  A 10-char prefix never matched, so
-                    # every key looked worked and a rejected row was committed
-                    # anyway (and 不成立 rows were re-offered to everyone).
-                    f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key']}) "
-                    f"{cap_text(item['text'])}"
-                )
-                if item.get("src") == "advisories" and item.get("ctx"):
-                    lines.append(f"   问题：{cap_text(item['ctx'], 120)}")
-                if item.get("crate"):
-                    lines.append(
-                        f"   验证：cargo test -p {item['crate']}（片段来自该 crate）"
-                    )
-        elif NO_INSIGHT_LINE:
-            lines.append(NO_INSIGHT_LINE)
-        text = "\n".join(lines) + "\n"
-    if out_path:
-        # Atomic write: the worker loop reads the file right after this exits.
-        tmp = f"{out_path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, out_path)
+        with open(TASKBOARD_PATH, encoding="utf-8") as fh:
+            board = json.load(fh)
+    except (OSError, ValueError):
         return 0
-    try:
-        sys.stdout.write(text)
-    except BrokenPipeError:
+    rows = [r for r in (board.get("pending") or []) if isinstance(r, dict) and r.get("id")]
+    if not rows:
         return 0
-    return 0
-
-
-def mark_dispatched(wid: str, keys: list[str], now: int) -> None:
-    """Record that ``keys`` were handed to ``wid`` (see ``is_available_for``).
-
-    Never overwrites ``ts_consumed``: only rows that are not yet worked get a
-    ``ts_worked`` stamp, so a committed insight keeps its reuse window intact.
-    """
-    if not keys or DISPATCH_HOLD_SEC <= 0:
-        return
-    with ConsumedLock():
-        entries = load_consumed()
-        changed = False
-        for key in keys:
-            entry = entries.get(key)
-            if entry is None:
-                entries[key] = {
-                    "ts_first_seen": now,
-                    "ts_worked": now,
-                    "wid": wid,
-                    "cycles": 0,
-                }
-                changed = True
-            elif int(entry.get("ts_consumed") or 0) <= 0:
-                entry["ts_worked"] = now
-                changed = True
-        # One write for the whole dispatch, under the lock: every key is
-        # applied before the file is touched.
-        if changed:
-            write_consumed(entries)
-
-
-def cmd_reject(wid: str, keys: list[str]) -> int:
-    """Record that ``wid`` answered NO-WORK/不成立 for ``keys``.
-
-    Unlike ``--commit`` this is not "worked": no cycle is counted and
-    ``ts_consumed`` is left alone, but ``is_workable`` stops re-offering the
-    row (see its docstring).  Rejecting an already committed row is a no-op so
-    a reject can never un-spend a real answer.
-    """
-    keys = [k.strip() for k in keys if k and k.strip()]
-    if not keys:
-        return 0
-    now = int(time.time())
-    with ConsumedLock():
-        entries = load_consumed()
-        n = 0
-        for key in keys:
-            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
-                log(f"ignoring malformed key {key[:16]!r}")
-                continue
-            entry = entries.get(key)
-            if entry is None:
-                entries[key] = {
-                    "ts_first_seen": now,
-                    "ts_worked": now,
-                    "wid": wid,
-                    "cycles": 0,
-                    "rejects": 1,
-                    "ts_rejected": now,
-                }
-                n += 1
-                continue
-            if int(entry.get("ts_consumed") or 0) > 0:
-                continue
-            entry["rejects"] = int(entry.get("rejects") or 0) + 1
-            entry["ts_rejected"] = now
-            entry["wid"] = wid
-            n += 1
-        if n:
-            write_consumed(entries)
-    log(f"reject wid={wid} n={n}")
-    return 0
-
-
-def cmd_commit(wid: str, keys: list[str]) -> int:
-    keys = [k.strip() for k in keys if k and k.strip()]
-    if not keys:
-        log(f"commit wid={wid}: no keys, nothing written")
-        return 0
-    now = int(time.time())
-    with ConsumedLock():
-        entries = load_consumed()
-        n_new = n_upd = 0
-        for key in keys:
-            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
-                log(f"ignoring malformed key {key[:16]!r}")
-                continue
-            entry = entries.get(key)
-            if entry is None:
-                entries[key] = {
-                    "ts_first_seen": now,
-                    "ts_consumed": now,
-                    "ts_worked": now,
-                    "wid": wid,
-                    "cycles": 1,
-                }
-                n_new += 1
-            else:
-                entry["ts_consumed"] = now
-                entry["ts_worked"] = now
-                entry["wid"] = wid
-                entry["cycles"] = int(entry.get("cycles") or 0) + 1
-                entry.setdefault("ts_first_seen", now)
-                n_upd += 1
-        if not (n_new or n_upd):
-            # Every key was malformed after sanitizing: leave the file alone
-            # instead of rewriting it with an unchanged entry set.
-            log(f"commit wid={wid}: nothing valid to commit, nothing written")
-            return 0
-        write_consumed(entries)
-    log(f"commit wid={wid} new={n_new} updated={n_upd} total={len(entries)}")
-    return 0
-
-
-def cmd_add_entries(
-    wid: str, texts_path: str, tag: str, print_keys: bool = False
-) -> int:
-    """Publish CodeFlow answers a worker persisted as claimable insights.
-
-    With ``print_keys`` the sha1 keys of the rows actually added are written to
-    stdout, one per line (``log()`` goes to stderr).  A caller that publishes N
-    answers and then works only the first needs the keys to commit *that* one:
-    without them the loop committed nothing, so the worked row was re-offered
-    to every worker (答完即丢 空转).
-    """
-    try:
-        with open(texts_path, encoding="utf-8", errors="replace") as fh:
-            raw_lines = fh.read().splitlines()
-    except OSError as exc:
-        log(f"cannot read texts file: {exc}")
-        return 1
-    texts: list[str] = []
-    for line in raw_lines:
-        text = normalize_text(line)
-        if len(text) < 4 or text in texts or looks_secret(text):
-            continue
-        texts.append(text)
-    if not texts:
-        log("no usable texts to add")
-        return 0
-    now = int(time.time())
-    added = 0
-    with ConsumedLock():
-        try:
-            with open(INSIGHTS_PATH, encoding="utf-8", errors="replace") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
-            data = {}
-        if not isinstance(data, dict):
-            data = {}
-        top = data.get("top")
-        top = top if isinstance(top, list) else []
-        entries = load_consumed()
-        existing = {
-            insight_key(str(e.get("text") or ""))
-            for e in top
-            if isinstance(e, dict)
-        }
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        known = {str(j.get("board_id")) for j in jobs.values() if j.get("board_id")}
         fresh: list[dict[str, Any]] = []
-        fresh_keys: list[str] = []
-        for text in texts:
-            key = insight_key(text)
-            if key in entries or key in existing:
+        for row in rows:
+            if str(row["id"]) in known:
                 continue
-            fresh_keys.append(key)
-            fresh.append(
+            job = _board_job(row)
+            known.add(str(row["id"]))
+            if job["id"] in jobs:
+                continue
+            jobs[job["id"]] = job
+            fresh.append(job)
+        if fresh:
+            _append_jobs(fresh)
+            compact_if_needed(jobs)
+    return len(fresh)
+
+
+def claim(wid: str) -> list[dict[str, Any]]:
+    # Cheap and idempotent: a row added by taskboard.py after the supervisor's
+    # last ingest is claimable on the next worker start instead of idling
+    # until the TTL (the [meals]/[farm]/[code] rows never left the board).
+    relay_board()
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        now = time.time()
+        # Mark jobs that can never be worked (aged out / repeated a settled
+        # question) so status stays honest; they would be skipped by select()
+        # anyway, so this only stops them from bloating the open count.
+        dead = [
+            j for j in jobs.values()
+            if not j.get("verdict")
+            and (is_expired(j, now) or superseded(j, jobs))
+        ]
+        if dead:
+            _append_jobs(
                 {
-                    "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
-                    or "code",
-                    "text": text,
-                    "hits": 1,
-                    "ts": now,
-                    "source": f"consult:{wid}",
+                    "id": j["id"],
+                    "status": "expired" if is_expired(j, now) else "superseded",
+                    "expired_ts": int(now),
+                }
+                for j in dead
+            )
+            for j in dead:
+                jobs[j["id"]]["status"] = (
+                    "expired" if is_expired(j, now) else "superseded"
+                )
+        picked = select(wid, jobs, now)
+        rows = []
+        # Identifies *this* claim, so a late release from an expired run can
+        # never clear a newer claim by another worker.
+        claim_id = "c" + digest(str(now), wid, ",".join(j["id"] for j in picked))[:12]
+        for job in picked:
+            row = {
+                "id": job["id"],
+                "status": "claimed",
+                "claimed_ts": int(now),
+                "wid": wid,
+                "cycles": int(job.get("cycles") or 0),
+                "verdict": job.get("verdict") or "",
+                "claim_id": claim_id,
+            }
+            rows.append(row)
+        _append_jobs(rows)
+        # Compact while we still hold the lock (the rows above are already on
+        # disk; compact_if_needed rewrites the latest version of every job).
+        if rows:
+            merged = dict(jobs)
+            for row in rows:
+                merged[row["id"]] = {**merged.get(row["id"], {}), **row}
+            compact_if_needed(merged)
+    return picked
+
+
+# ---------------------------------------------------------------------------
+# commit
+# ---------------------------------------------------------------------------
+
+
+def parse_verdict(text: str) -> tuple[str, str]:
+    """Extract (verdict, evidence) from a run's final answer.
+
+    Returns ("", "") when the run did not state a verdict (bluff/aborted).
+    """
+    m = re.search(r"VERDICT\s*[:：]\s*(applied|rejected|no-work)\b", text or "", re.I)
+    if not m:
+        return "", ""
+    verdict = m.group(1).lower()
+    ev = re.search(r"EVIDENCE\s*[:：]\s*(.+)", text or "", re.I)
+    evidence = normalize_text(ev.group(1)) if ev else ""
+    return verdict, evidence[:EVIDENCE_CAP]
+
+
+def _close_board(job: dict[str, Any], verdict: str, note: str, now: int,
+                 ids: Iterable[str] | None = None) -> int:
+    """Move a settled job's board rows from ``pending`` to ``done``.
+
+    ``ids`` are the rows the section listed on its ``BOARD:`` line (the loop
+    passes them back); without it the job's own ``board_id`` is closed.  The
+    lock is the one ``taskboard.py`` takes: a relay that adds a row while this
+    rewrite is in flight would otherwise be lost.
+    """
+    wanted = {str(i) for i in (ids if ids is not None else [job.get("board_id")]) if i}
+    if not wanted:
+        return 0
+    with FileLock(os.path.join(os.path.dirname(os.path.abspath(TASKBOARD_PATH)) or ".", "taskboard.lock")):
+        try:
+            board = json.load(open(TASKBOARD_PATH, encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(board, dict):
+            return 0
+        pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+        done = board.get("done") if isinstance(board.get("done"), dict) else {}
+        keep = [row for row in pending if str(row.get("id")) not in wanted]
+        closed = len(pending) - len(keep)
+        if not closed:
+            return 0
+        for row_id in wanted:
+            done[row_id] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": job.get("tag")}
+        board.update({"pending": keep, "done": done, "ts": now})
+        atomic_write(TASKBOARD_PATH, json.dumps(board, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return closed
+
+
+def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: str = "",
+           board_ids: Iterable[str] | None = None) -> dict[str, Any]:
+    """Settle jobs.  Returns a summary; ``released`` jobs go back to open."""
+    now = int(time.time())
+    effective = verdict if verdict in VERDICTS else "no-work"
+    downgraded = []
+    if effective == "applied" and not (evidence or "").strip():
+        effective = "no-work"
+        downgraded = list(keys)
+        note = (note + " " if note else "") + "applied without EVIDENCE -> no-work"
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    summary = {"settled": 0, "released": 0, "unknown": 0, "verdict": effective, "downgraded": downgraded}
+    rows: list[dict[str, Any]] = []
+    closed_board = 0
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        for key in keys:
+            key = str(key).strip()
+            job = jobs.get(key)
+            if job is None:
+                summary["unknown"] += 1
+                continue
+            # Only the holder of a live claim may settle it.  Without this a
+            # late/foreign commit (another worker, an expired claim taken over
+            # by someone else) could overwrite the real verdict or settle a
+            # job nobody verified (bluff commit).
+            if job.get("status") != "claimed":
+                summary["unknown"] += 1
+                continue
+            if job.get("wid") and str(job.get("wid")) != wid:
+                summary["unknown"] += 1
+                continue
+            if not in_flight(job, float(now)):
+                summary["unknown"] += 1  # claim expired: another run owns it now
+                continue
+            if job.get("verdict") and int(job.get("cycles") or 0) >= max_cycles():
+                summary["unknown"] += 1  # already settled: never re-settle
+                continue
+            cycles = int(job.get("cycles") or 0) + 1
+            rows.append(
+                {
+                    "id": key,
+                    "status": "settled",
+                    "verdict": effective,
+                    "evidence": cap(evidence or note, EVIDENCE_CAP),
+                    "wid": wid,
+                    "settled_ts": now,
+                    "cycles": cycles,
                 }
             )
-            existing.add(key)
-        if not fresh:
-            log(f"add-entries wid={wid}: nothing new")
-            return 0
-        data["top"] = fresh + top
-        # Keep the hammer's counters truthful: they describe ``top``, and
-        # leaving them at 0 while ``top`` grows made every persisted answer
-        # look like "0 unique insights" (dsh-focus.md / status.json).
-        try:
-            prev_unique = int(data.get("unique") or 0)
-        except (TypeError, ValueError):
-            prev_unique = 0
-        try:
-            prev_accepted = int(data.get("accepted") or 0)
-        except (TypeError, ValueError):
-            prev_accepted = 0
-        data["unique"] = prev_unique + len(fresh)
-        data["accepted"] = prev_accepted + len(fresh)
-        try:
-            data["ts"] = max(int(data.get("ts") or 0), now)
-        except (TypeError, ValueError):
-            data["ts"] = now
-        directory = os.path.dirname(INSIGHTS_PATH) or "."
-        os.makedirs(directory, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(prefix=".insights.", suffix=".tmp", dir=directory)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                json.dump(data, fh, ensure_ascii=False)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, INSIGHTS_PATH)
-        except BaseException:
-            try:
-                os.unlink(tmp)
-            except OSError:
-                pass
-            raise
-        added = len(fresh)
-    log(f"add-entries wid={wid} added={added}")
-    if print_keys and added:
-        sys.stdout.write("\n".join(fresh_keys) + "\n")
-        sys.stdout.flush()
+            summary["settled"] += 1
+            closed_board += _close_board(job, effective, evidence or note, now, board_ids)
+        _append_jobs(rows)
+        compact_if_needed(jobs)
+    summary["board_closed"] = closed_board
+    _mark_reviewed(wid)
+    log(f"commit wid={wid} verdict={effective} settled={summary['settled']} "
+        f"unknown={summary['unknown']} board_closed={closed_board}")
+    return summary
+
+
+def _mark_reviewed(wid: str) -> None:
+    """Record that `wid` reviewed the consumer inputs up to now.
+
+    The supervisor gate re-opens when the day's focus file / playbook is newer
+    than this mark; without it a reviewed input would re-open the gate on every
+    cycle (空转).  Written for no-work verdicts too: they are a review.
+    """
+    try:
+        path = os.path.join(RUNTIME, "workers", f"{wid}.reviewed")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write(str(int(time.time())) + "\n")
+    except OSError:
+        pass
+
+
+def release(wid: str, keys: list[str], reason: str = "") -> int:
+    """Return a claimed-but-unsettled job to the pool (timeout/crash)."""
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    now = int(time.time())
+    released = 0
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        rows = []
+        for key in keys:
+            job = jobs.get(str(key).strip())
+            if job is None or job.get("status") != "claimed" or job.get("verdict"):
+                continue
+            # A late release (timeout cleanup) must not free a claim that a
+            # newer run already holds: only the holder may release.
+            if job.get("wid") and str(job.get("wid")) != wid:
+                log(f"release ignored: {job['id']} is claimed by {job.get('wid')}, not {wid}")
+                continue
+            # Never resurrect a settled job: a cleanup release after a commit
+            # would clear its verdict and put it back in the queue.  The row
+            # deliberately omits `verdict`, so load_jobs() keeps the old one.
+            if job.get("verdict"):
+                continue
+            rows.append({"id": job["id"], "status": "open", "released_ts": now,
+                         "release_reason": cap(reason, 120), "wid": wid})
+            released += 1
+        _append_jobs(rows)
+    if released:
+        log(f"release wid={wid} n={released} reason={reason[:80]}")
+    return released
+
+
+# ---------------------------------------------------------------------------
+# views
+# ---------------------------------------------------------------------------
+
+
+def stats_view(jobs: dict[str, dict[str, Any]], now: float | None = None) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    by_verdict: dict[str, int] = {}
+    for job in jobs.values():
+        if job.get("verdict"):
+            by_verdict[job["verdict"]] = by_verdict.get(job["verdict"], 0) + 1
+    # Open == claimable right now (superseded/expired jobs are not open), so
+    # write-status/peek never claim "work available" that select() refuses.
+    open_n = sum(
+        1 for j in jobs.values()
+        if not j.get("verdict") and is_open(j, now) and not superseded(j, jobs)
+    )
+    claimed_n = sum(1 for j in jobs.values() if in_flight(j, now))
+    anchors_n = sum(1 for j in jobs.values() if j.get("anchors") and not j.get("verdict"))
+    return {
+        "jobs": len(jobs),
+        "open": open_n,
+        "claimed": claimed_n,
+        "with_evidence": anchors_n,
+        "verdicts": by_verdict,
+        "jobs_path": JOBS_PATH,
+        "advisories_age_sec": file_age_sec(ADVISORIES_PATH),
+    }
+
+
+def cmd_peek(wid: str | None) -> int:
+    now = time.time()
+    jobs = load_jobs()
+    view = stats_view(jobs, now)
+    claimable = view["open"]
+    payload = {
+        "ts": int(now),
+        "claimable": claimable,
+        "jobs": view["jobs"],
+        "open": view["open"],
+        "claimed": view["claimed"],
+        "verdicts": view["verdicts"],
+        "waiters": sorted({str(j.get("wid")) for j in jobs.values() if in_flight(j, now) and j.get("wid")}),
+    }
+    if wid:
+        payload["wid"] = wid
+        payload["worker_claimable"] = len(select(wid, jobs, now))
+        if not payload["worker_claimable"]:
+            payload["reason"] = no_work_reason(wid, jobs, now)
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
 def cmd_status() -> int:
     now = time.time()
-    items = load_insights(now)
-    advisories = load_advisories(now)
-    consumed = load_consumed()
-    available = [it for it in items if is_available(consumed.get(it["key"]), now)]
-    adv_available = [
-        it
-        for it in advisories
-        if is_available_for(consumed.get(it["key"]), "", now, "advisories")
-    ]
-    payload = {
-        "insights_path": INSIGHTS_PATH,
-        "consumed_path": CONSUMED_PATH,
-        "insights": len(items),
-        "available": len(available),
-        "advisories": len(advisories),
-        "advisories_available": len(adv_available),
-        "consumed": len(consumed),
-        "insights_age_sec": file_age_sec(INSIGHTS_PATH),
-        "n_workers": n_workers(),
-        "reuse_sec": reuse_sec(),
-        "advisories_one_shot": True,
-    }
+    payload = stats_view(load_jobs(), now)
+    payload.update({"n_workers": n_workers(), "max_cycles": max_cycles(), "claim_ttl_sec": claim_ttl()})
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
-        description="Per-worker CodeFlow insight consumer for dsh workers"
-    )
+    ap = argparse.ArgumentParser(description="CodeFlow answers -> dsh worker jobs")
     ap.add_argument("--wid", help="worker id, e.g. a0..a5, e0..e1")
-    ap.add_argument("--mark", action="store_true", help="deprecated alias of --commit")
-    ap.add_argument("--commit", action="store_true", help="mark keys consumed")
-    ap.add_argument(
-        "--reject",
-        action="store_true",
-        help="mark keys answered NO-WORK/不成立 so they are never re-offered",
-    )
-    ap.add_argument("--keys", default="", help="comma separated insight keys")
-    ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
-    ap.add_argument("--status", action="store_true", help="print JSON status")
-    ap.add_argument("--out", help="write the section to this file (atomic) instead of stdout")
-    ap.add_argument(
-        "--section-file",
-        help="claim a runner-supplied section (e.g. .runtime/workers/consult/<wid>.md) "
-        "instead of the shared insight store; written to --out/stdout like --out",
-    )
-    ap.add_argument(
-        "--add-entries",
-        action="store_true",
-        help="append answers from --texts-file to the insight store as claimable rows",
-    )
-    ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
-    ap.add_argument("--texts-file", help="one answer per line for --add-entries")
-    ap.add_argument(
-        "--print-keys",
-        action="store_true",
-        help="--add-entries: print the sha1 keys of the rows added (one per line)",
-    )
+    ap.add_argument("--claim", action="store_true", help="claim one job for this worker")
+    ap.add_argument("--commit", "--mark", dest="commit", action="store_true", help="settle claimed jobs")
+    ap.add_argument("--release", action="store_true", help="release claimed jobs without a verdict")
+    ap.add_argument("--keys", default="", help="comma separated job ids")
+    ap.add_argument("--keys-file", help="file with comma/whitespace separated job ids")
+    ap.add_argument("--verdict", choices=VERDICTS, help="verdict for --commit")
+    ap.add_argument("--evidence", default="", help="file:line evidence quoted by the run")
+    ap.add_argument("--note", default="", help="short note stored with the verdict")
+    ap.add_argument("--reason", default="", help="why (with --release)")
+    ap.add_argument("--out", help="write the claimed section to this file (atomic)")
+    ap.add_argument("--print", dest="to_stdout", action="store_true", help="write the claimed section to stdout")
+    ap.add_argument("--peek", action="store_true", help="print claimable JSON")
+    ap.add_argument("--status", action="store_true", help="print job-store JSON")
+    ap.add_argument("--ingest", action="store_true", help="materialize jobs from advisories/findings")
+    ap.add_argument("--force", action="store_true", help="(with --ingest) re-read from offset 0")
+    ap.add_argument("--json", action="store_true", help="JSON output where applicable")
+    ap.add_argument("--id", action="append", default=[], help="taskboard row id (legacy --verdict)")
+    ap.add_argument("--board", default="", help="(with --commit) board row ids from the section's BOARD: line")
     args = ap.parse_args(argv)
 
     if args.status:
         return cmd_status()
+    if args.peek:
+        return cmd_peek((args.wid or "").strip() or None)
+    if args.ingest:
+        out = ingest(force=args.force)
+        # The board is the second work queue: its rows only become claimable
+        # once relayed into the job store (see relay_board).
+        out["board_relayed"] = relay_board()
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    # Positional worker mode (documented, legacy-friendly): `--wid a3` without
+    # --claim is the same claim (superset of the old read-only print), because
+    # a section handed to a worker without a claim is a duplicate-run source.
+    if not any((args.claim, args.commit, args.release)):
+        args.claim = True
 
     wid = (args.wid or "").strip()
-    if args.add_entries:
-        if not args.texts_file:
-            ap.error("--add-entries requires --texts-file")
-        return cmd_add_entries(
-            wid or "runner", args.texts_file, args.tag, args.print_keys
-        )
-    if args.commit or args.mark or args.reject:
+    keys = [k for k in re.split(r"[,\s]+", args.keys or "") if k]
+    if args.keys_file:
+        try:
+            with open(args.keys_file, encoding="utf-8", errors="replace") as fh:
+                keys += [k for k in re.split(r"[,\s]+", fh.read()) if k]
+        except OSError as exc:
+            log(f"cannot read keys file: {exc}")
+
+    if args.commit:
         if not wid:
-            ap.error("--commit/--reject requires --wid")
-        keys = [k for k in re.split(r"[,\s]+", args.keys or "") if k]
-        if args.keys_file:
-            try:
-                with open(args.keys_file, encoding="utf-8", errors="replace") as fh:
-                    keys += [k for k in re.split(r"[,\s]+", fh.read()) if k]
-            except OSError as exc:
-                log(f"cannot read keys file: {exc}")
+            ap.error("--commit requires --wid")
         if not keys:
             log("nothing to commit")
             return 0
-        if args.reject:
-            return cmd_reject(wid, keys)
-        return cmd_commit(wid, keys)
-
+        verdict = args.verdict or "no-work"
+        boards = [b for b in re.split(r"[,\s]+", args.board or "") if b]
+        out = commit(wid, keys, verdict, args.evidence, args.note, boards)
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.release:
+        if not wid:
+            ap.error("--release requires --wid")
+        n = release(wid, keys, args.reason)
+        if args.json:
+            print(json.dumps({"released": n}, ensure_ascii=False))
+        return 0
+    if args.id:
+        ap.error("--id/--verdict row mode was removed; jobs carry their own verdicts")
     if not wid:
         ap.error("--wid is required")
-    if args.section_file:
-        return cmd_prompt(wid, args.out, source=args.section_file)
-    return cmd_prompt(wid, args.out)
+    picked = claim(wid)
+    text = render_section(wid, picked)
+    if args.out:
+        atomic_write(args.out, text)
+    elif args.to_stdout or args.claim:
+        # Always show the claimed section on stdout when no --out is given
+        # (the documented `--wid a0` / `--claim --print` contract).
+        try:
+            sys.stdout.write(text)
+        except BrokenPipeError:
+            return 0
+    return 0
 
 
 if __name__ == "__main__":

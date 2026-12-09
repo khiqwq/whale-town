@@ -2189,6 +2189,12 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     )
     .unwrap();
     assert_eq!(run_cli_lint(&cli_wo_file, &cfg), 0);
+    // Unparseable file -> `REJECT` summary and the shared reject exit code.
+    let bad_wo_file = tmp.join("WO-CLI-BAD.json");
+    fs::write(&bad_wo_file, "{ not json").unwrap();
+    assert_eq!(CLI_EXIT_REJECT, 2);
+    assert_eq!(run_cli_lint(&bad_wo_file, &cfg), CLI_EXIT_REJECT);
+    assert_eq!(run_cli_lint(&tmp.join("WO-CLI-MISSING.json"), &cfg), CLI_EXIT_REJECT);
     // Dry-run via CLI succeeds without `WTX_ACTOR`
     assert_eq!(run_cli_run(&cli_wo_file, true, &cfg).await, 0);
     // Live CLI without matching `WTX_ACTOR` returns exit code 2 (`NOT_EXECUTOR`)
@@ -2326,6 +2332,28 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         check_receipt("WO-CLI-001", Some(&fleet_mismatch_file), &cfg).verdict,
         CheckVerdict::Suspect
     );
+
+    // Pre-verification `FAILED` branches (both go through `failed_report`).
+    // Unparseable JSON receipt -> `FAILED`, exit 1, detail mirrored into `problems`.
+    let bad_json_path = tmp.join("WO-BADJSON.json");
+    fs::write(&bad_json_path, "{ not a receipt").unwrap();
+    let chk_bad_json = check_receipt(bad_json_path.to_str().unwrap(), None, &cfg);
+    assert_eq!(chk_bad_json.verdict, CheckVerdict::Failed);
+    assert_eq!(chk_bad_json.exit_code, 1);
+    assert!(chk_bad_json.detail.starts_with("回执 JSON 解析失败"));
+    assert_eq!(chk_bad_json.problems, vec![chk_bad_json.detail.clone()]);
+    assert_eq!(chk_bad_json.receipt_path.as_deref(), Some(bad_json_path.as_path()));
+    assert!(chk_bad_json.line.contains("FAILED"));
+    // Unreadable receipt (a directory is never valid UTF-8 file content) -> `FAILED`.
+    let unreadable_path = tmp.join("WO-UNREADABLE");
+    fs::create_dir_all(&unreadable_path).unwrap();
+    let chk_unreadable = check_receipt(unreadable_path.to_str().unwrap(), None, &cfg);
+    assert_eq!(chk_unreadable.verdict, CheckVerdict::Failed);
+    assert_eq!(chk_unreadable.exit_code, 1);
+    assert!(chk_unreadable.detail.starts_with("回执读取失败"));
+    assert_eq!(chk_unreadable.problems, vec![chk_unreadable.detail.clone()]);
+    assert_eq!(chk_unreadable.wo_id, unreadable_path.to_str().unwrap());
+    assert!(chk_unreadable.line.contains("FAILED"));
 
     let _ = fs::remove_dir_all(&tmp);
 }

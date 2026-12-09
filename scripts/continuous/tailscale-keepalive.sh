@@ -71,21 +71,12 @@ run_priv() {
 
 TS_JSON=""
 status_json() {
-  local out rc timed_out=0
+  local out rc
   out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
-  (( rc == 124 )) && timed_out=1
   if (( rc != 0 )) || [[ -z "$out" ]]; then
     out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
-    (( rc == 124 )) && timed_out=1
   fi
   if (( rc != 0 )) || [[ -z "$out" ]]; then
-    # rc 124 (timeout) and a daemon error used to log the same line, so a
-    # hung `tailscale status` could not be told from an unreachable daemon.
-    if (( timed_out )); then
-      log "tailscale status timed out (timeout rc=124)"
-    else
-      log "tailscale status failed (rc=$rc)"
-    fi
     return 1
   fi
   TS_JSON="$out"
