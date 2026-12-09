@@ -20,6 +20,20 @@ RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-900}"
 BASE_SLEEP="${DSH_WORKER_SLEEP_SEC:-8}"
 LOG_MAX_BYTES="${DSH_LOG_MAX_BYTES:-10485760}"
 QUICK_EXIT_SEC="${DSH_QUICK_EXIT_SEC:-45}"
+# Numeric env vars feed sleep/timeout/arithmetic; empty or non-integer values would crash the loop.
+require_int() {
+  local name="$1" def="$2" val="${!1:-}"
+  if [[ -z "$val" ]]; then
+    printf -v "$name" '%s' "$def"
+  elif [[ ! "$val" =~ ^[0-9]+$ ]]; then
+    echo "$(date -Is) invalid $name='$val' (want non-negative integer); falling back to $def" >&2
+    printf -v "$name" '%s' "$def"
+  fi
+}
+require_int RUN_TIMEOUT 900
+require_int BASE_SLEEP 8
+require_int LOG_MAX_BYTES 10485760
+require_int QUICK_EXIT_SEC 45
 mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees"
 cd "$ROOT"
 if [[ "$MODE" == "edit" ]]; then
