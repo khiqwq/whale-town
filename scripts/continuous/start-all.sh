@@ -12,6 +12,13 @@ RUNTIME="$ROOT/.runtime"
 export WHALE_ROOT="$ROOT"
 cd "$ROOT"
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers"
+# The supervisor prefers scripts/continuous/ but falls back to .runtime/, so a
+# stale fallback copy silently runs old code.  Refresh it first (README says
+# this is the deploy step); a failed sync must not stop the start.
+if [[ -f "$ROOT/scripts/continuous/sync-runtime.sh" ]]; then
+  bash "$ROOT/scripts/continuous/sync-runtime.sh" >>"$RUNTIME/logs/start-all.log" 2>&1 || \
+    echo "[start-all] WARN sync-runtime failed; .runtime copies may be stale" >&2
+fi
 
 # shellcheck disable=SC1091
 if [[ -f "$ROOT/scripts/continuous/env-lib.sh" ]]; then
