@@ -67,6 +67,11 @@ SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
 JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
 MAX_RUNS="${DSH_WORKER_MAX_RUNS:-2}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
+# Consecutive claim-less rounds (see the no-claim branch): sleep stays at
+# SLEEP_SEC for the first two, then grows linearly up to this cap.
+EMPTY_BACKOFF_MAX="${DSH_EMPTY_BACKOFF_MAX_SEC:-600}"
+[[ "$EMPTY_BACKOFF_MAX" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_MAX=600
+EMPTY_ROUNDS=0
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
 [[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=2
@@ -259,8 +264,21 @@ consult_step() {
   local q="${CONSULT_EXCERPT_LINES:-80}"
   [[ "$q" =~ ^[0-9]+$ ]] || q=80
   (( q >= 20 )) || q=20
-  local excerpt="" start lines
-  start=$(( (now + RANDOM) % n + 1 ))
+  # Start the excerpt at a real line boundary.  `start` used to be random over
+  # the whole file, so most consults began mid-item: the model got a fragment
+  # with no signature or fn header and answered NO-WORK, burning the request
+  # and parking the worker.  Candidates are the `fn`/`def`/`struct`/`impl`/
+  # `pub` lines; fall back to the random line when the file has none.
+  local starts=() excerpt="" start lines
+  mapfile -t starts < <(awk -v q="$q" '
+    /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?(async[[:space:]]+)?(unsafe[[:space:]]+)?(fn|def|struct|enum|impl|trait|class|mod|const|static)[[:space:](]|^[[:space:]]*pub[[:space:]]/ {
+      print NR
+    }' "$ROOT/$rel" 2>/dev/null | head -n 400) || true
+  if (( ${#starts[@]} > 0 )); then
+    start=${starts[$(( RANDOM % ${#starts[@]} ))]}
+  else
+    start=$(( (now + RANDOM) % n + 1 ))
+  fi
   for _ in 0 1 2; do
     # `|| true`: awk exits 2 on a vanished file and `set -e` would kill the worker.
     excerpt=$(awk -v s="$start" -v q="$q" '
@@ -354,6 +372,15 @@ consult_step() {
     --wid "$wid" --tag code --texts-file "$CONSULT_DIR/$wid.answer" --print-keys \
     2>>"$LOG" | head -n 1 || true)
   rm -f "$CONSULT_DIR/$wid.answer"
+  if [[ -z "$first_key" ]]; then
+    # --add-entries dedupes by content key and prints nothing for an answer
+    # that is already in the store.  Writing "KEYS:\n## ..." anyway made the
+    # next round claim an EMPTY section, run dsh on it, commit nothing and
+    # sleep: the same answer re-answered forever (答完即丢 空转).  With no
+    # claim, let the no-claim branch back off instead.
+    echo "$(date -Is) worker $wid consult duplicate (no new key for $rel); not queued" >>"$LOG"
+    return 0
+  fi
   # The key is a sha1 of the answer text, not the agent key: safe to export.
   printf 'KEYS:%s\n## 本次工单（CodeFlow 咨询）\n' "$first_key" >"$CONSULT_FILE"
   printf -- '%s\n' "<!-- consult-file rel=$rel -->" >>"$CONSULT_FILE"
@@ -411,41 +438,16 @@ build_task() {
   if [[ -n "$snip" ]]; then
     task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
   fi
-  if [[ -f "$RUNTIME/rpm-insights.json" ]]; then
-    local ins
-    ins=$(timeout 5 python3 - "$RUNTIME/rpm-insights.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-for row in (data.get("top") or [])[:3]:
-    text = " ".join(str(row.get("text") or "").split())[:160]
-    if text:
-        print(f"- [{row.get('tag', 'rpm')}] {text}")
-PY
-)
-    if [[ -n "$ins" ]]; then
-      task+=$'\n\n【CodeFlow 高频答案（按命中排序）】\n'"$ins"
-    fi
-  fi
-  if [[ -s "$RUNTIME/taskboard.json" ]]; then
-    local pending
-    pending=$(timeout 5 python3 - "$RUNTIME/taskboard.json" <<'PY' 2>/dev/null || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-rows = data.get("pending") or []
-for row in rows[:3]:
-    title = " ".join(str(row.get("title") or "").split())[:140]
-    if title:
-        print(f"- [{row.get('tag', 'rpm')}] {title}")
-PY
-)
-    if [[ -n "$pending" ]]; then
-      task+=$'\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n'"$pending"
+  # Only *unspent* rows, through the same gate the claim uses
+  # (rpm-consumer.py --export).  Printing the first 3 rows of
+  # rpm-insights.json handed the worker answers it had already worked and
+  # committed as a claim -- the same text came back every run (答完即丢 空转)
+  # while the claimable queue sat unseen.
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    local fresh
+    fresh=$(RPM_EXPORT_WID="$WID" timeout 10 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --export - 2>>"$LOG" || true)
+    if [[ -n "$fresh" ]]; then
+      task+="$fresh"
     fi
   fi
   task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
@@ -475,8 +477,10 @@ while (( runs < MAX_RUNS )); do
   #    hammer paused nothing else fills the insight store, so the worker first
   #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
+  CONSUMER_RC=0
   if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
     if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      CONSUMER_RC=1
       echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
     if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
@@ -489,12 +493,38 @@ while (( runs < MAX_RUNS )); do
   fi
   # An empty section (or one without a "## " work block) == nothing to do.
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
+    # A round with no claim must not sleep: consult_step already writes a fresh
+    # grounded claim for the *next* round (rpm-consumer.py --add-entries), so
+    # sleeping here idled the worker for SLEEP_SEC with a claimable row in the
+    # store -- the spin the logs showed as "consult skipped (last Ns ago)".
+    # Retry at once when the consult produced something, else sleep, and back
+    # off only on consecutive empty rounds so a broken source cannot spin.
+    if [[ -s "$CONSULT_FILE" ]] && grep -q '^## ' "$CONSULT_FILE"; then
+      EMPTY_ROUNDS=0
+      echo "$(date -Is) worker $WID consult produced a claim; working it next (no idle)" >>"$LOG"
+      continue
+    fi
+    EMPTY_ROUNDS=$(( EMPTY_ROUNDS + 1 ))
     # Honest label: "insight" implied the RPM pipeline was starved even when
     # the taskboard queue or the global consult cap was the real reason.
-    echo "$(date -Is) worker $WID no claimable work (insights/taskboard/consult); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
-    sleep "$SLEEP_SEC"
+    _why="queue empty (insights/taskboard/consult)"
+    (( CONSUMER_RC )) && _why="consumer error (see log above)"
+    # consult_step logs its own precise reason (interval / park / global cap);
+    # label the round from that line instead of implying the queue was empty.
+    _cskip=$(grep -E "worker $WID consult skipped" "$LOG" 2>/dev/null | tail -n 1 || true)
+    if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
+      _why="no new claim; ${_cskip#*consult }"
+    fi
+    _idle=$SLEEP_SEC
+    if (( EMPTY_ROUNDS > 2 )); then
+      _idle=$(( SLEEP_SEC * (EMPTY_ROUNDS - 1) ))
+      (( _idle > EMPTY_BACKOFF_MAX )) && _idle=$EMPTY_BACKOFF_MAX
+    fi
+    echo "$(date -Is) worker $WID no claimable work ($_why); idle ${_idle}s (no request spent, empty_rounds=$EMPTY_ROUNDS)" >>"$LOG"
+    sleep "$_idle"
     continue
   fi
+  EMPTY_ROUNDS=0
   KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
   FROM_CONSULT=0
   grep -q '^## 本次工单（CodeFlow 咨询）' "$MY_SECTION" && FROM_CONSULT=1
