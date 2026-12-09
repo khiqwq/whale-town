@@ -18,12 +18,17 @@ PAUSED_FILE="$RUNTIME/RPM_PAUSED"
 
 case "$CMD" in
   pause)
+    rm -f "$RUNTIME/RPM_RESUME"
     printf 'paused_at=%s reason=%s\n' "$(date -Is)" "${2:-manual}" >"$PAUSED_FILE"
     echo "[rpm-ctl] paused ($PAUSED_FILE)"
     ;;
   resume)
+    # The pause value also lives in the protected .runtime/env, so removing the
+    # file is not enough: the RESUME sentinel wins over both env and file and is
+    # what start-all/supervisor/the hammer all check.
+    : >"$RUNTIME/RPM_RESUME"
     rm -f "$PAUSED_FILE"
-    echo "[rpm-ctl] resumed; supervisor will start the hammer within 20s"
+    echo "[rpm-ctl] resumed (RPM_RESUME sentinel); supervisor starts the hammer within 20s"
     ;;
   status)
     python3 - "$RUNTIME" <<'PY'
