@@ -13,6 +13,11 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 
 pub const MAX_LOG_BYTES: u64 = 20 * 1024 * 1024;
+/// Tail window restored into memory on `Bus::new`. Intentionally smaller than
+/// `MAX_LOG_BYTES`: the in-memory ring holds at most `keep` events (`MAX_DATA_BYTES`
+/// each), so older bytes would be parsed and immediately popped. Keeps cold-start
+/// I/O bounded instead of reading the whole 20MB log.
+pub const TAIL_READ_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_DATA_BYTES: usize = 4096;
 pub const DEFAULT_KEEP_EVENTS: usize = 1000;
 
@@ -52,7 +57,7 @@ impl Bus {
             if let Some(parent) = path.parent() {
                 let _ = fs::create_dir_all(parent);
             }
-            for ev in read_tail_jsonl(path, 4 * 1024 * 1024, keep) {
+            for ev in read_tail_jsonl(path, TAIL_READ_BYTES, keep) {
                 if let Some(s) = ev.get("seq").and_then(Value::as_u64) {
                     max_seq = max_seq.max(s);
                 }
