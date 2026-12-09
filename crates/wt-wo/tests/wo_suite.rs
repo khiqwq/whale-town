@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use wt_protocol::{AccountCred, CredentialStore};
+use wt_protocol::{AccountCred, Bookend, CredentialStore};
 use wt_wo::*;
 
 // ============================================================================
@@ -2291,4 +2291,48 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     );
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// lint.rs: `LintReport::core_steps` ⇄ `LintStep::is_core` / `bookend()` contract
+// ============================================================================
+
+#[test]
+fn core_steps_matches_is_core_and_bookend() {
+    let store = sample_cred_store();
+    let opts = LintOptions::default();
+    let wo = make_order(
+        "WO-CORE-1",
+        "mfarm",
+        json!([{"wake": {}}, {"gather": {}}, {"sleep": {}}]),
+        json!([r#"me.block == "3,3""#]),
+        json!(["delta(inv.ore) >= 0"]),
+        "广场采集 tape:1",
+        None,
+    );
+    let rep = lint_json(&wo, None, &store, &opts);
+    assert!(rep.errors.is_empty(), "unexpected lint errors: {:?}", rep.errors);
+
+    // `core_steps` must be exactly the steps where `is_core()` holds, in order.
+    let core: Vec<&LintStep> = rep.core_steps();
+    assert_eq!(core.len(), 1);
+    assert_eq!(core[0].verb, "gather");
+    let expected: Vec<usize> = rep
+        .steps
+        .iter()
+        .filter(|s| s.is_core())
+        .map(|s| s.n)
+        .collect();
+    assert_eq!(core.iter().map(|s| s.n).collect::<Vec<_>>(), expected);
+
+    // `is_core()` ⇔ `bookend()` is `None` (single source of truth for the judgment).
+    for s in &rep.steps {
+        assert_eq!(s.is_core(), s.bookend().is_none(), "verb {}", s.verb);
+    }
+    // Registry-built specs keep `bookend()` identical to the `spec.bookend` field.
+    for s in &rep.steps {
+        assert_eq!(s.bookend(), s.spec.bookend, "verb {}", s.verb);
+    }
+    assert_eq!(rep.steps[0].bookend(), Some(Bookend::First));
+    assert_eq!(rep.steps[2].bookend(), Some(Bookend::Last));
 }
