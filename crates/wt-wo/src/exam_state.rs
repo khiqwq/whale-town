@@ -217,6 +217,7 @@ pub fn recover_at_startup(exams_dir: &Path, now_epoch: i64) -> RecoveryStats {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
     fn sample(exp: Option<i64>) -> Map<String, Value> {
         let mut m = json!({
@@ -238,10 +239,15 @@ mod tests {
     }
 
     fn tmpdir(tag: &str) -> PathBuf {
+        // `ThreadId`'s Debug output (`ThreadId(1)`) is not a stable or
+        // filename-safe string: the parentheses are illegal in Windows paths,
+        // which would make `create_dir_all` fail there. Use an atomic counter
+        // for per-test uniqueness instead.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
         let d = std::env::temp_dir().join(format!(
-            "wt-wo-exam-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
+            "wt-wo-exam-{tag}-{}-{seq}",
+            std::process::id()
         ));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();

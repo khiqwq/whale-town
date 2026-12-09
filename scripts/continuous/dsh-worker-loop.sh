@@ -82,7 +82,13 @@ RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 PAUSED_IDLE_SEC="${DSH_PAUSED_IDLE_SEC:-120}"
 QUICK_EXIT_BACKOFF="${DSH_QUICK_EXIT_BACKOFF_SEC:-300}"
 PAUSED_FILE="${RPM_PAUSED_FILE:-$RUNTIME/RPM_PAUSED}"
-PROFILE="${DSH_PROFILE:-headless}"
+# One-shot headless is the only profile with --json/--approval-policy.  A stack
+# started from inside a dsh web/whale session inherits DSH_PROFILE=web in the
+# environment; every worker then died on "unknown option '--approval-policy'"
+# (the job was released and re-claimed forever).  Use a dedicated knob and
+# ignore the inherited session profile.
+PROFILE="${DSH_WORKER_PROFILE:-headless}"
+unset DSH_PROFILE DSH_SESSION_ID DSH_WEB_URL 2>/dev/null || true
 for var in SLEEP_SEC JITTER_SEC MAX_RUNS RUN_TIMEOUT PAUSED_IDLE_SEC QUICK_EXIT_BACKOFF NOOP_BACKOFF; do
   [[ "${!var}" =~ ^[0-9]+$ ]] || printf -v "$var" '%s' 5
 done
@@ -100,23 +106,31 @@ CONSUMER="$ROOT/scripts/continuous/rpm-consumer.py"
 
 # One loop per worker.  The lock fd is inherited by the child dsh, so a second
 # loop for the same WID cannot slip in while dsh still runs.
-exec 9>"$RUNTIME/workers/dsh-worker-${WID}.lock"
+LOCK_FILE="$RUNTIME/workers/dsh-worker-${WID}.lock"
+exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
   exit 0
 fi
 # flock(2) locks the *open file description*, so a loop spawned from inside a
-# dsh run inherits fd 9 and "acquires" the same lock -- the supervisor then sees
-# two live loops for one WID (one of them making paid requests).  Probe the lock
-# through a second, independent description: it can only succeed when no other
-# process holds it.  (dsh children are also spawned with 9>&-.)
-exec 10>>"$RUNTIME/workers/dsh-worker-${WID}.lock"
-if ! flock -n 10; then
-  exec 10>&-
-  echo "$(date -Is) worker $WID lock inherited from a parent process; exit" >>"$LOG"
-  exit 0
+# dsh run inherits fd 9 and "acquires" the same lock -- the supervisor then saw
+# two live loops for one WID (one of them making paid requests).  fuser(1) is
+# not usable here (a command substitution inherits fd 9 and reports itself),
+# so read /proc/locks: any FLOCK holder for this inode other than us means the
+# lock came in through an inherited descriptor.  dsh children are also spawned
+# with 9>&-.
+if [[ -r /proc/locks ]] && command -v stat >/dev/null 2>&1; then
+  lock_ino=$(stat -c %i "$LOCK_FILE" 2>/dev/null || true)
+  if [[ "$lock_ino" =~ ^[0-9]+$ ]]; then
+    foreign=$(awk -v ino="$lock_ino" -v self="$$" \
+      '$2=="FLOCK" && $6 ~ (":" ino "$") && $5 != self {print $5}' \
+      /proc/locks 2>/dev/null | tr '\n' ' ' || true)
+    if [[ -n "${foreign// /}" ]]; then
+      echo "$(date -Is) worker $WID lock held via inherited fd by pid(s): $foreign; exit" >>"$LOG"
+      exit 0
+    fi
+  fi
 fi
-exec 10>&-
 
 HEARTBEAT="$RUNTIME/workers/dsh-worker-${WID}.beat"
 CURRENT_RUN="$RUNTIME/workers/dsh-worker-${WID}.run"
@@ -471,6 +485,10 @@ while (( runs < MAX_RUNS )); do
 try: print(json.load(sys.stdin).get("reason",""))
 except Exception: print("")' 2>/dev/null || true)
       if [[ "$RUNS_IDLE_EXIT" == "1" ]]; then
+        # Deliberate idle exit, not a crash: leave a marker so the supervisor
+        # respawns immediately when work appears instead of applying crash
+        # backoff (which delayed a live queue by up to 5 minutes).
+        printf '%s\n' "$(date +%s)" >"$RUNTIME/workers/dsh-worker-${WID}.idle" 2>/dev/null || true
         echo "$(date -Is) worker $WID no claimable job (${reason:-unknown}); exiting for supervisor (no request spent)" >>"$LOG"
         exit 0
       fi
