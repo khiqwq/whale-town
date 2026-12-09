@@ -23,7 +23,7 @@
 #   works it in the same run.  Knobs: DSH_CONSULT_ENABLED,
 #   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
 #   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
-#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (2 claimable lines/answer).
+#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (1 claimable line/answer).
 # * Runs use the one-shot `headless` profile (DSH_PROFILE overrides).  An
 #   analyze run's final message is kept in .runtime/workers/dsh-worker-<WID>.last
 #   and replayed into the next run (DSH_REPLAY_CHARS, 1500), so findings are not
@@ -52,7 +52,9 @@ export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 WID="${1:?worker id}"
 MODE="${2:-analyze}"
 LOG="${3:-$RUNTIME/logs/dsh-worker-${WID}.log}"
-if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
+# Exact name, not substring: `*"1"*` also matched dsh-worker-10.log, so worker
+# 1 was told its own log was foreign and re-derived the canonical path anyway.
+if [[ "$(basename "$LOG")" != "dsh-worker-${WID}.log" ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
@@ -150,8 +152,11 @@ CONSULT_COUNT="$CONSULT_DIR/.total"
 # only the first is ever worked: the extra claimable rows are re-offered to
 # every worker and each of those runs can only answer NO-WORK (答完即丢 空转).
 # Keep at most this many lines of one answer as claimable insights.
-CONSULT_LINES="${DSH_CONSULT_LINES:-2}"
-[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=2
+# Default 1: a run works only its first key (the header line), so line 2 was
+# published as a claimable row nobody ever worked -- it stayed pending until
+# expiry and was re-offered to other workers (答完即丢 空转).
+CONSULT_LINES="${DSH_CONSULT_LINES:-1}"
+[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=1
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
