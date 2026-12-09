@@ -5,6 +5,7 @@
 use crate::header::{count_hanzi, parse_cn_or_int, strip_exam_header, strip_header_only};
 use regex::Regex;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 // ============================================================================
 // 7. solve_logs: Resident Ledger / Log Filtering & Positive-Negative Offset
@@ -20,7 +21,12 @@ enum LogPolarity {
 
 /// High-priority unambiguous idioms/clauses where superficial positive/negative words are overridden
 /// (e.g. `"原以为稳赚，结账反倒倒贴"` or `"辛苦赚的利润全赔光"` or `"仓库已经爆满...另寻高就"`).
-const STRONG_NEG_PHRASES: &[&str] = &[
+///
+/// Matched via `contains` + `any` in `classify_log_line`, so this is an order-independent
+/// membership set, not a priority-ordered list: a phrase fully contained in a longer phrase of the
+/// same list is redundant and must not be added (`test_7b_solve_logs_strong_phrase_redundancy_scan`
+/// enforces this). Prefer the longest form of an idiom.
+pub(crate) const STRONG_NEG_PHRASES: &[&str] = &[
     "另寻高就",
     "谈崩",
     "不欢而散",
@@ -32,10 +38,8 @@ const STRONG_NEG_PHRASES: &[&str] = &[
     "打水漂",
     "分文不收",
     "一文钱都不肯出",
-    "不肯出",
     "没收回",
     "一单也没开张",
-    "没开张",
     "没发芽",
     "不合格",
     "无人问津",
@@ -78,10 +82,9 @@ const STRONG_NEG_PHRASES: &[&str] = &[
     "趴窝",
 ];
 
-const STRONG_POS_PHRASES: &[&str] = &[
+pub(crate) const STRONG_POS_PHRASES: &[&str] = &[
     "财富自由",
     "加价四成全部收走",
-    "全部收走",
     "免了路费",
     "免租",
     "免费授权",
@@ -770,6 +773,28 @@ fn solve_captain_truth(body: &str) -> Option<String> {
     None
 }
 
+/// `只有/恰有 N 人说真话` — compiled once, not per solve call.
+fn truth_count_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:已知|其中)?(?:只有|恰有|恰好有)\s*([一二两三四五\d]+)\s*(?:个人|人|名|位)?(?:说真话|说了真话|是诚实者|是骑士)",
+        )
+        .expect("valid truth-count regex")
+    })
+}
+
+/// `只有/恰有 N 人说假话` — compiled once, not per solve call.
+fn liar_count_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?:已知|其中)?(?:只有|恰有|恰好有)\s*([一二两三四五\d]+)\s*(?:个人|人|名|位)?(?:说谎|说了假话|说假话|是说谎者|是无赖|是骗子)",
+        )
+        .expect("valid liar-count regex")
+    })
+}
+
 fn solve_general_truth_table(body: &str) -> Option<String> {
     // Classic 3-person `甲乙丙` puzzle without quotes (`甲说乙在说谎，乙说丙在说真话，丙说甲和乙都在说谎`)
     if body.contains('甲')
@@ -835,19 +860,9 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
     // Check optional global constraint on number of truth-tellers / liars:
     // e.g. `只有一人说了真话` / `恰好有 2 人说真话` / `只有一人说假话`
     let mut req_truth_count: Option<usize> = None;
-    if let Some(c) = Regex::new(
-        r"(?:已知|其中)?(?:只有|恰有|恰好有)\s*([一二两三四五\d]+)\s*(?:个人|人|名|位)?(?:说真话|说了真话|是诚实者|是骑士)",
-    )
-    .unwrap()
-    .captures(body)
-    {
+    if let Some(c) = truth_count_re().captures(body) {
         req_truth_count = Some(parse_cn_or_int(c.get(1)?.as_str())? as usize);
-    } else if let Some(c) = Regex::new(
-        r"(?:已知|其中)?(?:只有|恰有|恰好有)\s*([一二两三四五\d]+)\s*(?:个人|人|名|位)?(?:说谎|说了假话|说假话|是说谎者|是无赖|是骗子)",
-    )
-    .unwrap()
-    .captures(body)
-    {
+    } else if let Some(c) = liar_count_re().captures(body) {
         let liars = parse_cn_or_int(c.get(1)?.as_str())? as usize;
         if liars <= n {
             req_truth_count = Some(n - liars);

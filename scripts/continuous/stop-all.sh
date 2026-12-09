@@ -74,6 +74,13 @@ reap_orphan_dsh() {
 
 reap_orphan_dsh || true
 
+# A stop ends the run: if the hammer was mid-flight (RPM_PAUSED not set yet,
+# e.g. a failed start-all), restarting must not resume spending CodeFlow
+# requests by itself.  A leftover sentinel would have hidden that; a fresh one
+# makes the next start idle until an operator runs `rpm-ctl.sh resume`.
+[[ -e "$RUNTIME/RPM_PAUSED" ]] || \
+  printf 'paused_at=%s reason=stop-all\n' "$(date -Is)" >"$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+
 # stray patterns (never touch the interactive dsh agent, only .runtime loops)
 pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true
 pkill -f "$ROOT/scripts/continuous/supervisor.sh" 2>/dev/null || true
