@@ -76,6 +76,15 @@ fn accept_field(s: &str) -> bool {
     !NOT_FIELDS.contains(&s)
 }
 
+/// Turn a regex capture into an accepted answer-field name, or `None` when it is a known
+/// non-answer field. Collapses the three identical "capture + `accept_field`" blocks below.
+fn capture_field<'a>(caps: &regex::Captures<'a>) -> Option<String> {
+    caps.get(1)
+        .map(|m| m.as_str())
+        .filter(|s| accept_field(s))
+        .map(str::to_string)
+}
+
 /// Extract the answer JSON field name expected by Stage 1 / Stage 2 `/auth/verify`.
 pub fn answer_field(res: &Value) -> Option<String> {
     let rx = field_rx();
@@ -88,30 +97,11 @@ pub fn answer_field(res: &Value) -> Option<String> {
         .get("challenge_prompt")
         .and_then(Value::as_str)
         .unwrap_or("");
-    for caps in rx.brace_field.captures_iter(p) {
-        if let Some(m) = caps.get(1) {
-            let s = m.as_str();
-            if accept_field(s) {
-                return Some(s.to_string());
-            }
-        }
-    }
-    for caps in rx.tick_field.captures_iter(p) {
-        if let Some(m) = caps.get(1) {
-            let s = m.as_str();
-            if accept_field(s) {
-                return Some(s.to_string());
-            }
-        }
-    }
     // Loop (not `captures`) so a leading non-field name such as `字段 temp_token` still falls
-    // through to the next candidate instead of aborting the whole Chinese-field pass.
-    for caps in rx.cn_field.captures_iter(p) {
-        if let Some(m) = caps.get(1) {
-            let s = m.as_str();
-            if accept_field(s) {
-                return Some(s.to_string());
-            }
+    // through to the next candidate instead of aborting the whole pass.
+    for rx in [&rx.brace_field, &rx.tick_field, &rx.cn_field] {
+        if let Some(f) = rx.captures_iter(p).find_map(|c| capture_field(&c)) {
+            return Some(f);
         }
     }
     for &k in FIELD_KEYS {

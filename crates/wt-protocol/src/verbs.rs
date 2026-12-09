@@ -50,18 +50,19 @@ pub struct OneOfGroup {
 }
 
 impl OneOfGroup {
-    pub fn any(params: &[&str]) -> Self {
+    fn new(mode: OneOfMode, params: &[&str]) -> Self {
         Self {
-            mode: OneOfMode::Any,
+            mode,
             params: params.iter().map(|s| (*s).to_string()).collect(),
         }
     }
 
+    pub fn any(params: &[&str]) -> Self {
+        Self::new(OneOfMode::Any, params)
+    }
+
     pub fn all(params: &[&str]) -> Self {
-        Self {
-            mode: OneOfMode::All,
-            params: params.iter().map(|s| (*s).to_string()).collect(),
-        }
+        Self::new(OneOfMode::All, params)
     }
 }
 
@@ -145,6 +146,13 @@ impl ParamType {
 
     pub fn choice(opts: &[&str]) -> Self {
         Self::Choice(opts.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// Inclusive integer range (`min..=max`). `min > max` is a programming
+    /// error: such a range accepts nothing, so it is rejected in debug builds.
+    pub fn int_range(min: i64, max: i64) -> Self {
+        debug_assert!(min <= max, "IntRange min ({min}) > max ({max}) accepts nothing");
+        Self::IntRange { min, max }
     }
 }
 
@@ -1653,7 +1661,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             ParamSpec::req("dish", "dish_code", ParamType::Code).aliases(&["dish_code"]),
             ParamSpec::req("tier", "quality_tier", ParamType::Quality)
                 .aliases(&["quality", "quality_tier"]),
-            ParamSpec::req("batches", "batches", ParamType::IntRange { min: 1, max: 20 }),
+            ParamSpec::req("batches", "batches", ParamType::int_range(1, 20)),
             ParamSpec::opt("allow_higher", "allow_higher_quality", ParamType::Bool)
                 .aliases(&["allow_higher_quality"]),
             ParamSpec::opt("use_cookware", "use_cookware", ParamType::Bool),
@@ -1677,7 +1685,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             ParamSpec::opt("tier", "quality_tier", ParamType::Quality)
                 .aliases(&["quality", "quality_tier"])
                 .default_val(json!("NORMAL")),
-            ParamSpec::opt("qty", "quantity", ParamType::IntRange { min: 1, max: 20 })
+            ParamSpec::opt("qty", "quantity", ParamType::int_range(1, 20))
                 .aliases(&["quantity"])
                 .default_val(json!(1)),
             ParamSpec::opt("src", "source_grid_id", ParamType::Grid)
@@ -1791,8 +1799,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .params(vec![
             ParamSpec::req("species", "species_id", ParamType::Species),
             ParamSpec::opt("grid", "grid_id", ParamType::Grid),
-            ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-            ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+            ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+            ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ParamSpec::opt("use_tool", "use_tool", ParamType::Bool),
         ])
         .hook(hook_plant),
@@ -1805,8 +1813,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .located(LocatedRule::Always)
         .params(vec![
             ParamSpec::opt("plot", "plot_id", ParamType::Plot),
-            ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-            ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+            ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+            ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ParamSpec::opt("target", "target_grid_id", ParamType::Grid)
                 .aliases(&["target_grid"]),
         ])
@@ -1820,8 +1828,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .located(LocatedRule::Always)
         .params(vec![
             ParamSpec::opt("plot", "plot_id", ParamType::Plot),
-            ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-            ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+            ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+            ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ParamSpec::opt("target", "target_grid_id", ParamType::Grid)
                 .aliases(&["target_grid"]),
         ])
@@ -1831,8 +1839,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             .located(LocatedRule::Always)
             .params(vec![
                 ParamSpec::opt("plot", "plot_id", ParamType::Plot),
-                ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-                ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+                ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+                ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ])
             .hook(hook_plot_or_xy),
         // 13. discover
@@ -2102,7 +2110,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             .evidence()
             .params(vec![
                 ParamSpec::req("grid", "grid_id", ParamType::Grid),
-                ParamSpec::req("periods", "periods", ParamType::IntRange { min: 1, max: 14 }),
+                ParamSpec::req("periods", "periods", ParamType::int_range(1, 14)),
             ]),
         // 38. settings
         VerbSpec::post("settings", "/me/settings", "修改个人自动扣税或防塞包设置")
@@ -2155,8 +2163,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .located(LocatedRule::Always)
         .evidence()
         .params(vec![
-            ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-            ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+            ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+            ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ParamSpec::opt("site", "site_id", ParamType::Id).aliases(&["site_id"]),
             ParamSpec::opt("coins", "coins", ParamType::IntNonNeg),
             ParamSpec::opt("ore", "ore", ParamType::IntNonNeg),
@@ -2170,8 +2178,8 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             .located(LocatedRule::Always)
             .params(vec![
                 ParamSpec::opt("site", "site_id", ParamType::Id).aliases(&["site_id"]),
-                ParamSpec::opt("gx", "gx", ParamType::IntRange { min: 0, max: 14 }),
-                ParamSpec::opt("gy", "gy", ParamType::IntRange { min: 0, max: 14 }),
+                ParamSpec::opt("gx", "gx", ParamType::int_range(0, 14)),
+                ParamSpec::opt("gy", "gy", ParamType::int_range(0, 14)),
             ])
             .hook(hook_site_or_xy),
         // 43. warehouse_upgrade (FIX: `src` accepts single string or array, `levels` 1..=20, LocatedRule::Always)
@@ -2184,7 +2192,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .evidence()
         .params(vec![
             ParamSpec::req("grid", "grid_id", ParamType::Grid),
-            ParamSpec::opt("levels", "levels", ParamType::IntRange { min: 1, max: 20 })
+            ParamSpec::opt("levels", "levels", ParamType::int_range(1, 20))
                 .default_val(json!(1)),
             ParamSpec::opt("source_grid_ids", "source_grid_ids", ParamType::GridList)
                 .aliases(&["source_grids"]),
@@ -2297,7 +2305,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             .evidence()
             .params(vec![
                 ParamSpec::req("artwork", "artwork_id", ParamType::Id).aliases(&["artwork_id"]),
-                ParamSpec::req("score", "score", ParamType::IntRange { min: 1, max: 10 }),
+                ParamSpec::req("score", "score", ParamType::int_range(1, 10)),
                 ParamSpec::opt(
                     "comment",
                     "comment",
@@ -2371,7 +2379,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
                     ]),
                 )
                 .aliases(&["accent"]),
-                ParamSpec::opt("qty", "quantity", ParamType::IntRange { min: 1, max: 10 })
+                ParamSpec::opt("qty", "quantity", ParamType::int_range(1, 10))
                     .aliases(&["quantity"])
                     .default_val(json!(1)),
                 ParamSpec::opt("src", "source_grid_id", ParamType::Grid).aliases(&["source_grid"]),
@@ -2430,7 +2438,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
                 ParamSpec::opt(
                     "read_price",
                     "read_price",
-                    ParamType::IntRange { min: 0, max: 500 },
+                    ParamType::int_range(0, 500),
                 )
                 .aliases(&["price"]),
                 ParamSpec::local("tags", ParamType::text()),
@@ -2530,7 +2538,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .located(LocatedRule::Always)
         .evidence()
         .params(vec![
-            ParamSpec::opt("tier", "tier", ParamType::IntRange { min: 1, max: 3 })
+            ParamSpec::opt("tier", "tier", ParamType::int_range(1, 3))
                 .default_val(json!(1)),
             ParamSpec::req("bench", "bench_ids", ParamType::StringList).aliases(&["bench_ids"]),
             ParamSpec::opt("squad", "squad_ids", ParamType::StringList).aliases(&["squad_ids"]),
@@ -2570,7 +2578,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             ParamSpec::opt(
                 "choice",
                 "choice_index",
-                ParamType::IntRange { min: 0, max: 10 },
+                ParamType::int_range(0, 10),
             )
             .aliases(&["choice_index"]),
             ParamSpec::opt("claim", "claim_temp_ids", ParamType::StringList)
@@ -2586,7 +2594,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
         .located(LocatedRule::IfGrid)
         .params(vec![
             ParamSpec::path_req("subuser", ParamType::Subuser).aliases(&["subuser_id"]),
-            ParamSpec::opt("levels", "levels", ParamType::IntRange { min: 1, max: 20 })
+            ParamSpec::opt("levels", "levels", ParamType::int_range(1, 20))
                 .default_val(json!(1)),
             ParamSpec::opt("src", "source_grid_id", ParamType::Grid).aliases(&["source_grid"]),
             ParamSpec::opt("crop", "crop_code", ParamType::Code).aliases(&["crop_code"]),
@@ -2682,7 +2690,7 @@ fn builtin_verb_specs() -> Vec<VerbSpec> {
             ParamSpec::req(
                 "batch_count",
                 "batch_count",
-                ParamType::IntRange { min: 10, max: 60 },
+                ParamType::int_range(10, 60),
             )
             .aliases(&["count"]),
             ParamSpec::opt(
@@ -2838,6 +2846,36 @@ mod tests {
         assert_eq!(method, Method::POST);
         assert_eq!(path, "/custom/ping");
         assert_eq!(body, json!({"message": "hello"}));
+    }
+
+    #[test]
+    fn test_int_range_constructor_bounds() {
+        // Constructor preserves endpoints (inclusive on both sides).
+        assert_eq!(
+            ParamType::int_range(1, 20),
+            ParamType::IntRange { min: 1, max: 20 }
+        );
+        // Degenerate single-value range is legal.
+        assert_eq!(
+            ParamType::int_range(7, 7),
+            ParamType::IntRange { min: 7, max: 7 }
+        );
+
+        // Every literal range in the built-in registry must be non-empty.
+        let reg = global_registry();
+        for name in reg.names() {
+            let spec = reg.get(&name).expect("name from names() must resolve");
+            for p in spec.params.iter() {
+                if let ParamType::IntRange { min, max } = p.param_type {
+                    assert!(
+                        min <= max,
+                        "verb `{}` param `{}` has empty range {min}..={max}",
+                        spec.name,
+                        p.name
+                    );
+                }
+            }
+        }
     }
 
     #[test]

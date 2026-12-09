@@ -49,10 +49,9 @@ fn crt_combine(a1: u64, m1: u64, a2: u64, m2: u64) -> Option<(u64, u64)> {
     let m1g = m1 / g;
     let m2g = m2 / g;
     let modulus = m1g.checked_mul(m2)?;
-    if m2g == 1 {
-        return Some((a1 % modulus, modulus));
-    }
-    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g).
+    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g). No separate `m2g == 1` shortcut:
+    // `egcd_i128(m1g % 1, 1)` yields `inv == 1` and `t == 0`, so this general path
+    // already returns `(a1.rem_euclid(modulus), modulus)` there.
     let (_, inv, _) = egcd_i128((m1g % m2g) as i128, m2g as i128);
     let t = ((diff / (g as i128)).rem_euclid(m2g as i128) * inv.rem_euclid(m2g as i128))
         % (m2g as i128);
@@ -131,7 +130,11 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let step = intervals.iter().fold(1u64, |acc, &v| lcm(acc, v));
+    // `lcm` saturates on overflow, which would silently emit a wrong "next
+    // rendezvous" day; fail like `crt_combine` does instead of guessing.
+    let step = intervals
+        .iter()
+        .try_fold(1u64, |acc, &v| acc.checked_div(gcd(acc, v))?.checked_mul(v))?;
     if step == 0 {
         return None;
     }
@@ -1530,14 +1533,17 @@ fn solve_port_fee(body: &str) -> Option<String> {
             fee -= cc.get(1)?.as_str().parse::<f64>().ok()?;
         }
     } else if body.contains("是公会成员") && !body.contains("不是公会成员") {
-        let half_re = Regex::new(r"半价减免[（(]即减\s*(\d+)").unwrap();
-        let relief = half_re
+        // Only apply relief when the question explicitly states the amount;
+        // guessing `base * 0.5` silently invents a discount on unrelated prompts.
+        let half_re = Regex::new(r"半价减免[（(]即减\s*(\d+(?:\.\d+)?)\s*元?[）)]").unwrap();
+        if let Some(relief) = half_re
             .captures(body)
             .and_then(|c| c.get(1)?.as_str().parse::<f64>().ok())
-            .unwrap_or(base * 0.5);
-        let cancel_guild = body.contains("取消公会减免") && is_overweight && is_night;
-        if !cancel_guild {
-            fee -= relief;
+        {
+            let cancel_guild = body.contains("取消公会减免") && is_overweight && is_night;
+            if !cancel_guild {
+                fee -= relief;
+            }
         }
     }
 
@@ -1974,4 +1980,30 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod port_fee_tests {
+    use super::solve_port_fee;
+
+    fn body(relief: &str) -> String {
+        format!(
+            "鲸港入港规章：基础入港费为 200 鲸币；运载 10 单位以内不额外收费，\
+             严格超过 10 单位的，加收超重费 50 鲸币。该船是公会成员{relief}。"
+        )
+    }
+
+    #[test]
+    fn guild_member_with_explicit_relief_is_deducted() {
+        // 200 (base) + 50 (overweight, 12 > 10) - 30 (relief) = 220
+        let p = body("，享半价减免（即减 30 元）").replace("运载 10 单位以内", "运载 12 单位");
+        assert_eq!(solve_port_fee(&p).as_deref(), Some("220"));
+    }
+
+    #[test]
+    fn guild_member_without_relief_phrase_is_not_halved() {
+        // No stated relief -> must NOT silently apply base * 0.5.
+        let p = body("").replace("运载 10 单位以内", "运载 12 单位");
+        assert_eq!(solve_port_fee(&p).as_deref(), Some("250"));
+    }
 }
