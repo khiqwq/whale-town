@@ -51,6 +51,23 @@ struct RegisteredSolver {
     func: SolverFn,
 }
 
+/// The 11 built-in solvers in optimal specificity order (single source of truth for
+/// `SolverRegistry::new_builtin`). Order is load-bearing: `solve_with_kind` returns the
+/// first non-empty answer, so more specific solvers must precede broader ones.
+const BUILTIN_SOLVERS: &[(&str, SolverFn)] = &[
+    ("logs", solve_logs),
+    ("truth", solve_truth),
+    ("lcm", solve_lcm),
+    ("snail", solve_snail),
+    ("bundle", solve_bundle),
+    ("incl_excl", solve_incl_excl),
+    ("bin_packing", solve_bin_packing),
+    ("reverse", solve_reverse),
+    ("profit", solve_profit),
+    ("tiered_fee", solve_tiered_fee),
+    ("shop", solve_shop),
+];
+
 /// Thread-safe, runtime-extensible deterministic solver registry.
 pub struct SolverRegistry {
     custom_high_priority: RwLock<Vec<RegisteredSolver>>,
@@ -58,54 +75,22 @@ pub struct SolverRegistry {
 }
 
 impl SolverRegistry {
-    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order.
+    /// Construct a new `SolverRegistry` pre-loaded with the 11 built-in solvers in optimal
+    /// specificity order. This is not the complete set of exported solvers: the extra
+    /// `solve_extra_logic` / `solve_extra_math` helpers are dispatched by `solve_with_kind`
+    /// around the built-ins, and `min_bins_exact_or_ffd` / `gcd` / `lcm` are auxiliary
+    /// functions; none of them is registered. `test_builtin_registry_contract` pins the
+    /// exact count and first/last names.
     pub fn new_builtin() -> Self {
-        let builtin = vec![
-            RegisteredSolver {
-                name: "logs".to_string(),
-                func: solve_logs,
-            },
-            RegisteredSolver {
-                name: "truth".to_string(),
-                func: solve_truth,
-            },
-            RegisteredSolver {
-                name: "lcm".to_string(),
-                func: solve_lcm,
-            },
-            RegisteredSolver {
-                name: "snail".to_string(),
-                func: solve_snail,
-            },
-            RegisteredSolver {
-                name: "bundle".to_string(),
-                func: solve_bundle,
-            },
-            RegisteredSolver {
-                name: "incl_excl".to_string(),
-                func: solve_incl_excl,
-            },
-            RegisteredSolver {
-                name: "bin_packing".to_string(),
-                func: solve_bin_packing,
-            },
-            RegisteredSolver {
-                name: "reverse".to_string(),
-                func: solve_reverse,
-            },
-            RegisteredSolver {
-                name: "profit".to_string(),
-                func: solve_profit,
-            },
-            RegisteredSolver {
-                name: "tiered_fee".to_string(),
-                func: solve_tiered_fee,
-            },
-            RegisteredSolver {
-                name: "shop".to_string(),
-                func: solve_shop,
-            },
-        ];
+        let builtin: Vec<RegisteredSolver> = BUILTIN_SOLVERS
+            .iter()
+            .map(|&(name, func)| RegisteredSolver {
+                name: name.to_string(),
+                func,
+            })
+            .collect();
+        // Bind the "11 core solvers" doc claim to the table.
+        debug_assert_eq!(builtin.len(), 11);
         Self {
             custom_high_priority: RwLock::new(Vec::new()),
             builtin,
@@ -239,6 +224,24 @@ mod tests {
         // High-difficulty gather banner (`收获 14~35...45 秒`)
         let gather_banner = "【高难勘探考核】答对可收获 14~35 单位矿产，限时 45 秒作答：\n甲船每隔 6 天停靠一次鲸湾港，乙船每隔 8 天停靠一次鲸湾港。若两船在第 3 天同时停靠，下一次同时停靠是第几天？只需回答最终阿拉伯整数。";
         assert_eq!(solve_lcm(gather_banner).as_deref(), Some("27"));
+    }
+
+    #[test]
+    fn test_strip_exam_header_mixed_trailing_hints_terminate() {
+        // Bracket hint peeled first exposes the sentence hint, so the two
+        // patterns alternate and only settle on the 3rd pass; both must go.
+        let mixed = "【技能考核 Lv.2】一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？只需回答最终阿拉伯整数（仅填阿拉伯整数）";
+        assert_eq!(
+            strip_exam_header(mixed),
+            "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？"
+        );
+        // Reverse order of the same two hints.
+        let reversed = "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？（请仅提交最终答案）只需回答最终阿拉伯整数。";
+        assert_eq!(
+            strip_exam_header(reversed),
+            "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？"
+        );
+        assert_eq!(solve_snail(mixed).as_deref(), Some("7"));
     }
 
     #[test]
@@ -619,6 +622,36 @@ mod tests {
             reg.solve_with_kind("请对暗号：天王盖地虎"),
             Some(("宝塔镇河妖".to_string(), "secret_passphrase".to_string()))
         );
+    }
+
+    #[test]
+    fn test_builtin_registry_contract() {
+        // Pins the `new_builtin` doc contract: count and specificity order endpoints.
+        let reg = SolverRegistry::new_builtin();
+        let names: Vec<&str> = reg.builtin.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names.len(), 11, "builtin solver count drifted: {names:?}");
+        assert_eq!(names.first().copied(), Some("logs"));
+        assert_eq!(names.last().copied(), Some("shop"));
+        // Full order is load-bearing (first hit wins), so pin every slot.
+        assert_eq!(
+            names,
+            [
+                "logs",
+                "truth",
+                "lcm",
+                "snail",
+                "bundle",
+                "incl_excl",
+                "bin_packing",
+                "reverse",
+                "profit",
+                "tiered_fee",
+                "shop"
+            ]
+        );
+        // The registered table must be the same source the registry was built from.
+        let table: Vec<&str> = BUILTIN_SOLVERS.iter().map(|&(n, _)| n).collect();
+        assert_eq!(table, names);
     }
 
     #[test]
