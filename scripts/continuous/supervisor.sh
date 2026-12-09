@@ -580,6 +580,10 @@ is_worker_descendant() {
   local pid="$1" hop=0
   while [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] && (( pid > 1 && hop < 16 )); do
     if is_supervised "$pid"; then return 0; fi
+    # A pid that exits mid-walk made awk exit 2; `set -e` (no pipefail here,
+    # so awk's status is the command's) then killed the supervisor, which is
+    # what the "line 591: /proc/<pid>/cmdline: No such file or directory"
+    # noise in supervisor.log was.
     pid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
     hop=$(( hop + 1 ))
   done

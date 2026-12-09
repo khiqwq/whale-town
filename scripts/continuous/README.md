@@ -20,6 +20,11 @@ Durable sources live here; deploy atomically with `bash scripts/continuous/sync-
 - `DSH_RUN_TIMEOUT_SEC` (900)
 - `DSH_ANALYZE_WORKERS` (6), `DSH_EDIT_WORKERS` (2)
 - `RPM_HAMMER_CONCURRENCY` (220), `RPM_TARGET` (5000), `RPM_MAX_TOKENS` (96), `RPM_REASONING_EFFORT` (none)
+- `DSH_EMPTY_BACKOFF_SEC` (300, doubles), `DSH_EMPTY_BACKOFF_MAX_SEC` (900): a
+  claim-less worker backs off past `RPM_DISPATCH_HOLD_SEC` instead of 60s spins.
+- The hammer skips a prompt whose store is already at `RPM_MAX_UNIQUE_PER_PROMPT`
+  *before* taking a slot (`rpm-stats.json.saturated_skips`), so no request is
+  spent on an answer that could only come back `cap` and be dropped.
 
 ## CodeFlow inputs
 
