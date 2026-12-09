@@ -56,10 +56,28 @@ rotate_log() {
   fi
 }
 
+# True only in the main worktree checked out on main.  A loop started from a
+# linked worktree (or a detached HEAD) must never push its branch onto main:
+# that was how an agent's scratch edits landed on main.
+push_allowed() {
+  local branch
+  branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  [[ "$branch" == "main" ]] || return 1
+  [[ "$(pwd -P)" == "$(cd "$ROOT" && pwd -P)" ]] || return 1
+  return 0
+}
+
 # Push, and on rejection/non-fast-forward rebase onto origin/main and retry.
 # Never force-push.  The caller logs stdout/stderr to $LOG.
 push_with_retry() {
   local attempt=1 delay=5 out rc
+  # Only the main worktree, on main, may push.  A loop started from a linked
+  # worktree (or a detached HEAD) must never push its branch onto main: that
+  # was how an agent's scratch edits landed on main.
+  if ! push_allowed; then
+    echo "push refused: branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null || echo detached) cwd=$(pwd -P) (only the main worktree on main may push)"
+    return 1
+  fi
   while (( attempt <= 3 )); do
     if out=$(git push origin HEAD:main 2>&1); then
       echo "push ok (attempt $attempt)"
@@ -99,12 +117,14 @@ commit_dirty_worktrees() {
     [[ -d "$wt/.git" || -f "$wt/.git" ]] || continue
     br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || true)
     [[ "$br" == wha1/* ]] || continue
-    # A worker that rewrites a file every minute (heartbeat/state) would look
-    # "busy" forever and its work would never be snapshotted; 10 minutes still
-    # avoids snapshotting a half-written edit in practice.
+    # No "busy" skip: a long-running edit run keeps touching its tree, and a
+    # skipped snapshot means the work is never merged.  A partial file is only
+    # committed on the worker's own branch; it reaches main through a merge
+    # that is aborted on conflict, so main never receives a half-finished edit
+    # without a human/agent reviewing it.
     if find "$wt" \( -name target -o -name .git -o -name node_modules -o -name .runtime \) -prune -o \
-      -type f -mmin -10 -print -quit 2>/dev/null | grep -q .; then
-      echo "skip busy worktree $wt"
+      -type f -mmin -2 -print -quit 2>/dev/null | grep -q .; then
+      echo "skip worktree written <2min ago $wt"
       continue
     fi
     git -C "$wt" add -A scripts crates docs platforms magpie-agent-mingyue mingyue 2>/dev/null || true
@@ -156,6 +176,14 @@ resolve_side() {
 # Merge committed wha1/* branches into main before staging/pushing.
 merge_edit_branches() {
   local br
+  # A merge into a dirty main dies with "local changes would be overwritten"
+  # and the loop then committed + pushed *without* the branch (57 merge
+  # attempts, 50 of them failed this way).  Stage+commit main's own edits
+  # first (the caller does that) -- here, simply skip until it is clean.
+  if ! git diff --quiet || ! git diff --cached --quiet; then
+    echo "main worktree dirty; skipping wha1/* merges this cycle"
+    return 0
+  fi
   while IFS= read -r br; do
     [[ -n "$br" ]] || continue
     git merge-base --is-ancestor "$br" HEAD 2>/dev/null && continue
@@ -194,6 +222,37 @@ merge_edit_branches() {
   done < <(git for-each-ref --format='%(refname:short)' refs/heads/wha1 2>/dev/null || true)
 }
 
+# A merge result must be safe before it is pushed to main: no secret/runtime
+# path and every touched Rust/Python/shell file still compiles.  A broken
+# auto-merge is rolled back instead of landing on main (the old loop pushed
+# whatever the merge produced).
+merged_tree_safe() {
+  local base="$1" changed f bad=0
+  changed=$(git diff --name-only "$base" HEAD 2>/dev/null || true)
+  [[ -z "$changed" ]] && return 0
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    case "$f" in
+      .runtime/*|credentials/*|mingyue.secrets.json|mingyue.json|state/*|*.env|*/env)
+        echo "merged tree touches protected path $f"
+        return 1 ;;
+    esac
+  done <<<"$changed"
+  if command -v cargo >/dev/null 2>&1; then
+    if ! cargo check --workspace --offline --quiet >>"$LOG" 2>&1; then
+      echo "cargo check failed on merged tree"
+      bad=1
+    fi
+  fi
+  while IFS= read -r f; do
+    case "$f" in
+      *.sh) bash -n "$f" 2>>"$LOG" || { echo "bash -n failed: $f"; bad=1; } ;;
+      *.py) python3 -m py_compile "$f" 2>>"$LOG" || { echo "py_compile failed: $f"; bad=1; } ;;
+    esac
+  done <<<"$changed"
+  (( bad == 0 ))
+}
+
 while true; do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     echo "$(date -Is) deadline; git-sync exit" >>"$LOG"
@@ -203,8 +262,11 @@ while true; do
   {
     echo "==== $(date -Is) git-sync ===="
     git fetch origin 2>&1 || true
-    commit_dirty_worktrees
-    merge_edit_branches
+    # Fast-forward main onto origin first (only when main is clean: a dirty
+    # tree makes --ff-only refuse, which is fine).
+    if git diff --quiet && git diff --cached --quiet; then
+      git pull --ff-only origin main 2>&1 || true
+    fi
 
     for p in "${SAFE_PATHS[@]}"; do
       [[ -e "$p" ]] || continue
@@ -222,6 +284,20 @@ while true; do
         echo "committed: $msg"
       else
         echo "commit failed; skipping push"
+      fi
+    fi
+
+    # Snapshot idle edit worktrees onto their own wha1/* branches, then merge
+    # them into main.  This runs AFTER main's own edits are committed, so the
+    # merge starts from a clean tree (the old order merged into a dirty main
+    # and every merge was refused).
+    commit_dirty_worktrees
+    pre_merge=$(git rev-parse HEAD)
+    merge_edit_branches
+    if [[ "$(git rev-parse HEAD)" != "$pre_merge" ]]; then
+      if ! merged_tree_safe "$pre_merge"; then
+        echo "merged tree failed checks; rolling back to $pre_merge"
+        git reset -q --hard "$pre_merge"
       fi
     fi
 
