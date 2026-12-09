@@ -19,7 +19,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use check::{
     check_receipt, format_verbs_table, run_cli_check, run_cli_lint, run_cli_run, run_cli_verbs,
-    CheckReport, CheckVerdict,
+    CheckReport, CheckVerdict, CLI_EXIT_REJECT,
 };
 pub use exam_state::{
     corrupt_path, expires_at, hash_ok, is_live, is_unfinished, prev_path, recover_at_startup,
