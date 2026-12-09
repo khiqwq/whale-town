@@ -866,12 +866,13 @@ while true; do
     fi
     logf "[supervisor] deployed runtime changed ($old_fp -> ${new_fp:-unknown}); restarting supervisor"
     stop_dsh_worker_loops || true
-    # Exec in place: same pid, same flock fd (8) and the NEW supervisor.sh.
-    # Exiting here would leave nothing to respawn us when the deploy was not
-    # done through start-all.  The lock fd must be marked close-on-exec
-    # (CLOEXEC), otherwise the new process *inherits* fd 8 and its own
-    # `flock -n` sees the lock as taken -- and exits.
+    # Re-exec the NEW supervisor.sh in place.  Closing fd 8 first is required:
+    # the child would otherwise inherit the lock description, its own
+    # `flock -n 8` would succeed as "same description" and two supervisors
+    # would run.  (The old code closed fd 8 but kept running the OLD script --
+    # it lost the lock and the new deploy never took effect.)
     exec 8>&-
+    exec bash "$0" "$@"
   fi
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     python3 "$(script_path write-status.py)" >/dev/null || true
