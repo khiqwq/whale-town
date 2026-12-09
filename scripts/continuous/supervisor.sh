@@ -101,8 +101,13 @@ logf() {
   printf '%s %s\n' "$(date -Is)" "$*" >>"$f" 2>/dev/null || true
 }
 
+# Is $1 writable *after the same chmod probe log_target applies*?  Asking only
+# `-w` here made the two disagree: an existing 0444 log that we own is chmod'ed
+# to u+w by log_target (which then returns $log), but log_writable still said
+# "not writable" and start_worker refused to start, leaving the worker down.
 log_writable() {
   local log="$1"
+  if [[ -e "$log" && ! -w "$log" ]]; then chmod u+w "$log" 2>/dev/null || true; fi
   if [[ -e "$log" && ! -w "$log" ]]; then return 1; fi
   local dir; dir=$(dirname "$log")
   [[ -w "$dir" ]] || return 1
