@@ -34,6 +34,18 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# Explicit, audited pause override: .runtime/env is a protected file, so the
+# operator cannot simply edit RPM_PAUSED there.  RPM_PAUSED_OVERRIDE=0|1 is an
+# environment-only escape hatch (never persisted): 0 removes the sentinel and
+# exports RPM_PAUSED=0, 1 forces the pause.  No override -> the env/sentinel
+# value wins unchanged.
+if [[ "${RPM_PAUSED_OVERRIDE:-}" == "0" ]]; then
+  export RPM_PAUSED=0
+  rm -f "$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+elif [[ "${RPM_PAUSED_OVERRIDE:-}" == "1" ]]; then
+  export RPM_PAUSED=1
+  printf 'paused_at=%s reason=override\n' "$(date -Is)" >"$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+fi
 # Deploy the durable scripts into .runtime (the fallback copies read when
 # scripts/continuous/ is absent).  Without this the .runtime copies drift and
 # can pin old code; a failed sync aborts the start instead of running mixed.

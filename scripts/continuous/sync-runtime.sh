@@ -23,6 +23,13 @@ case "$HERE" in
 esac
 
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
+case "$ROOT" in
+  */.runtime/worktrees/*)
+    echo "[sync-runtime] ERROR: refusing to sync with WHALE_ROOT in a worktree ($ROOT)" >&2
+    echo "[sync-runtime] a worktree has its own .runtime; syncing there splits state/locks/logs from the live runtime" >&2
+    exit 1
+    ;;
+esac
 RUNTIME="$ROOT/.runtime"
 SRC="$ROOT/scripts/continuous"
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"

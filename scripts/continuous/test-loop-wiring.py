@@ -26,6 +26,7 @@ Run: python3 scripts/continuous/test-loop-wiring.py   (exit 0 = pass)
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -144,11 +145,18 @@ def test_worktree_guard():
         src = read(name)
         assert "/.runtime/worktrees/" in src, f"{name} has no worktree guard"
     with tempfile.TemporaryDirectory(prefix="whale-wt-") as tmp:
-        env = dict(os.environ, WHALE_ROOT=tmp)
-        env.pop("WHALE_ROOT_WT", None)
+        # The guard fires on the *script path* (or WHALE_ROOT) living under
+        # .runtime/worktrees/.  Running the live main-workspace copy with
+        # WHALE_ROOT=tmp only hits "missing required files", so place a copy
+        # at a worktree-looking path and run that.
+        wt_scripts = Path(tmp) / ".runtime" / "worktrees" / "wtest" / "scripts" / "continuous"
+        wt_scripts.mkdir(parents=True)
         for name in ("sync-runtime.sh", "start-all.sh"):
+            shutil.copy2(HERE / name, wt_scripts / name)
+            env = dict(os.environ, WHALE_ROOT=str(tmp))
+            env.pop("RUNTIME", None)
             proc = subprocess.run(
-                ["bash", str(HERE / name)], env=env, capture_output=True, text=True, timeout=60,
+                ["bash", str(wt_scripts / name)], env=env, capture_output=True, text=True, timeout=60,
             )
             assert proc.returncode == 1, f"{name} ran from a worktree (rc={proc.returncode})"
             assert "worktree" in (proc.stdout + proc.stderr).lower(), proc.stderr
