@@ -69,8 +69,10 @@ MAX_RUNS="${DSH_WORKER_MAX_RUNS:-2}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 # Consecutive claim-less rounds (see the no-claim branch): sleep stays at
 # SLEEP_SEC for the first two, then grows linearly up to this cap.
-EMPTY_BACKOFF_MAX="${DSH_EMPTY_BACKOFF_MAX_SEC:-600}"
-[[ "$EMPTY_BACKOFF_MAX" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_MAX=600
+EMPTY_BACKOFF_MAX="${DSH_EMPTY_BACKOFF_MAX_SEC:-900}"
+EMPTY_BACKOFF_SEC="${DSH_EMPTY_BACKOFF_SEC:-300}"
+[[ "$EMPTY_BACKOFF_MAX" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_MAX=900
+[[ "$EMPTY_BACKOFF_SEC" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_SEC=300
 EMPTY_ROUNDS=0
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
@@ -538,9 +540,18 @@ while (( runs < MAX_RUNS )); do
     if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
       _why="no new claim; ${_cskip#*consult }"
     fi
+    # Back off fast from an empty queue.  An insight claimed by this worker is
+    # held for RPM_DISPATCH_HOLD_SEC (600s) after a NO-WORK, so a fresh claim
+    # cannot appear sooner than that: backing off 60s..600s over ~20 rounds
+    # spent the window idle.  The first backoff is already DSH_EMPTY_BACKOFF_SEC
+    # (300) and doubles up to DSH_EMPTY_BACKOFF_MAX_SEC (900); a claim that
+    # does appear wakes the worker through the consult continue above.
     _idle=$SLEEP_SEC
-    if (( EMPTY_ROUNDS > 2 )); then
-      _idle=$(( SLEEP_SEC * (EMPTY_ROUNDS - 1) ))
+    if (( EMPTY_ROUNDS >= 1 )); then
+      _idle=$EMPTY_BACKOFF_SEC
+      if (( EMPTY_ROUNDS > 1 )); then
+        _idle=$(( EMPTY_BACKOFF_SEC * (1 << (EMPTY_ROUNDS - 1)) ))
+      fi
       (( _idle > EMPTY_BACKOFF_MAX )) && _idle=$EMPTY_BACKOFF_MAX
     fi
     echo "$(date -Is) worker $WID no claimable work ($_why); idle ${_idle}s (no request spent, empty_rounds=$EMPTY_ROUNDS)" >>"$LOG"
