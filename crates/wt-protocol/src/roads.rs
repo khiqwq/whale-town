@@ -67,12 +67,7 @@ impl Default for RoadGraph {
 impl RoadGraph {
     /// Create a road graph for `grid_dim × grid_dim` using ring-based default tolls for unobserved roads.
     pub fn new(grid_dim: u8) -> Self {
-        assert!(grid_dim >= 2, "grid_dim must be >= 2");
-        let mut g = Self {
-            grid_dim,
-            tolls: HashMap::new(),
-            fallback_unobserved_toll: None,
-        };
+        let mut g = Self::empty(grid_dim);
         g.populate_ring_defaults();
         g
     }

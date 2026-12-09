@@ -2188,3 +2188,93 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+// ============================================================================
+// `check_receipt` target resolution: a cwd entry named exactly like the `wo_id`
+// (directory or file) must NOT hijack the lookup of `state/wo/done/<wo_id>.json`.
+// ============================================================================
+
+/// Builds a minimal but fully-valid `VERIFIED` receipt for `wo_id` (a zero-toll `move`,
+/// so no `/me/ledger` entry is expected).
+fn make_valid_receipt_json(wo_id: &str) -> String {
+    let mut rc: WoReceipt = serde_json::from_value(json!({
+        "wo_id": wo_id,
+        "acct": null,
+        "resident_id": null,
+        "file": null,
+        "wo": null,
+        "wo_sha256": "0".repeat(64),
+        "dry_run": false,
+        "executor": {"version": "0", "pid": 1, "host": "test"},
+        "base_url": "http://127.0.0.1:1",
+        "started_at": "2024-01-01T00:00:00",
+        "verdict": "OK",
+        "detail": "ok",
+        "budget": {},
+        "why": null,
+        "steps": [{
+            "n": 1, "verb": "move", "method": "POST", "path": "/move",
+            "body": {"to": "1,1"}, "idempotency_key": "k", "tries": 1, "ok": true
+        }],
+        "deltas": {"coins": 0},
+        "ledger_new": []
+    }))
+    .expect("minimal receipt fixture must deserialize into WoReceipt");
+    rc.wo = None;
+    serde_json::to_string_pretty(&rc).unwrap()
+}
+
+#[test]
+fn check_receipt_cwd_name_collision_is_not_mistaken_for_direct_path() {
+    let tmp = temp_test_dir("cwd_collision");
+    let state_dir = tmp.join("state");
+    let cfg = WoConfig::from_env()
+        .with_repo_root(&tmp)
+        .with_state_dir(&state_dir)
+        .with_cred_dir(tmp.join("cred"));
+
+    let wo_id = "WO-CWD-COLLIDE-001";
+
+    // 1. Control: no cwd entry with that name -> the state receipt is found.
+    fs::create_dir_all(&cfg.paths.done_dir).unwrap();
+    fs::write(
+        cfg.paths.receipt_path(wo_id, false),
+        make_valid_receipt_json(wo_id),
+    )
+    .unwrap();
+    assert_eq!(
+        check_receipt(wo_id, None, &cfg).verdict,
+        CheckVerdict::Verified,
+        "control: state receipt must be found when no cwd collision exists"
+    );
+
+    // 2. A cwd directory named exactly like the `wo_id` must not hijack resolution.
+    let work = tmp.join("work");
+    let cwd_dir = work.join(wo_id);
+    fs::create_dir_all(&cwd_dir).unwrap();
+    let prev = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&work).unwrap();
+    assert!(std::path::Path::new(wo_id).exists(), "fixture: cwd entry must exist");
+    let dir_verdict = check_receipt(wo_id, None, &cfg).verdict;
+    std::env::set_current_dir(&prev).unwrap();
+    assert_eq!(
+        dir_verdict,
+        CheckVerdict::Verified,
+        "a same-named cwd directory must fall back to receipt_path(target, false)"
+    );
+
+    // 3. A cwd *file* named exactly like the `wo_id` is equally not a receipt path.
+    fs::remove_dir_all(&cwd_dir).unwrap();
+    fs::write(&cwd_dir, b"not a receipt").unwrap();
+    std::env::set_current_dir(&work).unwrap();
+    assert!(std::path::Path::new(wo_id).is_file(), "fixture: cwd file must exist");
+    let file_verdict = check_receipt(wo_id, None, &cfg).verdict;
+    std::env::set_current_dir(&prev).unwrap();
+    assert_eq!(
+        file_verdict,
+        CheckVerdict::Verified,
+        "a same-named cwd non-receipt file must fall back to receipt_path(target, false)"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

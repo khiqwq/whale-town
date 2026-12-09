@@ -6,6 +6,16 @@ use crate::header::{
     extract_u64s, format_number, parse_cn_or_int, parse_discount_token, strip_exam_header,
 };
 use regex::Regex;
+use std::sync::OnceLock;
+
+/// Compile-once helper for the `solve_lcm` hot path: each `solve_lcm` call used
+/// to rebuild its 5 patterns via `Regex::new(..).unwrap()`, which costs more than
+/// the matching itself. Cached in a `OnceLock` so the regexes are compiled once
+/// per process. Panics only if a pattern is malformed (a programming error that
+/// the tests pin down).
+fn cached_regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).unwrap())
+}
 
 pub fn gcd(mut a: u64, mut b: u64) -> u64 {
     while b != 0 {
@@ -32,7 +42,8 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
     let body = strip_exam_header(prompt);
 
     // Case A: Staggered start days `自第 S 天起每 P 天停靠...在第 T 天之后`
-    let stag_re = Regex::new(r"自第\s*(\d+)\s*天起每(?:隔)?\s*(\d+)\s*天").unwrap();
+    static STAG_RE: OnceLock<Regex> = OnceLock::new();
+    let stag_re = cached_regex(&STAG_RE, r"自第\s*(\d+)\s*天起每(?:隔)?\s*(\d+)\s*天");
     let stag: Vec<(u64, u64)> = stag_re
         .captures_iter(&body)
         .filter_map(|c| {
@@ -42,7 +53,8 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         })
         .collect();
     if stag.len() >= 2 {
-        let after_re = Regex::new(r"在第\s*(\d+)\s*天之后").unwrap();
+        static AFTER_RE: OnceLock<Regex> = OnceLock::new();
+        let after_re = cached_regex(&AFTER_RE, r"在第\s*(\d+)\s*天之后");
         let after_day = after_re
             .captures(&body)
             .and_then(|c| c.get(1)?.as_str().parse::<u64>().ok())
@@ -70,8 +82,10 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let iv_re1 = Regex::new(r"每隔\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)").unwrap();
-    let iv_re2 = Regex::new(r"每\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)").unwrap();
+    static IV_RE1: OnceLock<Regex> = OnceLock::new();
+    static IV_RE2: OnceLock<Regex> = OnceLock::new();
+    let iv_re1 = cached_regex(&IV_RE1, r"每隔\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)");
+    let iv_re2 = cached_regex(&IV_RE2, r"每\s*([一二两三四五六七八九十\d]+)\s*(?:天|日|小时|分钟)");
     let mut intervals: Vec<u64> = iv_re1
         .captures_iter(&body)
         .filter_map(|c| parse_cn_or_int(c.get(1)?.as_str()))
@@ -93,10 +107,11 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let day_re = Regex::new(
+    static DAY_RE: OnceLock<Regex> = OnceLock::new();
+    let day_re = cached_regex(
+        &DAY_RE,
         r"第\s*(\d+)\s*(?:天|日|小时|分钟)[^。\n]{0,16}?(?:同时|同日|恰好|同一天)",
-    )
-    .unwrap();
+    );
     let base_day = day_re
         .captures(&body)
         .and_then(|c| c.get(1)?.as_str().parse::<u64>().ok())
