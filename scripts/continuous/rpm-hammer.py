@@ -63,7 +63,12 @@ def _env_flag(name: str, default: bool = False) -> bool:
 BASE = os.environ.get("CODEFLOW_BASE_URL", "https://codeflow.sh/v1").rstrip("/")
 MODEL = os.environ.get("CODEFLOW_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash")
 KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
-CONCURRENCY = max(1, _env_int("RPM_HAMMER_CONCURRENCY", 220))
+# Sanity clamp for the thread pool: RPM_HAMMER_CONCURRENCY is operator input,
+# so bound it like TARGET_RPM below instead of trusting it unbounded.
+MAX_CONCURRENCY = 500
+CONCURRENCY = max(
+    1, min(_env_int("RPM_HAMMER_CONCURRENCY", 220), MAX_CONCURRENCY)
+)
 # Sanity clamp: values above MAX_TARGET_RPM fall back to the default.
 MAX_TARGET_RPM = 100000.0
 _raw_target = _env_float("RPM_TARGET", 5000.0)
@@ -2404,6 +2409,7 @@ def selftest() -> int:
 
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM
+        assert 1 <= CONCURRENCY <= MAX_CONCURRENCY
         assert MAX_WINDOW >= MAX_TARGET_RPM
         assert SLOT_FLOOR_SEC > 0
         assert FALLBACK_MAX_TOKENS > MAX_TOKENS
