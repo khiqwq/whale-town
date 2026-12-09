@@ -108,6 +108,9 @@ INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
 CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
     RUNTIME, "rpm", "consumed.json"
 )
+TASKBOARD_PATH = os.environ.get("RPM_TASKBOARD_PATH") or os.path.join(
+    RUNTIME, "taskboard.json"
+)
 ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
     ROOT, "state", "rpm", "advisories.jsonl"
 )
@@ -302,6 +305,24 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+# Business-line ("play") prompts -- farm/trade/meals/warehouse/purchase/
+# outreach/market/risk -- ask for a slogan or a price line.  Nothing in the
+# repo turns those into hub state: taskboard.py only reads advisories.jsonl,
+# and tools.rs::format_playbook only injects entries that name a file, so a
+# play answer can never reach a lane.  It stayed unspent in the queue until
+# TTL and, if claimed, cost a worker a run that could only answer NO-WORK.
+PLAY_TAGS = frozenset(
+    {"farm", "trade", "meals", "warehouse", "purchase", "outreach", "market", "risk"}
+)
+
+
+def is_play_lane(tag: str) -> bool:
+    """True for business-line prompts (env ``RPM_CONSUMER_PLAY_LANES=0`` to re-enable)."""
+    if env_flag("RPM_CONSUMER_PLAY_LANES", True):
+        return False
+    return str(tag or "").strip().lower() in PLAY_TAGS
+
+
 def load_advisories(now: float) -> list[dict[str, Any]]:
     """Unique, unworked answers from the hammer's durable queue.
 
@@ -340,7 +361,7 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
             if not text or looks_secret(text):
                 continue
             tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("tag") or "rpm"))[:TAG_CAP]
-            if is_synthetic_slogan(tag, text):
+            if is_synthetic_slogan(tag, text) or is_play_lane(tag):
                 continue
             key = insight_key(text)
             if key in seen:
@@ -415,7 +436,8 @@ def load_insights(now: float) -> list[dict[str, Any]]:
         except (TypeError, ValueError):
             ts = 0
         tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(entry.get("tag") or "rpm"))[:TAG_CAP]
-        if is_synthetic_slogan(tag, text):
+        # Same gate as load_advisories: a play answer is not code work.
+        if is_synthetic_slogan(tag, text) or is_play_lane(tag):
             continue
         items.append(
             {
@@ -580,23 +602,29 @@ def is_workable(
     never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
     """
     src = str(item.get("src") or "insights")
+    # A worker's OWN un-worked claim (the consult answer it just persisted, or
+    # a section it never got to work) is still new work for that worker:
+    # ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the worker that
+    # created it idled while the row sat unclaimed -- the "answered then
+    # thrown away" 空转 this gate exists to stop.  ``mark_dispatched`` stamps
+    # ``ts_worked`` without ``ts_consumed``, so that exact shape is the live
+    # claim; ``cycles``/``rejects`` guard against rescuing a finished or
+    # NO-WORK row, which is retired for everyone (including its owner).
+    own_live_claim = False
     if entry and wid:
-        # A worker's OWN un-worked claim (consult answer it persisted this run,
-        # or a section it never got to work) is still new work for that
-        # worker.  ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the
-        # worker that created it idled while the row sat unclaimed -- the
-        # "answered then thrown away" 空转 this gate exists to stop.
         try:
-            own_unworked = (
+            own_live_claim = (
                 int(entry.get("ts_consumed") or 0) <= 0
+                and int(entry.get("ts_worked") or 0) > 0
                 and int(entry.get("cycles") or 0) <= 0
+                and int(entry.get("rejects") or 0) <= 0
                 and str(entry.get("wid") or "") == wid
             )
         except (TypeError, ValueError):
-            own_unworked = False
-        if own_unworked:
-            entry = None
-    if not is_available_for(entry, "", now, src):
+            own_live_claim = False
+    if own_live_claim:
+        return True
+    if not is_available_for(entry, wid, now, src):
         return False
     if entry:
         try:
@@ -678,7 +706,11 @@ def read_section_file(path: str) -> str:
     """Return a runner-supplied section, normalized; '' when absent/unusable.
 
     The runner already wrote ``KEYS:``/``##`` blocks, so the text is passed
-    through verbatim (only secret-looking lines are dropped).
+    through verbatim (only secret-looking lines are dropped).  A section that
+    carries entries but no ``KEYS:`` header gets one derived from its
+    ``(key=<hex>)`` markers: the loop reads the keys from line 1 alone, so
+    without it the run's work was committed with no key -- the claim was never
+    stamped and the same row came round again (答完即丢 空转).
     """
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
@@ -691,12 +723,25 @@ def read_section_file(path: str) -> str:
     text = "\n".join(kept).rstrip("\n") + "\n"
     if "\n## " not in "\n" + text:
         return ""
+    if not text.startswith("KEYS:"):
+        keys: list[str] = []
+        for found in re.findall(r"key=([0-9a-f]{8,64})", text):
+            if found not in keys:
+                keys.append(found)
+        text = f"KEYS:{','.join(keys)}\n" + text
     return text
 
 
 def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None) -> int:
     if source:
         text = read_section_file(source)
+        # Stamp the dispatch exactly like the select() path: without it a
+        # section-file claim carried no ts_worked, so ``is_workable``'s
+        # own-un-worked rescue could never fire and the row was hidden from
+        # its owner for DISPATCH_HOLD_SEC while its section was still open.
+        keys = [k for k in text.split("\n", 1)[0][len("KEYS:"):].split(",") if k]
+        if keys:
+            mark_dispatched(wid, keys, int(time.time()))
     else:
         now = time.time()
         picked = select(wid, now)
@@ -849,6 +894,73 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
             return 0
         write_consumed(entries)
     log(f"commit wid={wid} new={n_new} updated={n_upd} total={len(entries)}")
+    return 0
+
+
+def cmd_export(path: str, limit: int = 24) -> int:
+    """The unspent insight queue, best first -- what a worker should see.
+
+    The dsh loop used to print the first 3 rows of ``rpm-insights.json``, which
+    is the *in-memory* aggregate: it holds rows this consumer has already
+    worked (``ts_consumed``/``cycles``) and rows whose key was committed as a
+    claim, and it rotates independently of ``advisories.jsonl``.  The worker
+    therefore re-read the same three finished answers every run while the
+    claimable queue sat elsewhere -- a workflow break at the last hop
+    (答完即丢).  This lists exactly ``select()``'s deliverable rows, minus
+    this worker's own fresh claim (it is already in its work section).
+    """
+    wid = (os.environ.get("RPM_EXPORT_WID") or "").strip()
+    now = time.time()
+    try:
+        items = load_advisories(now) + load_insights(now)
+        consumed = load_consumed()
+    except Exception as exc:  # noqa: BLE001 - export is best-effort context
+        log(f"export failed: {exc}")
+        return 1
+    lines: list[str] = []
+    for item in items:
+        entry = consumed.get(item["key"])
+        # ``is_workable`` lets a worker re-claim its OWN un-worked row (it is
+        # its live claim, already in the work section).  Listing it here as
+        # well would print the same answer twice in one prompt, so drop it.
+        if wid and entry and int(entry.get("ts_consumed") or 0) <= 0 \
+                and int(entry.get("rejects") or 0) <= 0 \
+                and str(entry.get("wid") or "") == wid:
+            continue
+        if not is_workable(item, entry, now, wid):
+            continue
+        text = cap_text(item["text"], 200)
+        lines.append(f"- [{item['tag']}] {text}")
+        if len(lines) >= max(1, int(limit)):
+            break
+    board: list[str] = []
+    try:
+        with open(TASKBOARD_PATH, encoding="utf-8", errors="replace") as fh:
+            rows = (json.load(fh) or {}).get("pending") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            title = " ".join(str(row.get("title") or "").split())[:140]
+            if title:
+                board.append(f"- [{row.get('tag', 'rpm')}] {title}")
+            if len(board) >= 3:
+                break
+    except (OSError, ValueError, AttributeError):
+        pass
+    out = ""
+    if lines:
+        out += "\n\n【CodeFlow 待办答案（未消费，按命中排序；低可信，先核实）】\n" + "\n".join(lines)
+    if board:
+        out += "\n\n【工作流待办（taskboard，优先挑 1 条落地）】\n" + "\n".join(board)
+    if path == "-":
+        sys.stdout.write(out)
+        return 0
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(out)
+    except OSError as exc:
+        log(f"cannot write export: {exc}")
+        return 1
     return 0
 
 
@@ -1013,6 +1125,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="append answers from --texts-file to the insight store as claimable rows",
     )
+    ap.add_argument(
+        "--export",
+        metavar="PATH",
+        help="write the still-unconsumed insights (and taskboard rows) a dsh "
+        "worker should see, best first; PATH '-' prints to stdout",
+    )
+    ap.add_argument("--export-limit", type=int, default=24, help="max rows for --export")
     ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
     ap.add_argument("--texts-file", help="one answer per line for --add-entries")
     ap.add_argument(
@@ -1024,6 +1143,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.status:
         return cmd_status()
+
+    if args.export:
+        return cmd_export(args.export, args.export_limit)
 
     wid = (args.wid or "").strip()
     if args.add_entries:
