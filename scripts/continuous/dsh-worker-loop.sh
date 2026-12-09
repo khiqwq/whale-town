@@ -105,6 +105,18 @@ if ! flock -n 9; then
   echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
   exit 0
 fi
+# flock(2) locks the *open file description*, so a loop spawned from inside a
+# dsh run inherits fd 9 and "acquires" the same lock -- the supervisor then sees
+# two live loops for one WID (one of them making paid requests).  Probe the lock
+# through a second, independent description: it can only succeed when no other
+# process holds it.  (dsh children are also spawned with 9>&-.)
+exec 10>>"$RUNTIME/workers/dsh-worker-${WID}.lock"
+if ! flock -n 10; then
+  exec 10>&-
+  echo "$(date -Is) worker $WID lock inherited from a parent process; exit" >>"$LOG"
+  exit 0
+fi
+exec 10>&-
 
 HEARTBEAT="$RUNTIME/workers/dsh-worker-${WID}.beat"
 CURRENT_RUN="$RUNTIME/workers/dsh-worker-${WID}.run"
