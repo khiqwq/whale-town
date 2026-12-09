@@ -1,11 +1,34 @@
 #!/usr/bin/env python3
-import json, os, re, time, pathlib
+import json, os, re, sys, time, pathlib
 from datetime import datetime, timedelta, timezone
 
-ROOT = pathlib.Path(os.environ.get('WHALE_ROOT') or '/workspace/whale-town')
-R = pathlib.Path(os.environ.get('RUNTIME') or (ROOT / '.runtime'))
+R = pathlib.Path('/workspace/whale-town/.runtime')
 W = R / 'workers'
 JST = timezone(timedelta(hours=9))
+
+
+def warn(msg):
+    """A corrupt state file must be visible, not silently reported as zero."""
+    print(f'write-status: WARN {msg}', file=sys.stderr)
+
+
+def load_json(path, default):
+    """Parse a state file; only 'absent' and 'corrupt' fall back to default.
+
+    Permission/IO errors are re-raised (a status report built from an unreadable
+    file would claim 0 instead of failing loudly), and a corrupt file is
+    reported on stderr before falling back.
+    """
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return default
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        warn(f'{path.name} is not valid JSON ({exc}); using default')
+        return default
+    return data if isinstance(data, dict) else default
 
 
 def read_pid(p):
@@ -24,7 +47,9 @@ def pid_alive(pid):
     except ProcessLookupError:
         return False
     except PermissionError:
-        return pathlib.Path(f'/proc/{int(pid)}').exists()
+        # kill(pid, 0) raised EPERM only because the process exists but is owned
+        # by another user, so it is alive regardless of /proc visibility.
+        return True
     except Exception:
         return False
 
@@ -79,13 +104,23 @@ def as_count(value):
 
 def insights_unique():
     p = R / 'rpm-insights.json'
+    # Same contract as load_json(): absent = 0 (normal), corrupt = 0 + warning,
+    # unreadable = fail loudly instead of reporting "0 unique insights".
     try:
-        data = json.loads(p.read_text())
-    except Exception:
+        text = p.read_text()
+    except FileNotFoundError:
+        return 0
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        warn(f'{p.name} is not valid JSON ({exc}); reporting 0 insights')
         return 0
     items = data.get('top') if isinstance(data, dict) else data
     if not isinstance(items, list):
-        return 0
+        # No usable `top` list: fall back to the writer's own counter (written
+        # by rpm-hammer write_insights) instead of reporting 0 unique insights.
+        u = data.get('unique') if isinstance(data, dict) else None
+        return u if isinstance(u, int) and not isinstance(u, bool) else 0
     seen = set()
     for item in items:
         if isinstance(item, dict):
@@ -100,7 +135,9 @@ def insights_unique():
                 seen.add(norm)
     if not seen and isinstance(data, dict):
         u = data.get('unique')
-        if isinstance(u, int):
+        # bool is an int subclass: "unique": true must not report 1 insight
+        # (same guard as the branch above).
+        if isinstance(u, int) and not isinstance(u, bool):
             return u
     return len(seen)
 
@@ -151,16 +188,10 @@ if W.exists():
             if pid_matches(pid, 'git-sync-loop.sh'):
                 gitp = pid
 
-rpm_stats = {}
+rpm_stats = load_json(R / 'rpm-stats.json', {})
 rpm = None
 rpm_usable = 0
 rpm_waste_share = 0.0
-try:
-    rpm_stats = json.loads((R / 'rpm-stats.json').read_text())
-    if not isinstance(rpm_stats, dict):
-        rpm_stats = {}
-except Exception:
-    rpm_stats = {}
 
 try:
     rpm = rpm_stats.get('approx_rpm')
@@ -205,25 +236,8 @@ if err is not None and ok is not None and ok + err > 0:
     waste = max(waste, err / (ok + err))
 rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
 
-def advisories_on_disk():
-    """Count usable answers in the hammer's durable work queue."""
-    path = pathlib.Path(os.environ.get('RPM_ADVISORIES_PATH')
-                        or (ROOT / 'state' / 'rpm' / 'advisories.jsonl'))
-    try:
-        with path.open('rb') as fh:
-            return sum(1 for line in fh if line.strip())
-    except Exception:
-        return None
-
-
-advisories = first_num(rpm_stats, ('advisories', 'advisories_unique'))
-if not advisories:
-    # 'advisories_written' is in-memory (resets on restart), so only trust it
-    # above the on-disk count, which survives restarts.
-    written = first_num(rpm_stats, ('advisories_written',), 0)
-    on_disk = advisories_on_disk() or 0
-    advisories = max(written or 0, on_disk)
-rpm_insights_unique = int(advisories) if advisories else insights_unique()
+advisories = first_num(rpm_stats, ('advisories_unique', 'advisories_written'))
+rpm_insights_unique = int(advisories) if advisories is not None else insights_unique()
 
 target_rpm = first_num(rpm_stats, ('target_rpm',), 5000.0)
 
@@ -241,7 +255,7 @@ reasoning_tokens = first_num(rpm_stats, ('reasoning_tokens',), 0)
 
 def responses_rows():
     """Newest persisted CodeFlow answers (state/rpm/responses.jsonl)."""
-    path = pathlib.Path(os.environ.get('RPM_RESPONSES_PATH') or (ROOT / 'state' / 'rpm' / 'responses.jsonl'))
+    path = pathlib.Path('/workspace/whale-town/state/rpm/responses.jsonl')
     try:
         size = path.stat().st_size
         with path.open('rb') as fh:
@@ -267,14 +281,8 @@ resp_rows, resp_bytes = responses_rows()
 section_dir = W / 'sections'
 section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else 0
 task_files = list(W.glob('dsh-worker-*.task'))
-try:
-    board = json.loads((R / 'taskboard.json').read_text())
-    # The consumer closes board rows by rewriting the board *without*
-    # `pending` (closed rows land in `done`), so a pending-only count always
-    # read 0 and hid the real backlog.
-    board_pending = (len(board.get('pending') or []) if isinstance(board, dict) else 0)
-except Exception:
-    board_pending = 0
+board = load_json(R / 'taskboard.json', {})
+board_pending = len(board.get('pending') or [])
 task_age = min(
     (file_age(p) for p in task_files if file_age(p) is not None), default=None)
 
@@ -283,15 +291,10 @@ day = int(now_dt.strftime('%Y%m%d'))
 phase = 'stopped_deadline' if day >= 20261214 else 'running'
 local = now_dt.isoformat(timespec='seconds')
 
-# Only real credential files; `*.secrets.json` / backups were counted as
-# "loaded" credentials (dashboard showed 2-loaded with a single key).
-cred_count = len([
-    p for p in (ROOT / 'credentials').glob('*.json')
-    if 'secret' not in p.name.lower() and not p.name.endswith('.bak')
-])
+cred_count = len(list(pathlib.Path('/workspace/whale-town/credentials').glob('*.json')))
 mode_cfg = 'live'
 try:
-    mode_cfg = json.loads((ROOT / 'mingyue.json').read_text()).get('mode', 'live')
+    mode_cfg = json.loads(pathlib.Path('/workspace/whale-town/mingyue.json').read_text()).get('mode', 'live')
 except Exception:
     pass
 mode = f"{mode_cfg}+dsh+rpm"
@@ -353,11 +356,6 @@ out = {
     'credentials': creds,
 }
 
-# A fresh runtime (first start, relocated WHALE_ROOT) must not crash status.
-try:
-    R.mkdir(parents=True, exist_ok=True)
-except OSError:
-    pass
 tmp = R / f'.status.json.tmp.{os.getpid()}'
 try:
     tmp.write_text(json.dumps(out, ensure_ascii=False) + '\n')

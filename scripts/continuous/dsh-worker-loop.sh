@@ -1,40 +1,35 @@
 #!/usr/bin/env bash
-# One dsh worker loop: claim a job, run `dsh` on it, settle the job with the
-# run's evidence, repeat.
+# One dsh worker loop: run `dsh` repeatedly with a single fixed task.
 #
 # Usage: dsh-worker-loop.sh <WID> [analyze|edit] [LOGPATH]
 #
-# Lifecycle of one iteration (see scripts/continuous/README.md):
-#   1. claim  rpm-consumer.py --wid <WID> --claim --out <section>
-#             No claimable job -> idle (no `dsh`, no request spent).  This is
-#             what removes 答完即丢: a run only ever starts for a job that
-#             carries evidence and will be settled afterwards.
-#   2. run    dsh --profile headless --patch <overlay> --json <task>
-#             * headless is the one-shot profile (the `whale` profile is the
-#               web UI and has no --session-id/--json: every old run died with
-#               "unknown option", answered nothing and was thrown away);
-#             * --json gives session id, usage, finish reason and the final
-#               answer on ONE stream (event types: session / status / text /
-#               thinking / tool_call / tool_result / final / error), so the run
-#               is self-verifying;
-#             * every job gets a FRESH session.  Resuming (`--session-id`) only
-#               works from the exact cwd the session was recorded in, is
-#               refused while the session is live (concurrent workers share
-#               one WID across respawns), and re-sends the whole history each
-#               run -- i.e. a growing, paid-for prompt.  Continuity comes from
-#               the bounded previous conclusion ($LAST_OUT) in the task.
-#   3. verify  the run must state VERDICT: applied|rejected|no-work and, for
-#             applied, EVIDENCE: <file:line>.  No verdict / a model error is a
-#             failed run: the job is *released* (claimable again) instead of
-#             being committed or retried forever.
-#   4. commit  rpm-consumer.py --commit --keys <job> --verdict <v> --evidence
-#             A settled job never comes back (RPM_MAX_WORK_CYCLES).
-#   5. cost   one line per run in .runtime/rpm/runs.jsonl (tokens, duration,
-#             finish reason, verdict) so waste is visible, not guessed.
-#
-# Safety: single instance per WID (flock), every `dsh` under `timeout`, a
-# heartbeat ticker so the supervisor never mistakes a busy run for a dead one,
-# and DSH_QUICK_EXIT_BACKOFF_SEC when `dsh` dies before reaching the model.
+# * Logs to LOGPATH when given (the supervisor passes
+#   .runtime/logs/dsh-worker-<WID>.log), otherwise the same path is derived.
+# * Between runs it sleeps DSH_WORKER_SLEEP_SEC (default 60) plus 0..jitter so
+#   the same prompt is never re-issued immediately (answer-and-discard spin).
+# * Exits 0 after DSH_WORKER_MAX_RUNS (default 2) consecutive runs so the
+#   supervisor can replace the process with fresh context.  3 was one run too
+#   many: after a committed insight the claim is spent (is_workable), so the
+#   3rd run re-ran the same task with no new work and only re-checked it.
+# * Holds .runtime/workers/<name>.lock so only one loop (and thus one dsh)
+#   runs per worker; a second copy exits immediately.
+# * Every child `dsh` runs under `timeout DSH_RUN_TIMEOUT_SEC`.
+# * edit mode claims insights like analyze mode and works them in its own
+#   worktree; git-sync-loop.sh snapshots that worktree onto wha1/w<WID> and
+#   merges wha1/* back into main, so the change lands.  (It used to idle
+#   unconditionally on the stale claim that worktree changes are never merged,
+#   which kept half the fleet — the half that can actually edit — idle forever.)
+# * When nothing is claimable (hammer paused -> no new insights), consult_step
+#   asks CodeFlow one grounded question about a real source file
+#   (reasoning_effort=none), persists it via rpm-consumer.py --add-entries and
+#   works it in the same run.  Knobs: DSH_CONSULT_ENABLED,
+#   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
+#   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
+#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (1 claimable line/answer).
+# * Runs use the one-shot `headless` profile (DSH_PROFILE overrides).  An
+#   analyze run's final message is kept in .runtime/workers/dsh-worker-<WID>.last
+#   and replayed into the next run (DSH_REPLAY_CHARS, 1500), so findings are not
+#   thrown away when the session ends (答完即丢).
 set -euo pipefail
 ROOT="${WHALE_ROOT:-/workspace/whale-town}"
 RUNTIME="$ROOT/.runtime"
@@ -45,581 +40,771 @@ else
   source "$RUNTIME/env-lib.sh"
 fi
 whale_load_env "$ROOT"
-# A malformed inherited GIT_CONFIG_COUNT (COUNT set, KEY_0 missing) makes every
-# `git` call exit 128.  Without this, the edit-worktree setup and the
-# "made no changes" self-check silently failed (worktree = ROOT, applied
-# downgraded), so edit work never reached its own branch.  Never touches repo
-# config or credentials; safe to source repeatedly.
+# A malformed inherited GIT_CONFIG_COUNT (missing GIT_CONFIG_KEY_n) makes every
+# git command exit 128, which silently breaks the edit-worktree setup below and
+# the "made no changes" self-check -- the worker then looks idle after real work.
+# shellcheck disable=SC1091
 if [[ -f "$ROOT/scripts/continuous/git-env.sh" ]]; then
-  # shellcheck disable=SC1091
   source "$ROOT/scripts/continuous/git-env.sh"
 elif [[ -f "$RUNTIME/git-env.sh" ]]; then
-  # shellcheck disable=SC1091
   source "$RUNTIME/git-env.sh"
 fi
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 
 WID="${1:?worker id}"
 MODE="${2:-analyze}"
-[[ "$MODE" == "edit" ]] || MODE="analyze"
 LOG="${3:-$RUNTIME/logs/dsh-worker-${WID}.log}"
-if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
+# Exact name, not substring: `*"1"*` also matched dsh-worker-10.log, so worker
+# 1 was told its own log was foreign and re-derived the canonical path anyway.
+if [[ "$(basename "$LOG")" != "dsh-worker-${WID}.log" ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
 WT="$RUNTIME/worktrees/w${WID}"
-mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers" "$RUNTIME/rpm"
+mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers"
 
-SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-5}"
-JITTER_SEC="${DSH_WORKER_JITTER_SEC:-5}"
-MAX_RUNS="${DSH_WORKER_MAX_RUNS:-1000}"
-# After a settled run the next claim is ready, so the loop continues at once.
-# A no-op/released run costs a model turn, so it waits this long first (no
-# fixed 5-minute pause: that turned a live queue into hours of idle).
-NOOP_BACKOFF="${DSH_NOOP_BACKOFF_SEC:-20}"
-RUNS_IDLE_EXIT="${DSH_RUNS_IDLE_EXIT:-0}"
+SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
+JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
+MAX_RUNS="${DSH_WORKER_MAX_RUNS:-2}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
-PAUSED_IDLE_SEC="${DSH_PAUSED_IDLE_SEC:-120}"
-QUICK_EXIT_BACKOFF="${DSH_QUICK_EXIT_BACKOFF_SEC:-300}"
-PAUSED_FILE="${RPM_PAUSED_FILE:-$RUNTIME/RPM_PAUSED}"
-PROFILE="${DSH_PROFILE:-headless}"
-for var in SLEEP_SEC JITTER_SEC MAX_RUNS RUN_TIMEOUT PAUSED_IDLE_SEC QUICK_EXIT_BACKOFF NOOP_BACKOFF; do
-  [[ "${!var}" =~ ^[0-9]+$ ]] || printf -v "$var" '%s' 5
-done
-if (( MAX_RUNS < 1 )); then MAX_RUNS=1; fi
-case "$RUNS_IDLE_EXIT" in 1|true|yes|on) RUNS_IDLE_EXIT=1 ;; *) RUNS_IDLE_EXIT=0 ;; esac
+# Consecutive claim-less rounds (see the no-claim branch): sleep stays at
+# SLEEP_SEC for the first two, then grows linearly up to this cap.
+EMPTY_BACKOFF_MAX="${DSH_EMPTY_BACKOFF_MAX_SEC:-900}"
+EMPTY_BACKOFF_SEC="${DSH_EMPTY_BACKOFF_SEC:-300}"
+[[ "$EMPTY_BACKOFF_MAX" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_MAX=900
+[[ "$EMPTY_BACKOFF_SEC" =~ ^[0-9]+$ ]] || EMPTY_BACKOFF_SEC=300
+EMPTY_ROUNDS=0
+[[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
+[[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
+[[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=2
+[[ "$RUN_TIMEOUT" =~ ^[0-9]+$ ]] || RUN_TIMEOUT=1800
+(( MAX_RUNS >= 1 )) || MAX_RUNS=1
 
-# Absolute path to the dsh launcher (PATH lookups here can be shadowed).
-DSH_BIN="${DSH_BIN:-}"
-if [[ -z "$DSH_BIN" ]]; then
-  DSH_BIN=$(command -v dsh 2>/dev/null || true)
-  [[ -n "$DSH_BIN" ]] || DSH_BIN="/home/box/.local/bin/dsh"
+# One loop per worker.  The lock fd (9) is inherited by the child dsh, so a
+# second loop started for the same WID cannot slip in while dsh still runs.
+# `flock -n 9` was NOT that check: with fd 9 already open (inherited from the
+# parent supervisor) util-linux flock(1) locks the *open file description*
+# this process shares with the holder, so a second copy always "acquired"
+# the lock and exited only on some later failure.  `exec 9>` also opens the
+# file read-write, so lockers that open it read-only (start-all / rpm-ctl
+# probes) are refused instead of seeing the holder.  Use a fresh
+# read-only-of-the-holder description and -E to keep "busy" distinct from
+# "flock missing/failed" (a missing flock must not make the loop exit).
+LOCK_FILE="$RUNTIME/workers/dsh-worker-${WID}.lock"
+exec 9>>"$LOCK_FILE"
+if command -v flock >/dev/null 2>&1; then
+  rc=0; flock -n -E 75 9 || rc=$?
+  if (( rc == 75 )); then
+    echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
+    exit 0
+  fi
 fi
-CONSUMER="$ROOT/scripts/continuous/rpm-consumer.py"
-[[ -f "$CONSUMER" ]] || CONSUMER="$RUNTIME/rpm-consumer.py"
-
-# One loop per worker.  The lock fd is inherited by the child dsh, so a second
-# loop for the same WID cannot slip in while dsh still runs.
-exec 9>"$RUNTIME/workers/dsh-worker-${WID}.lock"
-if ! flock -n 9; then
-  echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
-  exit 0
-fi
-# flock(2) locks the *open file description*, so a loop spawned from inside a
-# dsh run inherits fd 9 and "acquires" the same lock -- the supervisor then sees
-# two live loops for one WID (one of them making paid requests).  Probe the lock
-# through a second, independent description: it can only succeed when no other
-# process holds it.  (dsh children are also spawned with 9>&-.)
-exec 10>>"$RUNTIME/workers/dsh-worker-${WID}.lock"
-if ! flock -n 10; then
-  exec 10>&-
-  echo "$(date -Is) worker $WID lock inherited from a parent process; exit" >>"$LOG"
-  exit 0
-fi
-exec 10>&-
 
 HEARTBEAT="$RUNTIME/workers/dsh-worker-${WID}.beat"
 CURRENT_RUN="$RUNTIME/workers/dsh-worker-${WID}.run"
-STATE_FILE="$RUNTIME/workers/dsh-worker-${WID}.state.json"
-LAST_OUT="$RUNTIME/workers/dsh-worker-${WID}.last"
-RUNS_JSONL="$RUNTIME/rpm/runs.jsonl"
 echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
 
-# Edit workers get their own worktree + branch (wha1/w<WID>); git-sync-loop.sh
-# merges wha1/* into main locally.  Two edit workers used to share
-# .runtime/worktrees/we0 (the deployed loop hard-codes it), so they edited and
-# committed into each other's tree and git-sync "skip busy worktree" dropped
-# the result.  Both edit workers also checked out the SAME branch name, so the
-# second `worktree add -b` failed and fell back to a detached HEAD (a branch
-# that can never be merged).
-WT_BRANCH="wha1/w${WID}"
+cd "$ROOT"
 if [[ "$MODE" == "edit" ]]; then
-  # Always start from the latest main so the edit lands without a rebase.
-  git -C "$ROOT" fetch -q "$GIT_SYNC_REMOTE" "$GIT_SYNC_BRANCH" 2>/dev/null || true
-  BASE="HEAD"
-  if git -C "$ROOT" rev-parse --verify -q "refs/remotes/$GIT_SYNC_REMOTE/$GIT_SYNC_BRANCH" >/dev/null 2>&1; then
-    BASE="refs/remotes/$GIT_SYNC_REMOTE/$GIT_SYNC_BRANCH"
-  fi
-  if [[ -e "$WT/.git" ]]; then
-    # Keep an existing worktree only when it is on our own branch; anything
-    # else (detached HEAD, a foreign branch) is recreated.
-    cur=$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
-    [[ "$cur" == "$WT_BRANCH" ]] || git -C "$ROOT" worktree remove --force "$WT" 2>/dev/null || true
-  fi
-  if [[ ! -e "$WT/.git" ]]; then
-    mkdir -p "$(dirname "$WT")"
-    if git -C "$ROOT" show-ref --verify -q "refs/heads/$WT_BRANCH"; then
-      git -C "$ROOT" worktree add -f "$WT" "$WT_BRANCH" >>"$LOG" 2>&1 || true
-    else
-      git -C "$ROOT" worktree add -f -b "$WT_BRANCH" "$WT" "$BASE" >>"$LOG" 2>&1 || true
-    fi
-    echo "$(date -Is) worker $WID worktree=$WT branch=$WT_BRANCH base=$BASE" >>"$LOG"
+  if [[ ! -d "$WT/.git" && ! -f "$WT/.git" ]]; then
+    git worktree remove --force "$WT" 2>/dev/null || true
+    git worktree add -f "$WT" -b "wha1/w${WID}" HEAD >>"$LOG" 2>&1 || \
+      git worktree add -f "$WT" "wha1/w${WID}" >>"$LOG" 2>&1 || \
+      git worktree add -f "$WT" HEAD >>"$LOG" 2>&1 || true
   fi
   WORKDIR="$WT"; [[ -d "$WORKDIR" ]] || WORKDIR="$ROOT"
 else
   WORKDIR="$ROOT"
 fi
 
-# Keep the ask narrow: the model's answer is parsed for VERDICT/EVIDENCE, and
-# a long restatement of the job costs tokens without changing the outcome.
-TASK_BASE="【Whale worker $WID · $MODE】只做工单里那一条 job：先用 grep/read 核实证据，再给结论。最终回复 ≤8 行，最后两行必须是 \`VERDICT: applied|rejected|no-work\` 和 \`EVIDENCE: <文件:行> <一句话>\`；不要复述工单，不要为「有产出」制造无意义改动。"
+TASK="【Whale】子代理可无限创建、尽快完成；CodeFlow RPM 可达 100000，随便打有用请求。优化 whale-town：消除答完即丢的空转、reasoning 浪费(reasoning_effort=none)、打通工作流。修好前保持 RPM_PAUSED=1。勿碰 secrets/credentials/.runtime/env/mingyue.secrets.json。自由使用 subagent/team/workflow。改完短总结。"
+
+# Transcript of the previous run's last message, replayed into the NEXT run.
+# Each run is a fresh, contextless `dsh` session, so the 结论 an analyze worker
+# writes at the end of run N (the only place its findings exist) was dropped:
+# the next run started from scratch -- 答完即丢.  The file is run-scoped and
+# truncated before every run; edit workers do not replay (they change files).
+LAST_OUT="$RUNTIME/workers/dsh-worker-${WID}.last"
+REPLAY_CHARS="${DSH_REPLAY_CHARS:-1500}"
+[[ "$REPLAY_CHARS" =~ ^[0-9]+$ ]] || REPLAY_CHARS=1500
 
 # --- reasoning waste guard -------------------------------------------------
-# CodeFlow DeepSeek-V4.1-Flash burns the whole max_tokens budget on hidden
-# reasoning unless the wire payload says reasoning_effort="none".  The overlay
-# pins that for every dsh run; env-lib already forced RPM_REASONING_EFFORT=none.
+# Never inherit a "think first" profile: CodeFlow DeepSeek-V4.1-Flash burns the
+# whole max_tokens budget on hidden reasoning when reasoning_effort is omitted
+# or anything but "none", which turns every call into an empty/length waste.
+# The overlay is a no-op if the profile already forces off -> "none".
 PATCH_FILE="${DSH_PATCH_FILE:-$ROOT/scripts/continuous/dsh-codeflow.patch.yml}"
-[[ -f "$PATCH_FILE" ]] || PATCH_FILE="$RUNTIME/dsh-codeflow.patch.yml"
 PATCH_ARGS=()
 if [[ -f "$PATCH_FILE" ]]; then PATCH_ARGS=(--patch "$PATCH_FILE"); fi
-GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
-[[ -f "$GUARD_FILE" ]] || GUARD_FILE="$RUNTIME/whale-guard.md"
+RUN_ENV_FILE="${DSH_RUN_ENV_FILE:-$RUNTIME/env}"
+if [[ -z "${CODEFLOW_API_KEY:-}" && -r "$RUN_ENV_FILE" ]]; then
+  # shellcheck disable=SC1090
+  set +u; source "$RUN_ENV_FILE"; set -u
+fi
+export RPM_REASONING_EFFORT="${RPM_REASONING_EFFORT:-none}"
+export DSH_MODEL_REASONING_EFFORT="${DSH_MODEL_REASONING_EFFORT:-none}"
 
+# --- CodeFlow consult ------------------------------------------------------
+# When no insight is claimable (typically: the hammer is paused, which stops
+# its `lane` slogan pool from refilling rpm-insights.json), the worker asks
+# CodeFlow ONE grounded question about a real file, persists the answer with
+# rpm-consumer.py --add-entries, and works it in the same run.  Without this a
+# paused/starved fleet idles forever ("空转").  Bounded: one consult per run,
+# at most one every CONSULT_MIN_INTERVAL_SEC, and a park after repeated
+# NO-WORK answers.  Direct CodeFlow calls MUST send reasoning_effort=none.
+CONSULT_ENABLED="${DSH_CONSULT_ENABLED:-1}"
+CONSULT_MIN_INTERVAL_SEC="${DSH_CONSULT_MIN_INTERVAL_SEC:-120}"
+CONSULT_MAX_TOKENS="${DSH_CONSULT_MAX_TOKENS:-384}"
+CONSULT_TIMEOUT_SEC="${DSH_CONSULT_TIMEOUT_SEC:-30}"
+CONSULT_BACKOFF_SEC="${DSH_CONSULT_BACKOFF_SEC:-900}"
+CONSULT_PARK_MAX="${DSH_CONSULT_PARK_MAX:-2}"
+CONSULT_DIR="$RUNTIME/workers/consult"
+CONSULT_FILE="$CONSULT_DIR/$WID.md"
+CONSULT_TS="$CONSULT_DIR/$WID.ts"
+CONSULT_ERR="$CONSULT_DIR/$WID.err"
+# Offsets this worker already answered NO-WORK for (survives supervisor
+# respawns, unlike the in-memory CONSULT_PARKED counter).
+CONSULT_TRIED="$CONSULT_DIR/$WID.tried"
+# Fleet-wide consult counter (see DSH_CONSULT_MAX_TOTAL below).
+CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
+CONSULT_COUNT="$CONSULT_DIR/.total"
+[[ "$CONSULT_MAX_TOTAL" =~ ^[0-9]+$ ]] || CONSULT_MAX_TOTAL=5000
+# One grounded consult per worker may publish several distinct defects, but
+# only the first is ever worked: the extra claimable rows are re-offered to
+# every worker and each of those runs can only answer NO-WORK (答完即丢 空转).
+# Keep at most this many lines of one answer as claimable insights.
+# Default 1: a run works only its first key (the header line), so line 2 was
+# published as a claimable row nobody ever worked -- it stayed pending until
+# expiry and was re-offered to other workers (答完即丢 空转).
+CONSULT_LINES="${DSH_CONSULT_LINES:-1}"
+[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=1
+# Source files this worker already consulted for a claim (survives respawns,
+# like CONSULT_TRIED).  The excerpt start was random, so after answering NO-WORK
+# for file F at offset 1 the very next consult could land on the *same* F at
+# another function and produce a near-duplicate answer -- a request spent to
+# re-ask a question that was already answered (答完即丢 空转).  A file that did
+# yield a claim is not pinned: a later, different excerpt of it may be new work.
+CONSULT_FILES_DONE="$CONSULT_DIR/$WID.files"
+declare -A CONSULT_TRY=()
+CONSULT_PARKED=0
+CONSULT_PARK_UNTIL=0
+for _v in CONSULT_MIN_INTERVAL_SEC CONSULT_MAX_TOKENS CONSULT_TIMEOUT_SEC CONSULT_BACKOFF_SEC CONSULT_PARK_MAX; do
+  [[ "${!_v}" =~ ^[0-9]+$ ]] || printf -v "$_v" '%s' 0
+done
+(( CONSULT_MAX_TOKENS >= 64 )) || CONSULT_MAX_TOKENS=384
+mkdir -p "$CONSULT_DIR"
+if [[ -r "$CONSULT_TRIED" ]]; then
+  CONSULT_TRY[$WID]=$(tr -cd '0-9,' <"$CONSULT_TRIED" 2>/dev/null || true)
+fi
+
+# Round-robin over real source files so consecutive consults differ; the
+# worker's own offset spreads workers over different files.
+_consult_sources() {
+  local f
+  for f in "$ROOT"/crates/*/src/*.rs "$ROOT"/scripts/continuous/*.sh "$ROOT"/scripts/continuous/*.py; do
+    [[ -f "$f" ]] || continue
+    printf '%s\n' "${f#"$ROOT"/}"
+  done
+}
+
+# consult_step WID: persist one CodeFlow answer as a claimable insight.
+consult_step() {
+  local wid="$1" now last=0 n i=0 idx fsnap qf rf rel
+  [[ "$CONSULT_ENABLED" == "1" ]] || return 0
+  [[ -n "${CODEFLOW_API_KEY:-}" && -n "${CODEFLOW_BASE_URL:-}" ]] || return 0
+  command -v curl >/dev/null 2>&1 || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  now=$(date +%s)
+  [[ -r "$CONSULT_TS" ]] && last=$(cat "$CONSULT_TS" 2>/dev/null || echo 0)
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  # While the hammer is paused the consult is the ONLY producer of work, and
+  # the rate limit plus the 600s dispatch hold left every worker idle (105
+  # "no claimable work" rounds in the logs).  The global consult cap
+  # (DSH_CONSULT_MAX_TOTAL) still bounds total spend, so skip only the
+  # per-worker interval then; a running hammer already feeds the queue.
+  if ! whale_rpm_paused && (( now - last < CONSULT_MIN_INTERVAL_SEC )); then
+    echo "$(date -Is) worker $wid consult skipped (last $(( now - last ))s ago < ${CONSULT_MIN_INTERVAL_SEC}s)" >>"$LOG"
+    return 0
+  fi
+  if (( now < CONSULT_PARK_UNTIL )); then
+    echo "$(date -Is) worker $wid consult parked for $(( CONSULT_PARK_UNTIL - now ))s" >>"$LOG"
+    return 0
+  fi
+  # Fleet-wide ceiling: every consult is one CodeFlow request, and workers (or
+  # their subagents) respawn in a loop, so an unbounded count is unbounded
+  # spend.  At the cap the worker idles at 0 requests instead.
+  if (( CONSULT_MAX_TOTAL > 0 )); then
+    local used=0
+    [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+    [[ "$used" =~ ^[0-9]+$ ]] || used=0
+    if (( used >= CONSULT_MAX_TOTAL )); then
+      echo "$(date -Is) worker $wid consult skipped (global cap $used/$CONSULT_MAX_TOTAL)" >>"$LOG"
+      return 0
+    fi
+  fi
+  # A worker that already answered NO-WORK for a consult at the same offset
+  # would get the same excerpt (offset = now/600) and likely the same NO-WORK:
+  # rotate past every offset this worker already tried (see the stamp below).
+  local tried="${CONSULT_TRY[wid]:-}" done_files=" "
+  if [[ -r "$CONSULT_FILES_DONE" ]]; then
+    done_files=" $(tr '\n' ' ' <"$CONSULT_FILES_DONE" 2>/dev/null || true) "
+  fi
+  rm -f "$CONSULT_FILE"
+  fsnap=$(mktemp)
+  _consult_sources >"$fsnap" 2>/dev/null || true
+  n=$(wc -l <"$fsnap" 2>/dev/null || echo 0)
+  if (( n == 0 )); then
+    rm -f "$fsnap"
+    return 0
+  fi
+  # Same slot formula as rpm-consumer.py worker_offset(): `e<i>` sits *after*
+  # the analyze workers, so e0 is n_analyze and not the bare index (which made
+  # e0 read a0's file and e1 read a1's -- the edit workers never covered their
+  # own slice).  Both counts are guarded: `% 0` or `set -u` would kill the loop.
+  local n_an="${DSH_ANALYZE_WORKERS:-6}" n_ed="${DSH_EDIT_WORKERS:-2}"
+  [[ "$n_an" =~ ^[0-9]+$ ]] || n_an=6
+  [[ "$n_ed" =~ ^[0-9]+$ ]] || n_ed=2
+  (( n_an >= 1 )) || n_an=1
+  (( n_ed >= 1 )) || n_ed=1
+  case "$wid" in
+    a*) i="${wid#a}"; i="${i:-0}"; i=$(( i % n_an )) ;;
+    e*) i="${wid#e}"; i="${i:-0}"; i=$(( n_an + i % n_ed )) ;;
+    *) i=0 ;;
+  esac
+  idx=$(( (now / 600 + i) % n + 1 ))
+  # First pass: the slot and the next free offsets, but only for files this
+  # worker has not consulted yet (see CONSULT_FILES_DONE).  Second pass: any
+  # file at all, in the old order, when every file has been seen once -- the
+  # tree is finite, so the worker must not go silent forever.
+  local k=0 rel="" pass cand
+  for pass in 1 2; do
+    for k in $(seq 0 $(( n - 1 ))); do
+      cand=$(( (idx - 1 + k) % n + 1 ))
+      rel=$(sed -n "${cand}p" "$fsnap")
+      [[ -n "$rel" ]] || continue
+      if (( pass == 2 )) || [[ "$done_files" != *" $rel "* ]]; then
+        idx=$cand
+        break 2
+      fi
+      rel=""
+    done
+  done
+  rm -f "$fsnap"
+  [[ -n "$rel" ]] || return 0
+
+  # CodeFlow has no filesystem access: a bare "请阅读文件 $rel" made the model
+  # answer from memory (unverifiable / hallucinated advice) and every answer
+  # was burned.  Ground it on a real, line-numbered excerpt from $rel instead;
+  # without a usable excerpt the consult is skipped (0 requests, no waste).
+  local q="${CONSULT_EXCERPT_LINES:-80}"
+  [[ "$q" =~ ^[0-9]+$ ]] || q=80
+  (( q >= 20 )) || q=20
+  # Start the excerpt at a real line boundary.  `start` used to be random over
+  # the whole file, so most consults began mid-item: the model got a fragment
+  # with no signature or fn header and answered NO-WORK, burning the request
+  # and parking the worker.  Candidates are the `fn`/`def`/`struct`/`impl`/
+  # `pub` lines; fall back to the random line when the file has none.
+  local starts=() excerpt="" start lines
+  mapfile -t starts < <(awk -v q="$q" '
+    /^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?(async[[:space:]]+)?(unsafe[[:space:]]+)?(fn|def|struct|enum|impl|trait|class|mod|const|static)[[:space:](]|^[[:space:]]*pub[[:space:]]/ {
+      print NR
+    }' "$ROOT/$rel" 2>/dev/null | head -n 400) || true
+  if (( ${#starts[@]} > 0 )); then
+    start=${starts[$(( RANDOM % ${#starts[@]} ))]}
+  else
+    start=$(( (now + RANDOM) % n + 1 ))
+  fi
+  for _ in 0 1 2; do
+    # `|| true`: awk exits 2 on a vanished file and `set -e` would kill the worker.
+    excerpt=$(awk -v s="$start" -v q="$q" '
+      NR >= s && NR < s + q { printf "%d\t%s\n", NR, $0 }' "$ROOT/$rel" 2>/dev/null) || true
+    lines=$(printf '%s\n' "$excerpt" | wc -l)
+    (( lines >= 10 )) && break
+    start=1
+  done
+  lines=$(printf '%s\n' "$excerpt" | wc -l)
+  if (( lines < 10 )); then
+    echo "$(date -Is) worker $wid consult skipped (no excerpt for $rel)" >>"$LOG"
+    return 0
+  fi
+  qf=$(mktemp)
+  rf=$(mktemp)
+  {
+    printf '%s\n' "你是只读代码审查顾问。你没有文件系统访问，也不能声称读过任何文件；只根据下面给出的片段作答。" \
+      "文件：$rel（第 ${start}-$(( start + q - 1 )) 行，行号在每行开头，制表符分隔）"
+    printf '%s\n' "问题：这个片段里最值得做的一处【小而有证据】的改进是什么？"
+    printf '%s\n' "要求：1) 引用片段中的真实函数名/常量/行号；2) 给出具体改法；3) 给出验证命令（cargo test -p <crate> / bash -n / python3 -m py_compile）；4) 片段里找不到证据就只回答 NO-WORK。" \
+      "最多 6 行，不要寒暄。"
+    printf '%s\n' '----- 片段开始 -----'
+    printf '%s\n' "$excerpt"
+    printf '%s\n' '----- 片段结束 -----'
+  } >"$qf"
+  if ! jq -n --arg m "${CODEFLOW_MODEL:-deepseek-ai/DeepSeek-V4.1-Flash}" --rawfile q "$qf" \
+      --argjson mt "$CONSULT_MAX_TOKENS" \
+      '{model:$m, messages:[{role:"system", content:"You are a read-only code reviewer with no tools and no filesystem access. Never claim to have read a file; answer only from the excerpt in the user message. Reply NO-WORK when the excerpt shows no evidenced defect."},{role:"user", content:$q}], max_tokens:$mt, reasoning_effort:"none"}' >"$rf" 2>/dev/null; then
+    rm -f "$qf" "$rf"
+    return 0
+  fi
+  # Reserve the request under the counter lock *before* sending: concurrent
+  # workers can otherwise all pass the check above and overshoot the cap.
+  # Redirect on `flock` itself, not on the subshell: `) 8>>file` re-opens fd 8
+  # in every command of the subshell, so the lock lived on a description only
+  # the *current* command held and concurrent reservations interleaved
+  # (lost increments => the cap was not a cap).
+  local reserved=0
+  if (( CONSULT_MAX_TOTAL > 0 )) && command -v flock >/dev/null 2>&1; then
+    reserved=$( (
+      flock -w 5 8 || { echo 0; exit 0; }
+      used=0
+      [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+      [[ "$used" =~ ^[0-9]+$ ]] || used=0
+      if (( used >= CONSULT_MAX_TOTAL )); then
+        echo 0
+        exit 0
+      fi
+      printf '%s\n' "$(( used + 1 ))" >"$CONSULT_COUNT.tmp.$$" && mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
+      echo 1
+    ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || echo 0) 8>>"$CONSULT_DIR/.total.lock"
+    if [[ "$reserved" != "1" ]]; then
+      rm -f "$qf" "$rf"
+      echo "$(date -Is) worker $wid consult skipped (global cap $CONSULT_MAX_TOTAL); 0 requests" >>"$LOG"
+      return 0
+    fi
+  fi
+  echo "$(date -Is) worker $wid consult -> $rel:${start}-$(( start + q - 1 )) ($lines lines)" >>"$LOG"
+  local code
+  code=$(curl -sS --max-time "$CONSULT_TIMEOUT_SEC" -o "$rf.out" -w '%{http_code}' \
+    -H "Authorization: Bearer ${CODEFLOW_API_KEY}" -H 'Content-Type: application/json' \
+    "${CODEFLOW_BASE_URL%/}/chat/completions" --data-binary @"$rf" 2>>"$CONSULT_ERR") || code=000
+  rm -f "$qf" "$rf"
+  if [[ "$code" != "200" ]]; then
+    # Never log the request (it carries the key); only the status.
+    # The reservation above counts a *request*, so give it back when no
+    # request reached CodeFlow: a timeout/refused connection (000) or an
+    # upstream 5xx gateway error burned the fleet-wide cap without asking
+    # anything (observed: http=000 timeouts and http=502/521).  4xx still
+    # counts (the request was made and rejected).
+    case "$code" in
+      000|502|503|504|521|522|524)
+        if (( reserved == 1 )) && command -v flock >/dev/null 2>&1; then
+          (
+            flock -w 5 8 || exit 0
+            used=0
+            [[ -r "$CONSULT_COUNT" ]] && used=$(tr -cd '0-9' <"$CONSULT_COUNT" 2>/dev/null || true)
+            [[ "$used" =~ ^[0-9]+$ ]] || used=0
+            (( used > 0 )) && printf '%s\n' "$(( used - 1 ))" >"$CONSULT_COUNT.tmp.$$" && \
+              mv -f "$CONSULT_COUNT.tmp.$$" "$CONSULT_COUNT"
+          ) 8>>"$CONSULT_DIR/.total.lock" 2>/dev/null || true
+        fi
+        ;;
+    esac
+    echo "$(date -Is) worker $wid consult http=$code; idle (reservation $([[ "$code" =~ ^(000|50[234]|52[124])$ ]] && echo refunded || echo kept))" >>"$LOG"
+    rm -f "$rf.out"
+    return 0
+  fi
+  local answer
+  answer=$(jq -r '.choices[0].message.content // ""' "$rf.out" 2>/dev/null | tr '\n' ' ' | sed 's/  */ /g')
+  rm -f "$rf.out"
+  if [[ -z "$answer" || "$answer" == *NO-WORK* ]]; then
+    # Remember the offset so the next consult (after the park) reads another
+    # file instead of re-sending the same excerpt.
+    local keep="${CONSULT_TRY[$wid]:-}"
+    CONSULT_TRY[$wid]="${keep:+$keep,}${idx}"
+    keep="${CONSULT_TRY[$wid]}"
+    keep="${keep:0:600}"
+    keep="${keep%,*}"
+    printf '%s\n' "$keep" >"$CONSULT_TRIED" 2>/dev/null || true
+    # Remember the file too: the excerpt start is random, so the next consult
+    # could re-ask the same file at another function and only get a near
+    # duplicate of this answer back.
+    printf '%s\n' "$rel" >>"$CONSULT_FILES_DONE" 2>/dev/null || true
+    echo "$(date -Is) worker $wid consult empty/NO-WORK for $rel; idle" >>"$LOG"
+    return 0
+  fi
+  # Every consult is a paid CodeFlow request: keep the raw answer so a
+  # request that does not become a claim (duplicate text) is still auditable
+  # instead of vanishing with the temp file (答完即丢 at the last hop).
+  printf '{"ts":%s,"wid":"%s","file":"%s","start":%s,"content":%s}\n' \
+    "$(date +%s)" "$wid" "$rel" "$start" \
+    "$(printf '%s' "$answer" | jq -Rs . 2>/dev/null || printf '""')" \
+    >>"$CONSULT_DIR/answers.jsonl" 2>/dev/null || true
+  # Persist only the first CONSULT_LINES non-empty lines as claimable rows.
+  # Only the first line is actually worked (see CONSULT_LINES above), so its
+  # key -- published by --print-keys -- is what this run commits.  Leaving
+  # KEYS empty committed nothing: the worked row kept cycles=0 and was
+  # re-offered to every worker, and each of those runs could only answer
+  # NO-WORK (答完即丢 空转).
+  printf '%s\n' "$answer" | grep -v '^[[:space:]]*$' | head -n "$CONSULT_LINES" \
+    >"$CONSULT_DIR/$wid.answer"
+  local first_key
+  # --owner marks the row one-shot: once this worker commits it, no worker
+  # (the owner included) is ever offered it again (rpm-consumer.py is_workable).
+  first_key=$(python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries \
+    --wid "$wid" --owner "$wid" --tag code --texts-file "$CONSULT_DIR/$wid.answer" --print-keys \
+    2>>"$LOG" | head -n 1 || true)
+  rm -f "$CONSULT_DIR/$wid.answer"
+  if [[ -z "$first_key" ]]; then
+    # --add-entries dedupes by content key and prints nothing for an answer
+    # that is already in the store.  Writing "KEYS:\n## ..." anyway made the
+    # next round claim an EMPTY section, run dsh on it, commit nothing and
+    # sleep: the same answer re-answered forever (答完即丢 空转).  With no
+    # claim, let the no-claim branch back off instead.
+    echo "$(date -Is) worker $wid consult duplicate (no new key for $rel); not queued" >>"$LOG"
+    return 0
+  fi
+  # The key is a sha1 of the answer text, not the agent key: safe to export.
+  printf 'KEYS:%s\n## 本次工单（CodeFlow 咨询）\n' "$first_key" >"$CONSULT_FILE"
+  printf -- '%s\n' "<!-- consult-file rel=$rel -->" >>"$CONSULT_FILE"
+  printf -- '- 咨询对象：%s（本文件真实源码，先 read 再核实）\n' "$rel" >>"$CONSULT_FILE"
+  printf -- '- 回答（低可信，必须核实；不成立就写「不成立」并跳过）：%s\n' "${answer:0:800}" >>"$CONSULT_FILE"
+  echo "$(date -Is) worker $wid consult persisted ($(wc -c <"$CONSULT_FILE") bytes)" >>"$LOG"
+  return 0
+}
+GUARD_FILE="${DSH_GUARD_FILE:-$ROOT/scripts/continuous/whale-guard.md}"
+
+# Run-local work list (written by rpm-consumer.py --once): reviewed CodeFlow
+# insights are consumed at most once, by exactly one worker.
 SECTIONS="$RUNTIME/workers/sections"
 mkdir -p "$SECTIONS"
 MY_SECTION="$SECTIONS/$WID.md"
 
-# A run without a key dies in ~2s with MISSING_CREDENTIAL (quick-exit); the
-# supervisor gates on the same check, this is the worker-side backstop.
-credential_ok() {
-  command -v whale_has_credential >/dev/null 2>&1 && whale_has_credential
-}
-
-rpm_paused_now() {
-  [[ -e "$PAUSED_FILE" ]] && return 0
-  case "${RPM_PAUSED:-}" in 1|true|TRUE|yes|on) return 0 ;; esac
-  return 1
-}
-
-# Top advisory lines from a focus file (headers/HTML comments skipped), bounded
-# by line count and characters so the task never becomes a wall of low-trust text.
+# Top advisory lines from a focus file (headers/HTML comments skipped).
 focus_snippet() {
-  local file="$1" limit="${2:-6}" budget="${3:-700}" line out="" n
+  local file="$1" limit="${2:-8}" line out=""
   [[ -f "$file" ]] || { printf ''; return 0; }
   while IFS= read -r line; do
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in ''|'#'*|'<!--'*|'('*) continue ;; esac
     line="${line#- }"
-    n=$(( ${#line} + 3 ))
-    if (( n > budget )); then
-      if (( budget < 40 )); then break; fi
-      line="${line:0:$((budget - 3))}"
-      n=$budget
-    fi
-    out+="- ${line}"$'\n'
-    budget=$(( budget - n ))
+    out+="- ${line:0:180}"$'\n'
     limit=$(( limit - 1 ))
-    (( limit > 0 && budget > 0 )) || break
+    (( limit > 0 )) || break
   done <"$file"
   printf '%s' "$out"
 }
 
+# Rotating focus: each run re-reads the latest CodeFlow-published advice, so
+# answers persisted by the hammer are actually consumed by a later run.
 build_task() {
-  local task="$TASK_BASE"
-  if [[ "$MODE" == "edit" ]]; then
-    task+=$'\n\n【编辑】只改 '"$WORKDIR"' 内文件；改完跑最小验证（cargo check -p <crate> / bash -n / python3 -m py_compile / node --test）。'
+  local task="$TASK"
+  if [[ "$MODE" == "analyze" ]]; then
+    task+=$'\n\n【只读分析】本轮只读不写：不要编辑文件、不要 git 操作，结论写进最终回复（≤40 行：文件:行 + 具体改法 + 验证方式）。'
   else
-    task+=$'\n\n【只读】本轮不编辑文件、不做 git 操作，只核实证据并给出 VERDICT。'
+    task+=$'\n\n【编辑】只改 '"$WORKDIR"' 内的文件；改完跑最小验证（cargo check -p <crate> / python3 -m py_compile / bash -n）。'
   fi
   if [[ -f "$GUARD_FILE" ]]; then
     task+=$'\n\n'"$(cat "$GUARD_FILE")"
   fi
+  # Replay what the previous run concluded: without it a fresh session re-does
+  # the same analysis, and the 结论 never reaches the next run (答完即丢).
+  if [[ "$MODE" == "analyze" && -s "$LAST_OUT" ]]; then
+    task+=$'\n\n【上一轮结论（本 worker 自己写的，避免重复劳动；先核实再继续）】\n'"$(tail -c "$REPLAY_CHARS" "$LAST_OUT")"
+  fi
   if [[ -s "$MY_SECTION" ]]; then
     task+=$'\n\n'"$(cat "$MY_SECTION")"
   fi
-  # The previous run's conclusion, for continuity when a fresh session is used.
-  if [[ -s "$LAST_OUT" ]]; then
-    task+=$'\n\n【本 worker 上一轮结论（避免重复劳动；先核实再继续）】\n'"$(tail -c 1200 "$LAST_OUT")"
-  fi
   local focus_file="$RUNTIME/rpm/optimization.md" snip
   [[ -f "$focus_file" ]] || focus_file="$RUNTIME/dsh-focus.md"
-  snip=$(focus_snippet "$focus_file" 6)
+  snip=$(focus_snippet "$focus_file" 8)
   if [[ -n "$snip" ]]; then
-    task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实）】\n'"$snip"
+    task+=$'\n\n【近期 CodeFlow 顾问建议（低可信，先核实再采纳）】\n'"$snip"
   fi
+  # Only *unspent* rows, through the same gate the claim uses
+  # (rpm-consumer.py --export).  Printing the first 3 rows of
+  # rpm-insights.json handed the worker answers it had already worked and
+  # committed as a claim -- the same text came back every run (答完即丢 空转)
+  # while the claimable queue sat unseen.
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    local fresh
+    fresh=$(RPM_EXPORT_WID="$WID" timeout 10 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --export - 2>>"$LOG" || true)
+    if [[ -n "$fresh" ]]; then
+      task+="$fresh"
+    fi
+  fi
+  task+=$'\n\n【证据位置】已消费答案 state/rpm/responses.jsonl；待办 .runtime/taskboard.json；统计 .runtime/rpm-stats.json；状态 .runtime/status.json。'
   printf '%s' "$task"
 }
 
-# --- run artifacts ----------------------------------------------------------
-# dsh --json writes one event per line; the last few of each kind are what we
-# need, so one streaming pass extracts them without keeping the whole file.
-summarize_run() {
-  local events="$1" final="$2"
-  python3 - "$events" "$final" <<'PY' 2>/dev/null || printf '%s\n' '{}'
-import json, sys
-ev_path, final_path = sys.argv[1], sys.argv[2]
-# The real `dsh --json` schema (dsh-headless json-stream):
-#   {"type":"session","sessionId","cwd"}
-#   {"type":"status","phase":"turn_start|step_start|step_end|turn_end",...,
-#    "reason":{"kind":"completed|error|...","error":{code,message}}}
-#   {"type":"text","text"} / {"type":"thinking","text"} / tool_call / tool_result
-#   {"type":"final","sessionId","reason","text"}
-#   {"type":"error","message"}
-sid, last_text, finish, usage, err = "", "", "", {}, ""
-n_events = turns = 0
-
-
-def _reason(r):
-    global finish, err
-    if not isinstance(r, dict):
-        return
-    if r.get("kind"):
-        finish = str(r["kind"])
-    e = r.get("error")
-    if isinstance(e, dict):
-        err = (str(e.get("code") or "") + " " + str(e.get("message") or ""))[:300]
-    elif isinstance(e, str):
-        err = e[:300]
-
-
-try:
-    fh = open(ev_path, encoding="utf-8", errors="replace")
-except OSError:
-    fh = []
-for line in fh:
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
-    try:
-        ev = json.loads(line)
-    except ValueError:
-        continue
-    if not isinstance(ev, dict):
-        continue
-    n_events += 1
-    t = ev.get("type") or ""
-    if t == "session":
-        sid = str(ev.get("sessionId") or ev.get("id") or sid)
-    elif t == "text":
-        if isinstance(ev.get("text"), str):
-            last_text = ev["text"]
-    elif t == "status":
-        phase = ev.get("phase")
-        if phase == "turn_start":
-            turns += 1
-        elif phase == "step_end" and isinstance(ev.get("usage"), dict):
-            u = ev["usage"]
-            for k in ("inputTokens", "outputTokens", "cacheReadTokens"):
-                try:
-                    usage[k] = int(usage.get(k, 0)) + int(u.get(k) or 0)
-                except (TypeError, ValueError):
-                    pass
-        elif phase == "turn_end":
-            _reason(ev.get("reason"))
-    elif t == "final":
-        sid = str(ev.get("sessionId") or sid)
-        if isinstance(ev.get("text"), str) and ev["text"].strip():
-            last_text = ev["text"]
-        _reason(ev.get("reason"))
-    elif t == "error":
-        err = str(ev.get("message") or err)[:300]
-try:
-    with open(final_path, encoding="utf-8") as fh:
-        final_text = fh.read().strip()
-except OSError:
-    final_text = ""
-# stderr is diagnostics only; it is the answer only when no event carried text
-# (older launchers print the final message there).
-if final_text and not last_text:
-    last_text = final_text
-out = {
-    "session_id": sid,
-    "finish": finish,
-    "error": err.strip(),
-    "final": last_text[-4000:],
-    "events": n_events,
-    "turns": turns,
-    "input_tokens": int(usage.get("inputTokens") or 0),
-    "output_tokens": int(usage.get("outputTokens") or 0),
-    "cache_read_tokens": int(usage.get("cacheReadTokens") or 0),
-}
-print(json.dumps(out, ensure_ascii=False))
-PY
-}
-
-# True when the run's answer quotes a distinctive fragment of the job it was
-# given (an anchor path or a 6-char run of the answer text).  Verdicts on a
-# job the model never actually saw (e.g. "no-work: nothing to review" after a
-# credential error) are bluffs and must not settle it.
-content_seen() {
-  local final="$1" section="$2"
-  python3 - "$final" "$section" <<'PY' 2>/dev/null || return 0
-import re, sys
-final, section = sys.argv[1], sys.argv[2]
-norm = lambda t: re.sub(r"\s+", "", t).casefold()
-f = norm(final)
-if not f:
-    sys.exit(1)
-# Anchor paths listed by the consumer (ASCII prefix, so a locale quirk can
-# never hide the line).
-for aline in section.splitlines():
-    if not aline.startswith("- \u8bc1\u636e\u00b7\u6d89\u53ca\u6587\u4ef6"):
-        continue
-    body = aline.split("\uff1a", 1)[1] if "\uff1a" in aline else aline
-    for anchor in body.split(","):
-        anchor = anchor.strip().casefold()
-        if len(anchor) >= 6 and anchor in f:
-            sys.exit(0)
-line = ""
-for ln in section.splitlines():
-    if ln.startswith("- \u5f85\u6838\u5b9e\u7b54\u6848"):
-        body = ln.split("\uff1a", 1)[1] if "\uff1a" in ln else ln
-        line = norm(body)
-        break
-if len(line) < 12:
-    # No answer text to match: a substantial reply counts, a one-liner does not.
-    sys.exit(0 if len(f) >= 80 else 1)
-for i in range(0, len(line) - 6, 2):
-    if line[i : i + 6] in f:
-        sys.exit(0)
-sys.exit(1)
-PY
-}
-
-json_field() {
-  local json="$1" key="$2"
-  python3 -c 'import json,sys
-try: d=json.loads(sys.argv[1])
-except Exception: d={}
-v=d.get(sys.argv[2], "")
-print(v if isinstance(v,(str,int,float)) else json.dumps(v,ensure_ascii=False))' "$json" "$key" 2>/dev/null || true
-}
-
-run_cost_line() {
-  local rc="$1" dur="$2" summary="$3" verdict="$4" jid="$5" quick="$6" err="$7"
-  python3 - "$RUNS_JSONL" "$WID" "$MODE" "$rc" "$dur" "$summary" "$verdict" "$jid" "$quick" "$err" <<'PY' 2>/dev/null || true
-import json, sys, time
-# python3 - args: argv[0] == "-", so the values start at argv[1]..argv[10].
-path, wid, mode, rc, dur, summary, verdict, jid, quick, err = sys.argv[1:11]
-if path == "-":
-    # Older invocation style kept "-" as argv[0]; shift by one.
-    path, wid, mode, rc, dur, summary, verdict, jid, quick, err = sys.argv[2:12]
-try:
-    s = json.loads(summary)
-except Exception:
-    s = {}
-row = {
-    "ts": int(time.time()), "wid": wid, "mode": mode, "rc": int(rc or 0),
-    "dur_sec": round(float(dur or 0), 1), "job": jid or "",
-    "session_id": s.get("session_id", ""), "finish": s.get("finish", ""),
-    "input_tokens": s.get("input_tokens", 0), "output_tokens": s.get("output_tokens", 0),
-    "verdict": verdict or "", "quick_exit": quick == "1", "error": (err or s.get("error", ""))[:300],
-}
-with open(path, "a", encoding="utf-8") as fh:
-    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-PY
-  # keep the cost log bounded (~20k runs)
-  if [[ -f "$RUNS_JSONL" ]] && (( $(stat -c %s "$RUNS_JSONL" 2>/dev/null || echo 0) > 8388608 )); then
-    (
-      flock -w 5 8 || exit 0
-      tail -n 20000 "$RUNS_JSONL" >"$RUNS_JSONL.tmp.$$" 2>/dev/null && mv -f "$RUNS_JSONL.tmp.$$" "$RUNS_JSONL" || true
-    ) 8>"$RUNTIME/rpm/runs.lock" || true
-  fi
-}
-
-echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ profile=$PROFILE max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s patch=${PATCH_ARGS[*]:-none} reasoning=${RPM_REASONING_EFFORT} ====" >>"$LOG"
-
-# Cheap "is there a job for me right now?" probe for the idle branch: the
-# consumer's peek is read-only and takes no claim.  When it says yes, the loop
-# continues immediately instead of sleeping; when the gate was already closed
-# (nothing new for the reviewer either) it exits so the supervisor owns the
-# wait -- no process, no timer, no log churn.
-job_available() {
-  python3 "$CONSUMER" --peek --wid "$WID" 2>/dev/null | python3 -c 'import json,sys
-try:
-    d=json.load(sys.stdin)
-except Exception:
-    sys.exit(1)
-n=d.get("worker_claimable", d.get("claimable", 0))
-sys.exit(0 if isinstance(n,(int,float)) and n>0 else 1)' 2>/dev/null
-}
+echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ max_runs=$MAX_RUNS sleep=${SLEEP_SEC}s timeout=${RUN_TIMEOUT}s patch=${PATCH_ARGS[*]:-none} ====" >>"$LOG"
 
 runs=0
 while (( runs < MAX_RUNS )); do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"; exit 0
   fi
+  if (( runs > 0 )); then
+    delay=$(( SLEEP_SEC + RANDOM % (JITTER_SEC + 1) ))
+    echo "$(date -Is) worker $WID backoff ${delay}s before run $((runs + 1))/$MAX_RUNS" >>"$LOG"
+    sleep "$delay"
+    if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
+      echo "$(date -Is) past deadline; worker $WID exit" >>"$LOG"; exit 0
+    fi
+  fi
   runs=$(( runs + 1 ))
 
-  # 1) Claim exactly one job.  No claimable job -> idle without spending a
-  #    request (this is the anti-空转 gate; the supervisor starts every loop).
-  if ! credential_ok; then
-    # No key -> `dsh` dies in ~2s with MISSING_CREDENTIAL; claiming a job for
-    # that run would only release it again (空转).  Idle without claiming.
-    echo "$(date -Is) worker $WID no CodeFlow credential (env/.runtime/env); idle ${PAUSED_IDLE_SEC}s (no request spent)" >>"$LOG"
-    sleep "$PAUSED_IDLE_SEC"
-    continue
-  fi
+  # 1) Claim a reviewed work item for THIS run (disjoint per worker, at most
+  #    once per insight).  No item -> no request: an ungrounded "go optimize
+  #    something" run would only answer and be discarded (空转).  With the
+  #    hammer paused nothing else fills the insight store, so the worker first
+  #    asks CodeFlow itself (consult_step) and feeds that answer back in.
   rm -f "$MY_SECTION"
-  SECTION_TEXT=""
-  if ! python3 "$CONSUMER" --wid "$WID" --claim --out "$MY_SECTION" >>"$LOG" 2>&1; then
-    echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
-  fi
-  KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION" 2>/dev/null || true)
-  # Taskboard rows the claimed job stands for (rpm-consumer.py relay).  Handed
-  # back on --commit so a row is closed only once its job is settled.
-  BOARD_IDS=$(sed -n 's/^BOARD://p' "$MY_SECTION" 2>/dev/null | head -n 1 || true)
-  if [[ -z "$KEYS" ]] || ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
-    if rpm_paused_now; then
-      echo "$(date -Is) worker $WID no claimable job (RPM paused); idle ${PAUSED_IDLE_SEC}s (no request spent)" >>"$LOG"
-      sleep "$PAUSED_IDLE_SEC"
-    elif job_available; then
-      # A claimable job appeared (another worker settled/created one): go.
-      continue
-    else
-      reason=$(python3 "$CONSUMER" --peek --wid "$WID" 2>/dev/null | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("reason",""))
-except Exception: print("")' 2>/dev/null || true)
-      if [[ "$RUNS_IDLE_EXIT" == "1" ]]; then
-        echo "$(date -Is) worker $WID no claimable job (${reason:-unknown}); exiting for supervisor (no request spent)" >>"$LOG"
-        exit 0
-      fi
-      delay=$(( SLEEP_SEC + RANDOM % (JITTER_SEC + 1) ))
-      echo "$(date -Is) worker $WID no claimable job (${reason:-unknown}); idle ${delay}s (no request spent)" >>"$LOG"
-      sleep "$delay"
+  CONSUMER_RC=0
+  if [[ -f "$ROOT/scripts/continuous/rpm-consumer.py" ]]; then
+    if ! python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" --out "$MY_SECTION" >>"$LOG" 2>&1; then
+      CONSUMER_RC=1
+      echo "$(date -Is) worker $WID consumer failed; idle ${SLEEP_SEC}s" >>"$LOG"
     fi
+    if ! grep -q '^## ' "$MY_SECTION" 2>/dev/null; then
+      consult_step "$WID"
+      python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" \
+        --section-file "$CONSULT_FILE" --out "$MY_SECTION" >>"$LOG" 2>&1 || true
+    fi
+  else
+    printf '## 本次工单\n- 无消费者（rpm-consumer.py 缺失）；只做只读分析。\n' >"$MY_SECTION"
+  fi
+  # An empty section (or one without a "## " work block) == nothing to do.
+  if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
+    # A round with no claim must not sleep: consult_step already writes a fresh
+    # grounded claim for the *next* round (rpm-consumer.py --add-entries), so
+    # sleeping here idled the worker for SLEEP_SEC with a claimable row in the
+    # store -- the spin the logs showed as "consult skipped (last Ns ago)".
+    # Retry at once when the consult produced something, else sleep, and back
+    # off only on consecutive empty rounds so a broken source cannot spin.
+    if [[ -s "$CONSULT_FILE" ]] && grep -q '^## ' "$CONSULT_FILE"; then
+      EMPTY_ROUNDS=0
+      echo "$(date -Is) worker $WID consult produced a claim; working it next (no idle)" >>"$LOG"
+      continue
+    fi
+    EMPTY_ROUNDS=$(( EMPTY_ROUNDS + 1 ))
+    # Honest label: "insight" implied the RPM pipeline was starved even when
+    # the taskboard queue or the global consult cap was the real reason.
+    _why="queue empty (insights/taskboard/consult)"
+    (( CONSUMER_RC )) && _why="consumer error (see log above)"
+    # consult_step logs its own precise reason (interval / park / global cap);
+    # label the round from that line instead of implying the queue was empty.
+    _cskip=$(grep -E "worker $WID consult skipped" "$LOG" 2>/dev/null | tail -n 1 || true)
+    if (( CONSUMER_RC == 0 )) && [[ -n "$_cskip" ]]; then
+      _why="no new claim; ${_cskip#*consult }"
+    fi
+    # Back off fast from an empty queue.  An insight claimed by this worker is
+    # held for RPM_DISPATCH_HOLD_SEC (600s) after a NO-WORK, so a fresh claim
+    # cannot appear sooner than that: backing off 60s..600s over ~20 rounds
+    # spent the window idle.  The first backoff is already DSH_EMPTY_BACKOFF_SEC
+    # (300) and doubles up to DSH_EMPTY_BACKOFF_MAX_SEC (900); a claim that
+    # does appear wakes the worker through the consult continue above.
+    _idle=$SLEEP_SEC
+    if (( EMPTY_ROUNDS >= 1 )); then
+      _idle=$EMPTY_BACKOFF_SEC
+      if (( EMPTY_ROUNDS > 1 )); then
+        _idle=$(( EMPTY_BACKOFF_SEC * (1 << (EMPTY_ROUNDS - 1)) ))
+      fi
+      (( _idle > EMPTY_BACKOFF_MAX )) && _idle=$EMPTY_BACKOFF_MAX
+    fi
+    echo "$(date -Is) worker $WID no claimable work ($_why); idle ${_idle}s (no request spent, empty_rounds=$EMPTY_ROUNDS)" >>"$LOG"
+    sleep "$_idle"
     continue
   fi
-  JOB="${KEYS%%,*}"
+  EMPTY_ROUNDS=0
+  KEYS=$(sed -n '1s/^KEYS://p' "$MY_SECTION")
+  FROM_CONSULT=0
+  grep -q '^## 本次工单（CodeFlow 咨询）' "$MY_SECTION" && FROM_CONSULT=1
+
   echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
-
-  # Worktree snapshot baseline (edit runs only).  HEAD_BEFORE pins the commit,
-  # so an edit that git commits itself (or that only touches an ignored-looking
-  # path) is still detected; a non-git WORKDIR must never downgrade a real edit.
-  DIRTY_BEFORE=0
-  HEAD_BEFORE=""
-  if [[ "$MODE" == "edit" ]]; then
-    DIRTY_BEFORE=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
-    HEAD_BEFORE=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
-  fi
-
-  EVENTS=$(mktemp "$RUNTIME/workers/dsh-events-${WID}.XXXXXX" 2>/dev/null) || EVENTS=$(mktemp)
-  # `dsh --json` writes events to stdout; some launchers print the final
-  # message on stderr instead, so stderr is captured separately and only used
-  # when stdout carried no assistant text.
-  SUM_TMP=$(mktemp "$RUNTIME/workers/dsh-final-${WID}.XXXXXX" 2>/dev/null) || SUM_TMP=$(mktemp)
   rc=0
-  started=$(date +%s)
-  DSH_ARGS=(--profile "$PROFILE")
-  if [[ ${#PATCH_ARGS[@]} -gt 0 ]]; then DSH_ARGS+=("${PATCH_ARGS[@]}"); fi
-  DSH_ARGS+=(--approval-policy never --permission-mode danger-full-access
-             --add-dir "$ROOT" --add-dir "$WORKDIR" --json)
-  TASK_TEXT=$(build_task)
+  # Capture only THIS run's output into its own file: grepping the tail of the
+  # whole log let a previous run's error trigger a bogus resume and, worse,
+  # commit keys for a run that never answered.
+  RUN_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-run-${WID}.XXXXXX" 2>/dev/null || true)
+  DSH_RESUME_SID=""
+  # Reset per run: a resume output from a previous run must never be replayed.
+  RESUMED_OUT=""
   {
-    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR job=$JOB session=fresh ===="
-    # Heartbeat: `sleep 30 || break` matters -- with `set -e` a failed `sleep`
-    # (killed child, EINTR) inside `while :` terminates the subshell, so a run
-    # longer than 30s lost its heartbeat and the supervisor saw a dead worker.
-    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30 || break; done ) 9>&- &
-    HB_TICKER=$!
+    echo "==== $(date -Is) worker=$WID run=$runs/$MAX_RUNS cwd=$WORKDIR keys=$KEYS ===="
     cd "$WORKDIR"
-    # stderr is the diagnostics stream: merged into the run log below, never
-    # used as the final answer (an empty stderr used to shadow the answer).
-    timeout -k 30 "$RUN_TIMEOUT" "$DSH_BIN" "${DSH_ARGS[@]}" -- "$TASK_TEXT" >"$EVENTS" 2>"$SUM_TMP" 9>&- || rc=$?
-    cat "$SUM_TMP" 2>/dev/null || true
+    # A run can legitimately last up to RUN_TIMEOUT; without this ticker the
+    # heartbeat freezes and status/supervisor mistake a busy worker for a dead
+    # one (then respawn it into a second, redundant request).
+    ( while :; do echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true; sleep 30; done ) &
+    HB_TICKER=$!
+    # `headless` is the one-shot profile: the whale profile is the web app, whose
+    # `--session-id` does not exist, so the transient-error resume below failed
+    # with "unknown option" and every error was 答完即丢.  A bare `--session-id`
+    # is therefore only passed when resuming a known session.
+    : >"$LAST_OUT" 2>/dev/null || true
+    DSH_ARGS=("${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --approval-policy never --permission-mode danger-full-access \
+      --add-dir "$ROOT" --add-dir "$WORKDIR")
+    if [[ -n "${DSH_RESUME_SID:-}" ]]; then DSH_ARGS+=(--session-id "$DSH_RESUME_SID"); fi
+    # `headless` refuses an empty task ("a task is required") and exits without
+    # calling a model; build_task always starts with $TASK, but a broken build
+    # must not become a silent no-op run.
+    TASK_TEXT=$(build_task)
+    if [[ -z "${TASK_TEXT//[[:space:]]/}" ]]; then
+      echo "$(date -Is) worker $WID build_task produced no task; idle ${SLEEP_SEC}s" >>"$LOG"
+      rc=125
+    else
+      timeout -k 30 "$RUN_TIMEOUT" dsh "${DSH_ARGS[@]}" "$TASK_TEXT" >"$RUN_OUT_FILE" 2>&1 || rc=$?
+    fi
+    cat "$RUN_OUT_FILE" >>"$LOG" 2>/dev/null || true
     kill "$HB_TICKER" 2>/dev/null || true
     wait "$HB_TICKER" 2>/dev/null || true
     echo "dsh_exit:$rc"
   } >>"$LOG" 2>&1 || true
+  # Bounded slice of this run's output (a long run must not fill memory).
+  RUN_OUT=$(tail -n 2000 "$RUN_OUT_FILE" 2>/dev/null || true)
+  # 2) Retry the SAME session once on a transient model error: a completed
+  #    dsh session can be resumed, so "答完即丢" (a finished-but-failed run)
+  #    gets one continuation instead of a fresh, contextless prompt.
+  # `${DSH_RETRY_ON_ERROR:-1} != 0` was true for an *empty* value (env-lib
+  # defines it nowhere and supervisor.sh exports DSH_RETRY_ON_ERROR=), so every
+  # transient model error was never retried; `:-` on both sides fixes that.
+  if [[ "$rc" -ne 124 && "${DSH_RETRY_ON_ERROR:-1}" != "0" ]]; then
+    if printf '%s' "$RUN_OUT" | grep -q 'llm-pi-ai:.*error\|turn_end.*"kind":"error"' && \
+       ! printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL'; then
+      SID=$(printf '%s' "$RUN_OUT" | sed -n 's/.*"sessionId":"\(session-[^"]*\)".*/\1/p' | tail -n 1)
+      if [[ -n "$SID" ]]; then
+        echo "$(date -Is) worker $WID run=$runs transient model error; resuming $SID once" >>"$LOG"
+        resume_rc=0
+        RESUME_OUT_FILE=$(mktemp "$RUNTIME/workers/dsh-resume-${WID}.XXXXXX" 2>/dev/null || true)
+        timeout -k 30 "$RUN_TIMEOUT" dsh "${PATCH_ARGS[@]}" --profile "${DSH_PROFILE:-headless}" --session-id "$SID" \
+          --approval-policy never --permission-mode danger-full-access \
+          --add-dir "$ROOT" --add-dir "$WORKDIR" "继续上一轮未完成的任务。" \
+          >"${RESUME_OUT_FILE:-/dev/null}" 2>&1 \
+          || resume_rc=$?
+        # Tee the resume into the log AND into this run's output, so LAST_OUT /
+        # the NO-WORK scan below see the conclusion the resume produced.
+        if [[ -n "${RESUME_OUT_FILE:-}" && -s "$RESUME_OUT_FILE" ]]; then
+          cat "$RESUME_OUT_FILE" >>"$LOG" 2>/dev/null || true
+          RUN_OUT+=$'\n'"$(tail -n 2000 "$RESUME_OUT_FILE" 2>/dev/null || true)"
+        fi
+        echo "dsh_resume_exit:$resume_rc" >>"$LOG"
+        # A failed resume must not count as "finished": keep the keys
+        # claimable instead of blocking them for RPM_INSIGHT_REUSE_SEC.
+        if [[ "$resume_rc" -ne 0 ]]; then rc=124; fi
+        # Only a SUCCESSFUL resume replaces the conclusion; otherwise this run
+        # keeps its original LAST_OUT below.
+        if [[ -s "${RESUME_OUT_FILE:-}" ]]; then RESUMED_OUT="$RESUME_OUT_FILE"; fi
+        rm -f "${RESUME_OUT_FILE:-}" 2>/dev/null || true
+      fi
+    fi
+  fi
+  echo "$$ $(date +%s)" >"$HEARTBEAT" 2>/dev/null || true
   cd "$ROOT"
-  DUR=$(( $(date +%s) - started ))
-  SUMMARY=$(summarize_run "$EVENTS" "$SUM_TMP")
-  NEW_SID=$(json_field "$SUMMARY" session_id)
-  ERR=$(json_field "$SUMMARY" error)
-  EVENTS_N=$(json_field "$SUMMARY" events)
-  TURNS=$(json_field "$SUMMARY" turns)
-  FINAL_TEXT=$(json_field "$SUMMARY" final)
-
-  # Session id is recorded for observability only; every run is a fresh
-  # session (see the header), so a resume can never fail or re-send history.
-  if [[ -n "$NEW_SID" ]]; then
-    printf '{"session_id":"%s","ts":%s,"runs":%s,"fresh":true}\n' "$NEW_SID" "$(date +%s)" "$runs" >"$STATE_FILE.tmp.$$" \
-      && mv -f "$STATE_FILE.tmp.$$" "$STATE_FILE" || true
+  # Keep the final message (the 结论 the next run replays) before discarding the
+  # per-run file.  The log itself is append-only and shared across runs.
+  # Ordering matters: this used to run BEFORE the transient-error resume above,
+  # so a resumed run's conclusion was never replayed -- 答完即丢 at the last hop.
+  # After a successful resume the resume's own output is the real conclusion.
+  if [[ "$MODE" == "analyze" ]]; then
+    if [[ -n "${RESUMED_OUT:-}" ]]; then
+      tail -c "$REPLAY_CHARS" "$RESUMED_OUT" >"$LAST_OUT" 2>/dev/null || true
+    elif [[ -s "$RUN_OUT_FILE" ]]; then
+      tail -c "$REPLAY_CHARS" "$RUN_OUT_FILE" >"$LAST_OUT" 2>/dev/null || true
+    fi
   fi
-  rm -f "$EVENTS" 2>/dev/null || true
+  rm -f "$RUN_OUT_FILE" 2>/dev/null || true
 
-  # 3) Verdict from the run's own final answer.  A worker that never saw the
-  #    job's content (credential error, empty answer, hit max_turns) must not
-  #    settle it: a verdict like "no-work: nothing to review" is not a review.
-  if [[ -z "${SECTION_TEXT:-}" ]]; then
-    SECTION_TEXT=$(sed -n '2,$p' "$MY_SECTION" 2>/dev/null | tr '\n' ' ' || true)
-  fi
-  PARSE=$(python3 - "$FINAL_TEXT" <<'PY' 2>/dev/null || printf '%s\n%s\n' '' ''
-import re, sys
-text = sys.argv[1] if len(sys.argv) > 1 else ""
-m = None
-for m2 in re.finditer(r"VERDICT\s*[:：]\s*(applied|rejected|no-work)\b", text, re.I):
-    m = m2
-v = m.group(1).lower() if m else ""
-ev = re.search(r"EVIDENCE\s*[:：]\s*(.+)", text, re.I)
-print(v)
-print(" ".join((ev.group(1) if ev else "").split())[:300])
-PY
-)
-  VERDICT=$(printf '%s\n' "$PARSE" | sed -n 1p)
-  EVIDENCE=$(printf '%s\n' "$PARSE" | sed -n 2p)
-
-  quick=0
-  if [[ "$rc" -eq 124 ]]; then
-    echo "$(date -Is) worker $WID run=$runs TIMEOUT after ${DUR}s; releasing job $JOB" >>"$LOG"
-  elif [[ "${TURNS:-0}" -le 0 && -n "$ERR" ]]; then
-    # No turn_start at all: dsh never reached the model (bad flags, missing
-    # credential, unknown session).  That is a config bug, not a transient
-    # error: back off instead of burning runs on it.
-    quick=1
-    echo "$(date -Is) worker $WID run=$runs died before reaching the model (${ERR:0:200}); backoff ${QUICK_EXIT_BACKOFF}s" >>"$LOG"
-  fi
-
-  # In edit mode a claimed "applied" is cross-checked: no worktree change, no
-  # applied (downgraded to no-work by the consumer as well).
-  if [[ "$MODE" == "edit" && "$VERDICT" == "applied" ]]; then
-    DIRTY_AFTER=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
-    HEAD_AFTER=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
-    if [[ -z "$HEAD_BEFORE" || "$HEAD_AFTER" != "$HEAD_BEFORE" ]]; then
-      : # not a git worktree, or the run committed: the edit exists
-    elif (( ${DIRTY_AFTER:-0} <= ${DIRTY_BEFORE:-0} )); then
-      echo "$(date -Is) worker $WID run=$runs said applied but the worktree is unchanged; downgrading" >>"$LOG"
-      VERDICT="no-work"
-      EVIDENCE=""
+  # 1b) Self-verify: a "successful" dsh run that never called a model (e.g.
+  #     MISSING_CREDENTIAL) or made zero edits in edit mode is spin, not work.
+  if [[ -f "$LOG" ]]; then
+    printf '%s' "$RUN_OUT" | grep -q 'MISSING_CREDENTIAL' \
+      && echo "$(date -Is) worker $WID run=$runs ended without a model (MISSING_CREDENTIAL); idle ${SLEEP_SEC}s" >>"$LOG"
+    if [[ "$MODE" == "edit" ]]; then
+      if git -C "$WORKDIR" status --porcelain 2>/dev/null | grep -q .; then
+        echo "$(date -Is) worker $WID run=$runs produced worktree changes (git-sync snapshots)" >>"$LOG"
+      else
+        echo "$(date -Is) worker $WID run=$runs made no changes" >>"$LOG"
+      fi
     fi
   fi
 
-  # 4) Settle: only a run that reached the model AND stated a verdict settles
-  #    the job.  Anything else releases the claim so the job is retried by a
-  #    later run instead of being committed (burned) or looped forever.
-  SETTLED=""
-  if [[ "$quick" == "1" ]]; then
-    python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "dsh quick exit: ${ERR:0:120}" >>"$LOG" 2>&1 || true
+  # 2) Mark consumed only when the run actually finished (timeout 124 = no).
+  #    Commit per key: the old rule dropped *every* key as soon as the output
+  #    contained "NO-WORK" anywhere, so a run that landed one insight and
+  #    rejected the next one with 不成立 (the work-order's own wording) was
+  #    recorded as having worked nothing and held its claim for 600s; the
+  #    other workers were then offered it and could only answer NO-WORK
+  #    (答完即丢 空转).  A key whose own entry in the section is marked
+  #    NO-WORK / 不成立 is recorded with --reject: it is never re-offered
+  #    (rpm-consumer.py is_workable), because re-offering it could only yield
+  #    the same NO-WORK.  Every other finished run is committed.
+  NO_WORK=0
+  NO_WORK_KEYS=""
+  WORKED_KEYS=0
+  if [[ "$rc" -ne 124 && -n "$KEYS" ]]; then
+    IFS=',' read -r -a _KEYS_ARR <<<"$KEYS"
+    for _k in "${_KEYS_ARR[@]}"; do
+      [[ -n "$_k" ]] || continue
+      # The entry is the "- " line carrying the insight's key.
+      # Skip the "KEYS:k1,k2" header: it contains every key, so matching it
+      # would attribute the first entry's verdict to all of them.
+      _entry=$(grep -v '^KEYS:' "$MY_SECTION" 2>/dev/null | grep -F -- "$_k" | head -n 1 || true)
+      if [[ -n "$_entry" ]] && printf '%s' "$_entry" | grep -qiE 'NO-WORK|NO_WORK|不成立'; then
+        NO_WORK_KEYS="${NO_WORK_KEYS:+$NO_WORK_KEYS,}$_k"
+        python3 "$ROOT/scripts/continuous/rpm-consumer.py" --reject --wid "$WID" --keys "$_k" >>"$LOG" 2>&1 || true
+      else
+        python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit --wid "$WID" --keys "$_k" >>"$LOG" 2>&1 || true
+        WORKED_KEYS=$(( WORKED_KEYS + 1 ))
+      fi
+    done
+  fi
+  # A rejected consult row stays rejected (--reject above); it is NOT committed
+  # here.  Committing it overwrote the reject stamp with ts_consumed, so the row
+  # counted as worked (cycles=1) although this run only said NO-WORK -- a
+  # re-work of a done answer (答完即丢 空转).  The section is retired below
+  # regardless, so it is never handed out again either way.
+  # NO-WORK is read from THIS run's own conclusion only.  The work section
+  # carries the global guard (whale-guard.md) and the work-order text, both of
+  # which contain "NO-WORK"; a bare `grep -q 'NO-WORK' "$RUN_OUT"` (dsh echoes
+  # its prompt) therefore matched every run, even one that landed a key whose
+  # entry line did not literally spell NO-WORK.  That parked the worker for
+  # RPM_DISPATCH_HOLD_SEC (600s) after every productive run -- 空转.
+  if (( WORKED_KEYS > 0 )); then
+    NO_WORK=0
+  elif [[ -n "$NO_WORK_KEYS" ]]; then
+    NO_WORK=1
+  elif printf '%s' "$RUN_OUT" | grep -q 'NO-WORK'; then
+    NO_WORK=1
+  fi
+  # 3) An unproductive run (insight rejected as NO-WORK, or the run failed) leaves
+  #    the claim held for RPM_DISPATCH_HOLD_SEC (600s).  Without a matching idle
+  #    the loop immediately re-selects an *empty* section, sleeps SLEEP_SEC (60)
+  #    and burns a dsh start on nothing: the 60s-spin seen in the worker logs.
+  if (( NO_WORK == 1 )); then
+    HOLD_SEC="${RPM_DISPATCH_HOLD_SEC:-600}"
+    [[ "$HOLD_SEC" =~ ^[0-9]+$ ]] || HOLD_SEC=600
+    (( HOLD_SEC > SLEEP_SEC )) || HOLD_SEC=$SLEEP_SEC
+    echo "$(date -Is) worker $WID run=$runs answered NO-WORK (keys kept claimable: ${NO_WORK_KEYS:-none}); idle ${HOLD_SEC}s (claim held, no re-select)" >>"$LOG"
+    sleep "$HOLD_SEC"
   elif [[ "$rc" -eq 124 ]]; then
-    python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "timeout ${DUR}s" >>"$LOG" 2>&1 || true
-  elif [[ -z "$VERDICT" ]]; then
-    echo "$(date -Is) worker $WID run=$runs rc=$rc finished without VERDICT (model err: ${ERR:0:160}); releasing job $JOB" >>"$LOG"
-    python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "no verdict rc=$rc" >>"$LOG" 2>&1 || true
-  elif [[ -n "$SECTION_TEXT" ]] && ! content_seen "$FINAL_TEXT" "$SECTION_TEXT"; then
-    echo "$(date -Is) worker $WID run=$runs verdict=$VERDICT but never quoted the job; releasing $JOB" >>"$LOG"
-    python3 "$CONSUMER" --release --wid "$WID" --keys "$KEYS" --reason "verdict without reading the job" >>"$LOG" 2>&1 || true
-  else
-    python3 "$CONSUMER" --commit --wid "$WID" --keys "$KEYS" --verdict "$VERDICT" \
-      --evidence "$EVIDENCE" ${BOARD_IDS:+--board "$BOARD_IDS"} >>"$LOG" 2>&1 || true
-    SETTLED="$VERDICT"
-    echo "$(date -Is) worker $WID run=$runs settled job=$JOB verdict=$VERDICT" >>"$LOG"
+    echo "$(date -Is) worker $WID run=$runs timed out; claim released for re-dispatch" >>"$LOG"
   fi
-
-  run_cost_line "$rc" "$DUR" "$SUMMARY" "${SETTLED:-}" "$JOB" "$quick" "$ERR"
-  if [[ -n "$FINAL_TEXT" ]]; then
-    printf '%s\n' "$FINAL_TEXT" >"$LAST_OUT.tmp.$$" 2>/dev/null && mv -f "$LAST_OUT.tmp.$$" "$LAST_OUT" || true
+  # The consult section is one-shot whatever path consumed it: if it was fed
+  # through --section-file it is gone next round anyway, but a file left on
+  # disk gets re-offered on every later run (the same answer re-worked
+  # forever).  Only a run that actually read it may retire it, and only a
+  # *finished* one (rc != 124) may stamp CONSULT_TS.
+  if (( FROM_CONSULT )) || [[ -f "$CONSULT_FILE" ]]; then
+    if [[ "$rc" -eq 0 ]] && (( NO_WORK == 1 )); then
+      CONSULT_PARKED=$(( CONSULT_PARKED + 1 ))
+      echo "$(date -Is) worker $WID consult answered NO-WORK; park ${CONSULT_BACKOFF_SEC}s after $CONSULT_PARKED empty consult(s)" >>"$LOG"
+    else
+      CONSULT_PARKED=0
+    fi
+    # This worker has now consulted the file behind its claim (or answered
+    # NO-WORK for it), so the next consult should pick a different one.
+    _cfile=$(sed -n 's/^<!-- consult-file rel=\(.*\) -->$/\1/p' "$MY_SECTION" 2>/dev/null | head -n 1 || true)
+    if [[ -n "$_cfile" ]] && ! grep -qxF -- "$_cfile" "$CONSULT_FILES_DONE" 2>/dev/null; then
+      printf '%s\n' "$_cfile" >>"$CONSULT_FILES_DONE" 2>/dev/null || true
+    fi
+    rm -f "$CONSULT_FILE"
+    if [[ "$rc" -ne 124 ]]; then date +%s >"$CONSULT_TS" 2>/dev/null || true; fi
+    if (( CONSULT_PARKED >= CONSULT_PARK_MAX )); then
+      CONSULT_PARK_UNTIL=$(( $(date +%s) + CONSULT_BACKOFF_SEC ))
+      CONSULT_PARKED=0
+      echo "$(date -Is) worker $WID CodeFlow consult unproductive ($CONSULT_PARK_MAX x NO-WORK); pause until $CONSULT_PARK_UNTIL" >>"$LOG"
+    fi
   fi
-  rm -f "$SUM_TMP" "$MY_SECTION" 2>/dev/null || true
-  rm -f "$CURRENT_RUN" 2>/dev/null || true
-
-  if [[ "$quick" == "1" ]]; then
-    sleep "$QUICK_EXIT_BACKOFF"
-  elif [[ -z "$SETTLED" || "$SETTLED" == "no-work" ]]; then
-    # A no-op / released run still costs a model turn: pause a little.  A
-    # settled job needs no pause -- the next claim is ready (or the idle
-    # branch sleeps anyway).
-    sleep $(( NOOP_BACKOFF + RANDOM % (JITTER_SEC + 1) ))
-  fi
+  rm -f "$MY_SECTION"
 done
 rm -f "$CURRENT_RUN" 2>/dev/null || true
 echo "$(date -Is) worker $WID reached max_runs=$MAX_RUNS; exit for supervisor respawn" >>"$LOG"

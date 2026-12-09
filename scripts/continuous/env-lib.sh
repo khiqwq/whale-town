@@ -21,7 +21,9 @@
 #
 # POSIX-ish on purpose (only bash builtins); works when sourced by bash.
 
-# The complete set of variables the scripts may reference.  `:=` on an unset
+# The complete set of variables the scripts may reference.
+# DSH_WORKER_MAX_RUNS=2, not 3: after a committed claim the next run has no new
+# work (rpm-consumer.py is_workable), so a 3rd run only re-checked the same task.  `:=` on an unset
 # OR empty variable, so callers never need `${X:-}` for these.
 _WHALE_ENV_DEFAULTS='
 DSH_TELEMETRY_MODE=DISABLED
@@ -30,21 +32,9 @@ CODEFLOW_UA=Mozilla/5.0 (compatible; whale-supervisor/1.0)
 PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
-# Every run consumes exactly one claimed work item (or idles without spending a
-# request), so a loop can keep going without a long backoff in between.
-DSH_WORKER_SLEEP_SEC=5
-# Longer poll while the hammer is paused (nothing new can be published).
-DSH_PAUSED_IDLE_SEC=120
-# After a run that settled nothing (no-work / released): a re-claim of the
-# same job within seconds would only re-run it.  120s keeps a live queue
-# moving while making an empty queue near-free.
-DSH_NOOP_BACKOFF_SEC=120
-DSH_WORKER_JITTER_SEC=5
-DSH_WORKER_MAX_RUNS=50
+DSH_WORKER_SLEEP_SEC=60
+DSH_WORKER_MAX_RUNS=2
 DSH_RUN_TIMEOUT_SEC=1800
-# A `dsh` call that dies before reaching the model (bad flags, missing session)
-# is a code/config bug, not a transient error: retry it at most this often.
-DSH_QUICK_EXIT_BACKOFF_SEC=300
 DSH_STRAY_REAP=1
 GIT_SYNC_SEC=180
 GIT_SNAPSHOT_MIN_SEC=60
@@ -56,9 +46,6 @@ RPM_HAMMER_CONCURRENCY=220
 RPM_TARGET=5000
 RPM_MAX_TOKENS=96
 RPM_REASONING_EFFORT=none
-RPM_INSIGHT_REUSE_SEC=86400
-RPM_MAX_WORK_CYCLES=1
-RPM_CONSUMER_IDLE_SEC=60
 RPM_STATS_PATH=
 RPM_INSIGHTS_PATH=
 RPM_ADVISORY_DIR=
@@ -114,8 +101,7 @@ _whale_source_env_file() {
 _whale_apply_defaults() {
   local pair key val
   while IFS= read -r pair; do
-    # The defaults block may carry `#` comments; they are not KEY=VALUE lines.
-    [[ "$pair" == *=* && "$pair" != \#* ]] || continue
+    [[ -n "$pair" ]] || continue
     key="${pair%%=*}"
     val="${pair#*=}"
     if [[ -z "${!key:-}" ]]; then
@@ -140,27 +126,6 @@ whale_load_env() {
 
   _whale_apply_defaults
 
-  # --- reasoning waste guard -----------------------------------------------
-  # CodeFlow DeepSeek-V4.1-Flash treats an omitted reasoning_effort (and
-  # low/medium/high) as "think first": with a small max_tokens the budget goes
-  # to hidden reasoning and the answer is empty (finish_reason=length).  The
-  # wire value must therefore always be "none".  A value from .runtime/env or
-  # the parent environment is overridden here (one place, every loop sources
-  # this file); the dsh overlay scripts/continuous/dsh-codeflow.patch.yml pins
-  # the same value for every `dsh` run.
-  # Only the exact lowercase "none" is accepted by CodeFlow: "NONE"/"off"/
-  # " none"/"" come back as {"error":{"code":"upstream_error"}} (wasted call)
-  # and an omitted field makes the model think (wasted tokens).  One rule.
-  if [[ "${RPM_REASONING_EFFORT:-}" != "none" ]]; then
-    if [[ -n "${RPM_REASONING_EFFORT:-}" && "${RPM_REASONING_EFFORT}" != "none" ]]; then
-      echo "env-lib: forcing RPM_REASONING_EFFORT=none (was '${RPM_REASONING_EFFORT}'; any other value wastes the request)" >&2
-    fi
-    RPM_REASONING_EFFORT=none
-  fi
-  export RPM_REASONING_EFFORT
-  # Cheap pre-call guard: a direct CodeFlow caller may test this before sending.
-  whale_reasoning_ok() { [[ "${RPM_REASONING_EFFORT:-none}" == "none" ]]; }
-
   case "${DSH_TELEMETRY_MODE:-DISABLED}" in
     OFF|off|0|"") DSH_TELEMETRY_MODE=DISABLED ;;
   esac
@@ -184,54 +149,18 @@ whale_load_env() {
   PATH="$out"
   export PATH
 
-  # --- credential repair ----------------------------------------------------
-  # `.runtime/env` (the operator's local key file) names several keys, and a
-  # loop started without it in its environment dies with MISSING_CREDENTIAL on
-  # every dsh run / hammer request.  The file is read here (never printed) and
-  # only *exports* keys that are absent from the environment; the first
-  # non-empty one wins as CODEFLOW_API_KEY, so a caller that exports the key
-  # itself always keeps its own value.
-  _whale_repair_credentials "$RUNTIME"
-
   (( _had_u )) && set -u
   return 0
 }
 
-# Export credentials from the env file for whichever consumer needs them.
-# Usage: _whale_repair_credentials <runtime dir>
-_whale_repair_credentials() {
-  local rt="$1" line key val first=""
-  local file="$rt/env"
-  [[ -r "$file" ]] || return 0
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    case "$line" in ''|'#'*) continue ;; export\ *) line="${line#export }" ;; esac
-    key="${line%%=*}"
-    case "$key" in CODEFLOW_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|CODEFLOW_BASE_URL|CODEFLOW_MODEL) ;; *) continue ;; esac
-    val="${line#*=}"
-    val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
-    case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
-    [[ -n "$val" ]] || continue
-    if [[ -z "${!key:-}" ]]; then printf -v "$key" '%s' "$val"; export "$key"; fi
-    [[ -z "$first" ]] && first="$val"
-  done <"$file"
-  if [[ -z "${CODEFLOW_API_KEY:-}" && -n "$first" ]]; then
-    CODEFLOW_API_KEY="$first"; export CODEFLOW_API_KEY
-  fi
-  if [[ -z "${CODEFLOW_BASE_URL:-}" ]]; then CODEFLOW_BASE_URL="https://codeflow.sh/v1"; export CODEFLOW_BASE_URL; fi
-  if [[ -z "${CODEFLOW_MODEL:-}" ]]; then CODEFLOW_MODEL="deepseek-ai/DeepSeek-V4.1-Flash"; export CODEFLOW_MODEL; fi
-  return 0
-}
-
-# True when a CodeFlow key is available (env, then the env file, never printed).
-whale_has_credential() {
-  [[ -n "${CODEFLOW_API_KEY:-}" ]] && return 0
-  local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
-  [[ -r "$rt/env" ]] || return 1
-  grep -qE '^(export )?(CODEFLOW|OPENAI|DEEPSEEK)_API_KEY=[^[:space:]]' "$rt/env" 2>/dev/null
-}
-
-# Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).
+# Convenience: true when the hammer is paused.
+# The sentinel FILE is the source of truth.  The env var may only *pause*: the
+# `_WHALE_ENV_DEFAULTS`/`_whale_source_env_file` path never overwrites an
+# inherited non-empty RPM_PAUSED, so a launcher started once as
+# `RPM_PAUSED=1 ./start-all.sh` kept RPM_PAUSED=1 in its own environment and
+# re-created `.runtime/RPM_PAUSED` on every supervisor restart after
+# `rpm-ctl.sh resume` deleted it -- the hammer could never be resumed.
+# An empty value ("", "0", "false") therefore means "not paused".
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
   [[ -e "$rt/RPM_PAUSED" ]] && return 0
@@ -243,6 +172,6 @@ whale_rpm_paused() {
 
 if [[ "${1:-}" == "--check" ]]; then
   whale_load_env "${2:-${WHALE_ROOT:-/workspace/whale-town}}"
-  echo "env-lib: ok root=$WHALE_ROOT runtime=$RUNTIME telemetry=$DSH_TELEMETRY_MODE paused=$(whale_rpm_paused && echo 1 || echo 0) reasoning=$RPM_REASONING_EFFORT"
+  echo "env-lib: ok root=$WHALE_ROOT runtime=$RUNTIME telemetry=$DSH_TELEMETRY_MODE paused=$(whale_rpm_paused && echo 1 || echo 0)"
   exit 0
 fi

@@ -7,19 +7,6 @@ if [[ "$(basename "$HERE")" == "continuous" ]]; then
 else
   ROOT="$(dirname "$HERE")"
 fi
-# Worktree guard: if this script lives in, or WHALE_ROOT points into, a
-# checkout under .runtime/worktrees/, .runtime resolves inside the worktree and
-# the continuous run splits from the live one (stale workers, dead gates).
-worktree_guard() {
-  local bad="$1"
-  echo "[start-all] ERROR: refusing to start from a worktree ($bad)" >&2
-  echo "[start-all] .runtime would resolve inside the worktree, splitting state/locks/logs from the live runtime" >&2
-  echo "[start-all] the continuous run must be started from the main workspace:" >&2
-  echo "[start-all]   WHALE_ROOT=/workspace/whale-town bash /workspace/whale-town/scripts/continuous/start-all.sh" >&2
-  exit 1
-}
-case "$ROOT" in */.runtime/worktrees/*) worktree_guard "script dir $HERE" ;; esac
-case "${WHALE_ROOT:-}" in */.runtime/worktrees/*) worktree_guard "WHALE_ROOT=$WHALE_ROOT" ;; esac
 ROOT="${WHALE_ROOT:-$ROOT}"
 RUNTIME="$ROOT/.runtime"
 export WHALE_ROOT="$ROOT"
@@ -34,69 +21,21 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
-# Deploy the durable scripts into .runtime (the fallback copies read when
-# scripts/continuous/ is absent).  Without this the .runtime copies drift and
-# can pin old code; a failed sync aborts the start instead of running mixed.
-if [[ -x "$ROOT/scripts/continuous/sync-runtime.sh" || -f "$ROOT/scripts/continuous/sync-runtime.sh" ]]; then
-  sync_out="$RUNTIME/logs/sync-runtime.log"
-  if ! bash "$ROOT/scripts/continuous/sync-runtime.sh" >>"$sync_out" 2>&1; then
-    echo "[start-all] sync-runtime failed (see $sync_out); refusing start" >&2
-    exit 1
-  fi
-fi
-# Record the deployed fingerprint so a running supervisor can detect "runtime
-# scripts changed while I am running" and hand over to a fresh process.  Taken
-# straight after the sync so it is current even when we exit early below.
-write_deploy_fingerprint() {
-  local fp="" logged="" tmp
-  if [[ -f "${sync_out:-}" ]]; then
-    logged=$(sed -n 's/.*\[sync-runtime\] fingerprint=\([0-9a-f]\{16\}\).*/\1/p' "$sync_out" 2>/dev/null | tail -n 1 || true)
-  fi
-  # The log may be unwritable/rotated; recompute from the live .runtime copies
-  # (same 8 files and order as supervisor.sh deploy_fingerprint()).
-  if command -v sha256sum >/dev/null 2>&1; then
-    local f missing=0
-    for f in env-lib.sh dsh-worker-loop.sh supervisor.sh rpm-hammer.py \
-             rpm-consumer.py write-status.py taskboard.py git-sync-loop.sh; do
-      [[ -f "$RUNTIME/$f" ]] || missing=1
-    done
-    if (( missing == 0 )); then
-      fp=$(cd "$RUNTIME" && sha256sum env-lib.sh dsh-worker-loop.sh supervisor.sh \
-        rpm-hammer.py rpm-consumer.py write-status.py taskboard.py git-sync-loop.sh \
-        2>/dev/null | sha256sum | cut -c1-16) || fp=""
-    fi
-  fi
-  # The supervisor hashes the .runtime copies, so the recomputed value is the
-  # only one it can ever match: the sync log's fingerprint is of the SOURCE
-  # tree (identical content, but cp does not preserve mtime/size metadata the
-  # same way forever), so trusting it would report "changed" on every cycle.
-  if [[ ! "$fp" =~ ^[0-9a-f]{16}$ ]]; then
-    fp="$logged"
-  fi
-  if [[ ! "$fp" =~ ^[0-9a-f]{16}$ ]]; then
-    echo "[start-all] WARNING: could not determine deploy fingerprint; supervisor change-detection disabled" >&2
-    return 0
-  fi
-  if [[ -n "$logged" && "$logged" != "$fp" ]]; then
-    echo "[start-all] WARNING: sync log fingerprint=$logged differs from .runtime copies ($fp); using the latter" >&2
-  fi
-  tmp="$RUNTIME/workers/deploy.fingerprint.tmp.$$"
-  if printf '%s\n' "$fp" >"$tmp" 2>/dev/null && mv -f "$tmp" "$RUNTIME/workers/deploy.fingerprint" 2>/dev/null; then
-    echo "[start-all] deploy_fingerprint=$fp"
-  else
-    rm -f "$tmp" 2>/dev/null || true
-    echo "[start-all] WARNING: could not write $RUNTIME/workers/deploy.fingerprint" >&2
-  fi
-  return 0
-}
-write_deploy_fingerprint || true
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
+# The file, not an inherited variable, decides: whale_load_env() keeps an
+# inherited non-empty RPM_PAUSED=1 across `rpm-ctl.sh resume` (it only fills
+# empty variables), so this branch re-created the sentinel on every restart
+# even when the operator had explicitly resumed.  A pause is never *cleared*
+# here; only the file is (by rpm-ctl.sh), and an empty/0/false value is not a
+# pause.
 if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
   printf 'paused_at=%s reason=start-all:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+else
+  unset RPM_PAUSED
 fi
 
 if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
@@ -171,13 +110,7 @@ if [[ -e "$sup_log" && ! -w "$sup_log" ]]; then
 fi
 nohup bash "$SUP" >>"$sup_log" 2>&1 &
 echo $! >"$RUNTIME/supervisor.pid"
-# The supervisor rewrites supervisor.pid with its own $$; wait for that so the
-# reported pid is the real one instead of a fixed sleep's stale child pid.
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-  spid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
-  if [[ -n "$spid" ]] && pid_matches "$spid" "supervisor.sh"; then break; fi
-  sleep 1
-done
+sleep 2
 echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid") log=$sup_log"
 echo "[start-all] rpm_paused=$(whale_rpm_paused && echo 1 || echo 0)"
 # nudge status
