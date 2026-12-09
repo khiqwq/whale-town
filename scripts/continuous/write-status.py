@@ -2,7 +2,11 @@
 import json, os, re, time, pathlib
 from datetime import datetime, timedelta, timezone
 
-R = pathlib.Path('/workspace/whale-town/.runtime')
+# Honour WHALE_ROOT / RUNTIME.  The supervisor exports both, so a relocated or
+# sandboxed root (the wiring tests use a temp dir) silently kept reading the
+# live .runtime and never wrote status.json where it was asked to.
+ROOT = pathlib.Path(os.environ.get('WHALE_ROOT') or '/workspace/whale-town')
+R = pathlib.Path(os.environ.get('RUNTIME') or (ROOT / '.runtime'))
 W = R / 'workers'
 JST = timezone(timedelta(hours=9))
 
