@@ -110,6 +110,26 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+# Business-line ("play") prompts (farm/trade/meals/warehouse/purchase/
+# outreach/market/risk) ask for a slogan or a price line.  No consumer turns
+# those into hub state (rpm-consumer.py skips them, tools.rs::format_playbook
+# only injects entries that name a file), so queueing them here only put a row
+# on the board that can never be completed.  Kept in sync with rpm-consumer.py.
+PLAY_TAGS = frozenset(
+    {"farm", "trade", "meals", "warehouse", "purchase", "outreach", "market", "risk"}
+)
+
+
+def is_play_lane(tag: str) -> bool:
+    """True for business-line prompts (env ``RPM_CONSUMER_PLAY_LANES=0`` re-enables)."""
+    # Default ON: skip.  Only an explicit "0/false/no/off" turns the skip off,
+    # mirroring ``env_flag(name, True)`` in rpm-consumer.py.
+    raw = str(os.environ.get("RPM_CONSUMER_PLAY_LANES", "1")).strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return str(tag or "").strip().lower() in PLAY_TAGS
+
+
 def content_key(text: str) -> str:
     # ``str(text or "")`` like insight_key(): _iter_jsonl already drops non-str
     # content, but content_key is a public helper and a bare ``None`` used to
@@ -201,7 +221,9 @@ def load_consumed_keys() -> set[str]:
     """Keys a worker actually committed (``rpm-consumer.py --commit``).
 
     Accepts ``{"entries": {...}}`` (what rpm-consumer.py writes) or a bare
-    mapping.  Only entries with a truthy ``ts_consumed`` count: the consumer
+    mapping.  Entries with a truthy ``ts_consumed`` or ``rejects`` count (a
+    rejected row is terminal, never claimable again); only ``ts_consumed``
+    would leave rejected rows pending until the TTL.  The consumer
     also writes ``ts_worked`` for insights merely *dispatched* to a worker
     (``mark_dispatched``), which are not completed.  A missing or corrupt file
     means "nothing consumed yet", never an error.
@@ -225,6 +247,16 @@ def load_consumed_keys() -> set[str]:
         except (TypeError, ValueError):
             consumed = 0
         if consumed > 0:
+            keys.add(key)
+            continue
+        # A NO-WORK/不成立 verdict (rpm-consumer.py --reject) is terminal too:
+        # leaving it out of ``done`` kept the row pending until the 7d TTL, and
+        # every later worker re-claimed an answer already proven wrong.
+        try:
+            rejects = int(entry.get("rejects") or 0)
+        except (TypeError, ValueError):
+            rejects = 0
+        if rejects > 0:
             keys.add(key)
     return keys
 
@@ -301,7 +333,10 @@ def main(argv: list[str]) -> int:
         # Slogan answers ("1. 砍非核心开支 2. 加速回款催收") carry no evidence a
         # worker could verify, so they can only be answered "不成立": queueing
         # them is the same 空转 the consumer already refuses.  Same filter.
-        if SKIP_SYNTHETIC and is_synthetic_slogan(str(row.get("tag") or ""), text):
+        if SKIP_SYNTHETIC and (
+            is_synthetic_slogan(str(row.get("tag") or ""), text)
+            or is_play_lane(str(row.get("tag") or ""))
+        ):
             skipped_synthetic += 1
             continue
         item_id = content_key(text)
