@@ -101,16 +101,49 @@ while true; do
     continue
   fi
 
+  # Claim one work item from the reviewed queue before spending a run.  Without
+  # this hop every worker re-read the same static hint files and answered
+  # "答完即丢": the answer never became a claimed, committed work item.
+  section="$(timeout 30 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --wid "$WID" 2>>"$LOG" || true)"
+  claim_keys="$(printf '%s\n' "$section" | head -1 | sed -n 's/^KEYS://p')"
+  section_body="$(printf '%s\n' "$section" | tail -n +2)"
+  if [[ -z "${claim_keys// /}" ]]; then
+    # Nothing claimable: idle cheaply instead of spending a request that can
+    # only come back NO-WORK.
+    echo "$(date -Is) worker=$WID no claimable work; idle" >>"$LOG"
+    sleep "$(( BASE_SLEEP + RANDOM % 8 ))"
+    continue
+  fi
+
   started=$SECONDS
+  # dsh's real exit status, captured inside the redirect block: the
+  # `|| echo "dsh_exit:$?"` logger made the group itself exit 0, so commit vs
+  # reject could never tell a clean run from a crashed one.
+  rc_file="$RUNTIME/logs/.rc-$WID"
+  : >"$rc_file"
   {
-    echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR ===="
+    echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR keys=$claim_keys ===="
     cd "$WORKDIR"
     dsh_args=(--profile whale --approval-policy never --permission-mode danger-full-access)
     # NB: never end a `set -e` line with a failing `[[ ]] && ...` guard.
     if [[ -f "$PATCH_YML" ]]; then dsh_args+=(--patch "$PATCH_YML"); fi
     dsh_args+=(--add-dir "$ROOT" --add-dir "$WORKDIR")
-    timeout "$RUN_TIMEOUT" dsh "${dsh_args[@]}" "${TASK_BASE}$(append_hints)" || echo "dsh_exit:$?"
+    dsh_rc=0
+    timeout "$RUN_TIMEOUT" dsh "${dsh_args[@]}" "${TASK_BASE}${section_body}$(append_hints)" || dsh_rc=$?
+    echo "dsh_exit:$dsh_rc"
+    echo "$dsh_rc" >"$rc_file"
   } >>"$LOG" 2>&1 || true
+  run_rc="$(head -n1 "$rc_file" 2>/dev/null || true)"
+  [[ "$run_rc" =~ ^[0-9]+$ ]] || run_rc=1
+  # Settle the claim: a clean run commits it (one-shot, never re-fed); a failed
+  # run rejects it so the same row is not offered to every worker in a loop.
+  if (( run_rc == 0 )); then
+    timeout 30 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit \
+      --wid "$WID" --keys "$claim_keys" >>"$LOG" 2>&1 || true
+  else
+    timeout 30 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --reject \
+      --wid "$WID" --keys "$claim_keys" >>"$LOG" 2>&1 || true
+  fi
   last_elapsed=$(( SECONDS - started ))
   last_stamp="$(stamp "$RUNTIME/rpm-insights.json" "$RUNTIME/rpm/optimization.md" "$RUNTIME/dsh-focus.md")"
   # Jittered idle: base + 0..7s so 60+ workers never wake in lockstep.
