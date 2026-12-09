@@ -95,7 +95,85 @@ def main() -> int:
         assert not again.splitlines()[0][len("KEYS:"):].strip(), (
             f"committed answer was re-fed immediately:\n{again}"
         )
-    print("PASS hammer -> advisories -> consumer claim/commit")
+
+        # An answer that names a path which does not exist must say so: the
+        # worker cannot verify a location that was never written.
+        bogus = "scripts/continuous/nope.py:58 里 setattr 后重建路径"
+        assert adv.add("p2", "code", "review setattr", bogus, "stop", {}) is True
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "未核实路径" in out and "scripts/continuous/nope.py" in out, out
+        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        assert keys, out
+
+        # A real path in the answer must still reach the worker as `涉及文件`
+        # (it comes from `anchors`), never be downgraded to `未核实路径`.
+        assert adv.add("p3", "code", "review real path", "见 scripts/continuous/rpm-consumer.py 的 render_section", "stop", {}) is True
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a1"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "涉及文件：scripts/continuous/rpm-consumer.py" in out, out
+        assert "未核实路径" not in out, out
+
+        # A taskboard row is a second queue: before the relay it stayed
+        # `pending` until its TTL while every worker idled (the workflow was
+        # not connected).  Now a claimable row becomes a job, the section
+        # names the row on BOARD:, and --commit closes it.
+        for wid in ("a0", "a1", "e0", "e1"):
+            subprocess.run(
+                [sys.executable, str(CONSUMER), "--wid", wid],
+                env=env, capture_output=True, text=True, check=True,
+            )
+        board_path = Path(env["RPM_TASKBOARD_PATH"])
+        board_path.write_text(json.dumps({
+            "ts": 0,
+            "pending": [{
+                "id": "rowfarm", "tag": "farm",
+                "title": "基地3,3主粮短缺，先种主粮再扩繁",
+                "status": "pending", "ts": 1,
+            }],
+            "done": {},
+        }, ensure_ascii=False))
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "BOARD:rowfarm" in out, f"board row never became claimable:\n{out}"
+        keys = out.splitlines()[0][len("KEYS:"):].strip()
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--commit", "--wid", "a0", "--keys", keys,
+             "--board", "rowfarm"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        board = json.loads(board_path.read_text())
+        assert not board["pending"], f"settled row left on the board: {board}"
+        assert "rowfarm" in board["done"], board
+        # Settled is settled: a later ingest/claim must not re-open the row.
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
+        out = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env, capture_output=True, text=True, check=True,
+        ).stdout
+        assert not out.splitlines()[0][len("KEYS:"):].strip(), out
+    print("PASS hammer -> advisories -> consumer claim/commit; taskboard -> job -> closed")
     return 0
 
 
