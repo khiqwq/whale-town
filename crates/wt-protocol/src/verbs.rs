@@ -723,7 +723,10 @@ fn validate_param_value<R: ResidentResolver>(
                     return json!(q.as_str());
                 }
             }
-            errors.push(format!("{where_tag} 必须是 NORMAL/FINE/RARE，收到 {val}"));
+            errors.push(format!(
+                "{where_tag} 必须是 {}，收到 {val}",
+                QualityTier::expected_names()
+            ));
             val.clone()
         }
         ParamType::Resource => {

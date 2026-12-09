@@ -38,6 +38,14 @@ impl QualityTier {
         }
     }
 
+    /// Accepted spellings, `NORMAL/FINE/RARE`, derived from [`Self::ALL`].
+    ///
+    /// The error messages used to hard-code this list, so a new variant would
+    /// be parsed (from `ALL`) yet never be named in the "expected ..." hint.
+    pub fn expected_names() -> String {
+        Self::ALL.iter().map(|t| t.as_str()).collect::<Vec<_>>().join("/")
+    }
+
     /// Hunger and buff duration multiplier (`1.0`, `1.25`, `1.5`).
     pub fn multiplier(self) -> f64 {
         match self {
@@ -67,7 +75,10 @@ impl FromStr for QualityTier {
             // Report the caller's original input (trimmed), so `" rare "`-style
             // typos surface as typed.
             .ok_or_else(|| {
-                format!("invalid quality tier {trimmed:?}, expected NORMAL/FINE/RARE")
+                format!(
+                    "invalid quality tier {trimmed:?}, expected {}",
+                    Self::expected_names()
+                )
             })
     }
 }
@@ -982,6 +993,10 @@ mod tests {
         // Reports the caller's trimmed input, not the upper-cased temporary.
         assert!(err.contains("\"nope\""), "{err}");
         assert!(!err.contains("NOPE"), "{err}");
+        // The hint is derived from `ALL`, so a new variant cannot drift from it.
+        for t in QualityTier::ALL {
+            assert!(err.contains(t.as_str()), "{t}: {err}");
+        }
     }
 
     #[test]
