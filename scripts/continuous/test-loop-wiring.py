@@ -90,9 +90,53 @@ def test_consumer_network_finding():
     }
     job, reason = mod.build_job(perf, "advisories")
     assert job is not None, f"network finding dropped: {reason}"
-    slogan = {"tag": "farm", "prompt_id": "farm:1", "content": "优先种主粮再收辅料"}
+    # A play/lane answer has no repo file:line, but it *is* a verifiable claim
+    # about the live game.  Before this it was dropped as "no-evidence" (7 of 8
+    # realistic answers), so the hammer's output never reached a worker.
+    advice = {"tag": "lane", "prompt_id": "lane:2", "content": "先烤后卖，腾仓 3 格。"}
+    job3, reason3 = mod.build_job(advice, "advisories")
+    assert job3 is not None and job3["scope"] == "game", (job3, reason3)
+    # ...but a slogan / fragment with no action or priority is still dropped.
+    slogan = {"tag": "farm", "prompt_id": "farm:1", "content": "注意保持节奏，多观察"}
     job2, reason2 = mod.build_job(slogan, "advisories")
-    assert job2 is None and reason2 == "no-evidence", (job2, reason2)
+    assert job2 is None and reason2 == "no-action", (job2, reason2)
+    short = {"tag": "lane", "prompt_id": "lane:3", "content": "紧急补货下单"}
+    job4, reason4 = mod.build_job(short, "advisories")
+    assert job4 is None and reason4 == "short", (job4, reason4)
+    # A code answer with no location names nothing a worker could read.
+    vague = {"tag": "code", "prompt_id": "code:1", "content": "加缓存，注意边界。"}
+    job5, reason5 = mod.build_job(vague, "advisories")
+    assert job5 is None and reason5 == "no-anchor", (job5, reason5)
+    anchored = {"tag": "code", "prompt_id": "code:2", "content": "Cargo.toml 的 lto 改为 fat。"}
+    job6, _ = mod.build_job(anchored, "advisories")
+    assert job6 is not None and job6["scope"] == "code" and "Cargo.toml" in job6["anchors"], job6
+
+
+def test_reasoning_guard():
+    """reasoning_effort must be exactly "none" on every wire payload.
+
+    Measured: "NONE"/"off"/"" -> upstream_error (wasted call), omitted/null ->
+    thinking (wasted tokens).  Neither the hammer nor env-lib may produce
+    anything else.
+    """
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("rpm_hammer_reasoning", HERE / "rpm-hammer.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rpm_hammer_reasoning"] = mod
+    spec.loader.exec_module(mod)
+    for raw in ("none", "NONE", "None", "off", "disabled", "", " none", "low", None):
+        assert mod.normalize_reasoning_effort(raw) == "none", raw
+    assert mod.build_payload("q")["reasoning_effort"] == "none"
+    assert mod.build_payload("q", mod.FALLBACK_MAX_TOKENS)["reasoning_effort"] == "none"
+    envlib = read("env-lib.sh")
+    assert "RPM_REASONING_EFFORT" in envlib and "upstream_error" in envlib, \
+        "env-lib must document/normalise the only accepted value"
+    patch = read("dsh-codeflow.patch.yml")
+    for level in ("low", "medium", "high"):
+        assert f'{level}: "{level}"' not in patch, f"overlay re-enables thinking via {level}"
+    worker = read("dsh-worker-loop.sh")
+    assert 'PATCH_FILE="${DSH_PATCH_FILE' in worker
 
 
 def test_worktree_guard():
@@ -130,7 +174,9 @@ def main() -> int:
     test_content_seen()
     print("PASS worker content check (bluff verdicts are released)")
     test_consumer_network_finding()
-    print("PASS consumer accepts network findings, drops slogans")
+    print("PASS consumer: code findings need a location, play advice is claimable, slogans dropped")
+    test_reasoning_guard()
+    print("PASS reasoning_effort is always exactly none")
     test_worktree_guard()
     print("PASS worktree guard in sync-runtime/start-all")
     test_status_json()
