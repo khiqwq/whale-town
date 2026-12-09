@@ -68,6 +68,14 @@ fn field_rx() -> &'static FieldRegexes {
     })
 }
 
+/// Shared filter for all three prompt-scanning regex passes: reject the known non-answer
+/// credential/meta fields. Previously only `brace_field` applied `NOT_FIELDS`, while
+/// `tick_field` (whitelist) and `cn_field` (no filter) disagreed, so the same prompt could
+/// resolve to different fields depending on wording.
+fn accept_field(s: &str) -> bool {
+    !NOT_FIELDS.contains(&s)
+}
+
 /// Extract the answer JSON field name expected by Stage 1 / Stage 2 `/auth/verify`.
 pub fn answer_field(res: &Value) -> Option<String> {
     let rx = field_rx();
@@ -83,7 +91,7 @@ pub fn answer_field(res: &Value) -> Option<String> {
     for caps in rx.brace_field.captures_iter(p) {
         if let Some(m) = caps.get(1) {
             let s = m.as_str();
-            if !NOT_FIELDS.contains(&s) {
+            if accept_field(s) {
                 return Some(s.to_string());
             }
         }
@@ -91,15 +99,17 @@ pub fn answer_field(res: &Value) -> Option<String> {
     for caps in rx.tick_field.captures_iter(p) {
         if let Some(m) = caps.get(1) {
             let s = m.as_str();
-            if FIELD_KEYS.contains(&s) {
+            if accept_field(s) {
                 return Some(s.to_string());
             }
         }
     }
-    if let Some(caps) = rx.cn_field.captures(p) {
+    // Loop (not `captures`) so a leading non-field name such as `字段 temp_token` still falls
+    // through to the next candidate instead of aborting the whole Chinese-field pass.
+    for caps in rx.cn_field.captures_iter(p) {
         if let Some(m) = caps.get(1) {
             let s = m.as_str();
-            if !NOT_FIELDS.contains(&s) {
+            if accept_field(s) {
                 return Some(s.to_string());
             }
         }
@@ -1197,18 +1207,29 @@ mod tests {
     }
 
     #[test]
-    fn answer_field_skips_non_field_names_on_every_path() {
-        let cn = |prompt: &str| {
-            answer_field(&serde_json::json!({ "challenge_prompt": prompt }))
-        };
-        // The 字段 path must not hand back a non-field token such as model_name.
-        assert_eq!(cn("请按字段 `model_name` 回复").as_deref(), None);
-        assert_eq!(cn("请按字段 `answer` 回复").as_deref(), Some("answer"));
-        // Brace path rejects NOT_FIELDS.
-        assert_eq!(cn(r#"返回 {"temp_token":"x"} 即可"#).as_deref(), None);
-        assert_eq!(cn(r#"返回 {"solution":"x"} 即可"#).as_deref(), Some("solution"));
-        // Ticked path only accepts FIELD_KEYS, so an arbitrary identifier falls
-        // through to the bare-substring scan instead of being returned as-is.
-        assert_eq!(cn("写入 `foo` 字段").as_deref(), None);
+    fn answer_field_skips_non_field_names_in_all_three_passes() {
+        let p = |prompt: &str| json!({ "challenge_prompt": prompt });
+        // Explicit `answer_field` always wins.
+        assert_eq!(
+            answer_field(&json!({ "answer_field": "value", "challenge_prompt": "字段 reply" }))
+                .as_deref(),
+            Some("value")
+        );
+        // `cn_field` must not stop on a non-field name; it falls through to the next candidate.
+        assert_eq!(
+            answer_field(&p("字段 temp_token 然后 字段 verdict")).as_deref(),
+            Some("verdict")
+        );
+        // A lone non-field name yields no answer instead of the wrong field.
+        assert_eq!(answer_field(&p("字段 temp_token")).as_deref(), None);
+        // Backtick and brace passes now share the same NOT_FIELDS filter.
+        assert_eq!(
+            answer_field(&p("`nickname` then `solution`")).as_deref(),
+            Some("solution")
+        );
+        assert_eq!(
+            answer_field(&p(r#"{"model_name":"x"} {"verdict":"y"}"#)).as_deref(),
+            Some("verdict")
+        );
     }
 }

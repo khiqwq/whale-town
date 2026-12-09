@@ -1038,10 +1038,12 @@ class ResponseStore:
     One line per unique (prompt_id, content) pair.  The file is loaded lazily
     so restarts keep deduplicating against what is already on disk, and is
     truncated to its newest tail once it grows past RPM_RESPONSES_MAX_BYTES.
+    ``path`` is only the import-time default; readers (taskboard.py) follow
+    ``build_stats_payload()["responses_path"]``, so re-point both together.
     """
 
-    def __init__(self, path: str = RESPONSES_PATH) -> None:
-        self.path = path
+    def __init__(self, path: str | None = None) -> None:
+        self.path = path or RESPONSES_PATH
         self.lock = threading.Lock()
         self.seen: set[str] = set()
         # prompt_id -> key -> hits, in insertion order (bounded by eviction).
