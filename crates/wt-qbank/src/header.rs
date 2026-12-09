@@ -85,12 +85,17 @@ pub fn strip_exam_header(prompt: &str) -> String {
     let mut s = strip_header_only(prompt);
     let rx = header_rx();
     loop {
-        let prev = s.clone();
-        s = rx.trailing_paren_hint.replace(&s, "").trim().to_string();
-        s = rx.trailing_sentence_hint.replace(&s, "").trim().to_string();
-        if s == prev {
+        // Pass the borrows straight through: `replace` already allocates the next `String`,
+        // so the old `prev = s.clone()` was a redundant full-string copy just to detect no-op.
+        let next = rx
+            .trailing_sentence_hint
+            .replace(&rx.trailing_paren_hint.replace(&s, "").trim(), "")
+            .trim()
+            .to_string();
+        if next == s {
             break;
         }
+        s = next;
     }
     s
 }

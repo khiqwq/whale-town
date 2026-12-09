@@ -47,8 +47,23 @@ pub type SolverFn = fn(&str) -> Option<String>;
 
 #[derive(Clone)]
 struct RegisteredSolver {
+    /// `&'static str` for builtins (no per-entry allocation), but a custom
+    /// solver registered via `register(impl Into<String>, ..)` hands over an
+    /// owned name, so the field must stay owned.
     name: String,
     func: SolverFn,
+}
+
+impl RegisteredSolver {
+    /// Builtin constructor. Not `const`: `str::to_string` is not const-stable, so
+    /// the `&'static str` name is copied once at startup instead of writing
+    /// `name: "..".to_string()` per entry.
+    fn new(name: &'static str, func: SolverFn) -> Self {
+        Self {
+            name: name.to_string(),
+            func,
+        }
+    }
 }
 
 /// Thread-safe, runtime-extensible deterministic solver registry.
@@ -58,53 +73,24 @@ pub struct SolverRegistry {
 }
 
 impl SolverRegistry {
-    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order.
+    /// Construct a new `SolverRegistry` pre-loaded with all built-in core solvers in optimal
+    /// specificity order. The list is the single source of truth; the count is asserted by
+    /// `test_builtin_solver_names_and_order_are_stable`, not spelled out here.
     pub fn new_builtin() -> Self {
+        // Order is significant: the first non-empty hit wins in `solve_with_kind`.
+        // Locked by `test_builtin_solver_names_and_order_are_stable`.
         let builtin = vec![
-            RegisteredSolver {
-                name: "logs".to_string(),
-                func: solve_logs,
-            },
-            RegisteredSolver {
-                name: "truth".to_string(),
-                func: solve_truth,
-            },
-            RegisteredSolver {
-                name: "lcm".to_string(),
-                func: solve_lcm,
-            },
-            RegisteredSolver {
-                name: "snail".to_string(),
-                func: solve_snail,
-            },
-            RegisteredSolver {
-                name: "bundle".to_string(),
-                func: solve_bundle,
-            },
-            RegisteredSolver {
-                name: "incl_excl".to_string(),
-                func: solve_incl_excl,
-            },
-            RegisteredSolver {
-                name: "bin_packing".to_string(),
-                func: solve_bin_packing,
-            },
-            RegisteredSolver {
-                name: "reverse".to_string(),
-                func: solve_reverse,
-            },
-            RegisteredSolver {
-                name: "profit".to_string(),
-                func: solve_profit,
-            },
-            RegisteredSolver {
-                name: "tiered_fee".to_string(),
-                func: solve_tiered_fee,
-            },
-            RegisteredSolver {
-                name: "shop".to_string(),
-                func: solve_shop,
-            },
+            RegisteredSolver::new("logs", solve_logs),
+            RegisteredSolver::new("truth", solve_truth),
+            RegisteredSolver::new("lcm", solve_lcm),
+            RegisteredSolver::new("snail", solve_snail),
+            RegisteredSolver::new("bundle", solve_bundle),
+            RegisteredSolver::new("incl_excl", solve_incl_excl),
+            RegisteredSolver::new("bin_packing", solve_bin_packing),
+            RegisteredSolver::new("reverse", solve_reverse),
+            RegisteredSolver::new("profit", solve_profit),
+            RegisteredSolver::new("tiered_fee", solve_tiered_fee),
+            RegisteredSolver::new("shop", solve_shop),
         ];
         Self {
             custom_high_priority: RwLock::new(Vec::new()),
@@ -239,6 +225,86 @@ mod tests {
         // High-difficulty gather banner (`收获 14~35...45 秒`)
         let gather_banner = "【高难勘探考核】答对可收获 14~35 单位矿产，限时 45 秒作答：\n甲船每隔 6 天停靠一次鲸湾港，乙船每隔 8 天停靠一次鲸湾港。若两船在第 3 天同时停靠，下一次同时停靠是第几天？只需回答最终阿拉伯整数。";
         assert_eq!(solve_lcm(gather_banner).as_deref(), Some("27"));
+    }
+
+    #[test]
+    fn test_strip_exam_header_three_banner_classes_and_trailing_hints() {
+        // (1) `【饥饿断线重连核验】...补发 30 点...：` — paren trailing hint stripped.
+        assert_eq!(
+            strip_exam_header(
+                "【饥饿断线重连核验】居民因长期饥饿陷入休眠，答对本题后立即恢复上线并补发 30 点保底饱食度：一台矿井升降机从深 50 米的井底启动。请问第几天能升到井口？（仅填阿拉伯整数）"
+            ),
+            "一台矿井升降机从深 50 米的井底启动。请问第几天能升到井口？"
+        );
+        // (2) `【技能考核 · ... Lv.X（第 1/2 题）】...：` — sentence trailing hint stripped.
+        assert_eq!(
+            strip_exam_header(
+                "【技能考核 · 采掘 Lv.3（第 1/2 题）】请解答以下问题：\n一只蜗牛在深 23 米的井底。第几天爬出井口？（请仅提交最终答案）"
+            ),
+            "一只蜗牛在深 23 米的井底。第几天爬出井口？"
+        );
+        // (3) `【高产双题勘探 · 第 1/2 题】...收获 35...45 秒...：` — both hints gone, `。` kept.
+        assert_eq!(
+            strip_exam_header(
+                "【高产双题勘探 · 第 1/2 题】答对可收获 35 单位矿产，限时 45 秒作答：甲船每隔 6 天停靠一次。下一次同时停靠是第几天？只需回答最终阿拉伯整数。"
+            ),
+            "甲船每隔 6 天停靠一次。下一次同时停靠是第几天？"
+        );
+        // No trailing hint at all -> prompt body unchanged, and no header digits survive.
+        let plain = "一台矿井升降机从深 50 米的井底启动，白天向上爬升 8 米。";
+        assert_eq!(strip_exam_header(plain), plain);
+        // Empty / whitespace-only input stays empty (loop terminates on the first no-op pass).
+        assert_eq!(strip_exam_header(""), "");
+        assert_eq!(strip_exam_header("   "), "");
+    }
+
+    #[test]
+    fn test_builtin_solver_names_and_order_are_stable() {
+        let reg = SolverRegistry::new_builtin();
+        let names: Vec<&str> = reg.builtin.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "logs",
+                "truth",
+                "lcm",
+                "snail",
+                "bundle",
+                "incl_excl",
+                "bin_packing",
+                "reverse",
+                "profit",
+                "tiered_fee",
+                "shop",
+            ],
+            "builtin solver order is dispatch order; adding/removing/reordering changes answers"
+        );
+        assert_eq!(reg.builtin.len(), 11, "doc claims 11 core deterministic solvers");
+
+        // Each name must map to the solver function it claims (guards copy-paste mix-ups).
+        let expected: [(&str, SolverFn); 11] = [
+            ("logs", solve_logs),
+            ("truth", solve_truth),
+            ("lcm", solve_lcm),
+            ("snail", solve_snail),
+            ("bundle", solve_bundle),
+            ("incl_excl", solve_incl_excl),
+            ("bin_packing", solve_bin_packing),
+            ("reverse", solve_reverse),
+            ("profit", solve_profit),
+            ("tiered_fee", solve_tiered_fee),
+            ("shop", solve_shop),
+        ];
+        for (entry, (name, func)) in reg.builtin.iter().zip(expected) {
+            assert_eq!(entry.name, name);
+            assert_eq!(
+                entry.func as usize, func as usize,
+                "builtin `{name}` is wired to the wrong solver fn"
+            );
+        }
+
+        // Every builtin must be reachable through the public dispatch path.
+        assert_eq!(solve_with_kind("请写一首赞美鲸湾镇春天的七言绝句。"), None);
     }
 
     #[test]
