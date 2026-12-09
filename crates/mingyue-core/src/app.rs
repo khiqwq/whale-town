@@ -190,7 +190,12 @@ impl MingyueApp {
         let policy = Arc::new(Policy::new(&state_dir, dirty.clone()));
         let world = Arc::new(WorldCache::new(&state_dir, dirty.clone()));
 
-        let cred_store = Arc::new(CredentialStore::new(&cred_dir));
+        let cred_store = Arc::new(CredentialStore::try_new(&cred_dir).map_err(|e| {
+            format!(
+                "CredentialStore warm-up failed for {}: {e}",
+                cred_dir.display()
+            )
+        })?);
         let client_cfg = ClientConfig::default()
             .with_base_url(&town_url)
             .with_backoff_scale(if opts.demo { 0.05 } else { 1.0 });

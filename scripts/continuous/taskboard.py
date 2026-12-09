@@ -110,6 +110,26 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+# Business-line ("play") prompts (farm/trade/meals/warehouse/purchase/
+# outreach/market/risk) ask for a slogan or a price line.  No consumer turns
+# those into hub state (rpm-consumer.py skips them, tools.rs::format_playbook
+# only injects entries that name a file), so queueing them here only put a row
+# on the board that can never be completed.  Kept in sync with rpm-consumer.py.
+PLAY_TAGS = frozenset(
+    {"farm", "trade", "meals", "warehouse", "purchase", "outreach", "market", "risk"}
+)
+
+
+def is_play_lane(tag: str) -> bool:
+    """True for business-line prompts (env ``RPM_CONSUMER_PLAY_LANES=0`` re-enables)."""
+    # Default ON: skip.  Only an explicit "0/false/no/off" turns the skip off,
+    # mirroring ``env_flag(name, True)`` in rpm-consumer.py.
+    raw = str(os.environ.get("RPM_CONSUMER_PLAY_LANES", "1")).strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    return str(tag or "").strip().lower() in PLAY_TAGS
+
+
 def content_key(text: str) -> str:
     # ``str(text or "")`` like insight_key(): _iter_jsonl already drops non-str
     # content, but content_key is a public helper and a bare ``None`` used to
@@ -301,7 +321,10 @@ def main(argv: list[str]) -> int:
         # Slogan answers ("1. 砍非核心开支 2. 加速回款催收") carry no evidence a
         # worker could verify, so they can only be answered "不成立": queueing
         # them is the same 空转 the consumer already refuses.  Same filter.
-        if SKIP_SYNTHETIC and is_synthetic_slogan(str(row.get("tag") or ""), text):
+        if SKIP_SYNTHETIC and (
+            is_synthetic_slogan(str(row.get("tag") or ""), text)
+            or is_play_lane(str(row.get("tag") or ""))
+        ):
             skipped_synthetic += 1
             continue
         item_id = content_key(text)
