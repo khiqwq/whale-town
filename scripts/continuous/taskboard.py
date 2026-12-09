@@ -43,9 +43,6 @@ BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.js
 CONSUMED = os.environ.get(
     "RPM_CONSUMED_PATH", os.path.join(RUNTIME, "rpm", "consumed.json")
 )
-MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
-TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
-MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
 
 
 def _env_int(name: str, default: int, low: int, high: int) -> int:
@@ -66,6 +63,13 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
         )
         value = default
     return max(low, min(high, value))
+
+
+# Bounds keep the old ``max()`` floors; the ceilings stop a junk-but-parseable
+# env (e.g. RPM_TASKBOARD_MAX=999999999) from turning the board into prompt bloat.
+MAX_ITEMS = _env_int("RPM_TASKBOARD_MAX", 24, 1, 200)
+TTL_SEC = _env_int("RPM_TASKBOARD_TTL_SEC", 7 * 86400, 60, 365 * 86400)
+MIN_LEN = _env_int("RPM_TASKBOARD_MIN_LEN", 6, 4, 200)
 
 
 # Pending titles are re-injected into every dsh prompt; keep them short enough
