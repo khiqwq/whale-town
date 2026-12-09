@@ -35,6 +35,10 @@ DSH_EDIT_WORKERS=2
 DSH_WORKER_SLEEP_SEC=5
 # Longer poll while the hammer is paused (nothing new can be published).
 DSH_PAUSED_IDLE_SEC=120
+# After a run that settled nothing (no-work / released): a re-claim of the
+# same job within seconds would only re-run it.  120s keeps a live queue
+# moving while making an empty queue near-free.
+DSH_NOOP_BACKOFF_SEC=120
 DSH_WORKER_JITTER_SEC=5
 DSH_WORKER_MAX_RUNS=50
 DSH_RUN_TIMEOUT_SEC=1800
@@ -144,13 +148,15 @@ whale_load_env() {
   # the parent environment is overridden here (one place, every loop sources
   # this file); the dsh overlay scripts/continuous/dsh-codeflow.patch.yml pins
   # the same value for every `dsh` run.
-  case "${RPM_REASONING_EFFORT:-none}" in
-    ''|none|None|NONE|off|0|false) RPM_REASONING_EFFORT=none ;;
-    *)
-      echo "env-lib: forcing RPM_REASONING_EFFORT=none (was '${RPM_REASONING_EFFORT}'; thinking wastes max_tokens)" >&2
-      RPM_REASONING_EFFORT=none
-      ;;
-  esac
+  # Only the exact lowercase "none" is accepted by CodeFlow: "NONE"/"off"/
+  # " none"/"" come back as {"error":{"code":"upstream_error"}} (wasted call)
+  # and an omitted field makes the model think (wasted tokens).  One rule.
+  if [[ "${RPM_REASONING_EFFORT:-}" != "none" ]]; then
+    if [[ -n "${RPM_REASONING_EFFORT:-}" && "${RPM_REASONING_EFFORT}" != "none" ]]; then
+      echo "env-lib: forcing RPM_REASONING_EFFORT=none (was '${RPM_REASONING_EFFORT}'; any other value wastes the request)" >&2
+    fi
+    RPM_REASONING_EFFORT=none
+  fi
   export RPM_REASONING_EFFORT
   # Cheap pre-call guard: a direct CodeFlow caller may test this before sending.
   whale_reasoning_ok() { [[ "${RPM_REASONING_EFFORT:-none}" == "none" ]]; }
