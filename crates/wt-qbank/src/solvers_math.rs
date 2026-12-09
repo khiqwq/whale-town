@@ -49,10 +49,9 @@ fn crt_combine(a1: u64, m1: u64, a2: u64, m2: u64) -> Option<(u64, u64)> {
     let m1g = m1 / g;
     let m2g = m2 / g;
     let modulus = m1g.checked_mul(m2)?;
-    if m2g == 1 {
-        return Some((a1 % modulus, modulus));
-    }
-    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g).
+    // Solve (m1/g) * t ≡ (a2-a1)/g (mod m2/g). No separate `m2g == 1` shortcut:
+    // `egcd_i128(m1g % 1, 1)` yields `inv == 1` and `t == 0`, so this general path
+    // already returns `(a1.rem_euclid(modulus), modulus)` there.
     let (_, inv, _) = egcd_i128((m1g % m2g) as i128, m2g as i128);
     let t = ((diff / (g as i128)).rem_euclid(m2g as i128) * inv.rem_euclid(m2g as i128))
         % (m2g as i128);
@@ -131,7 +130,11 @@ pub fn solve_lcm(prompt: &str) -> Option<String> {
         return None;
     }
 
-    let step = intervals.iter().fold(1u64, |acc, &v| lcm(acc, v));
+    // `lcm` saturates on overflow, which would silently emit a wrong "next
+    // rendezvous" day; fail like `crt_combine` does instead of guessing.
+    let step = intervals
+        .iter()
+        .try_fold(1u64, |acc, &v| acc.checked_div(gcd(acc, v))?.checked_mul(v))?;
     if step == 0 {
         return None;
     }
@@ -982,23 +985,30 @@ fn solve_two_sets(body: &str) -> Option<String> {
     )
     .unwrap();
 
+    // Byte ranges of the `N 人` counts that belong to a *set*, not to the population.
+    // `tot_re` below also matches `共有 N 人`, so without this a phrase such as
+    // `…北上天津卫的本地船长共有12人` would be misread as "there are 12 people in total".
+    let mut set_spans: Vec<(usize, usize)> = Vec::new();
+
     let mut sets: Vec<(String, i64)> = set_re1
         .captures_iter(body)
         .filter_map(|c| {
-            Some((
-                c.get(2)?.as_str().to_string(),
-                c.get(1)?.as_str().parse::<i64>().ok()?,
-            ))
+            let name = c.get(2)?.as_str().to_string();
+            let count = c.get(1)?.as_str().parse::<i64>().ok()?;
+            set_spans.push((c.get(1)?.start(), c.get(0)?.end()));
+            Some((name, count))
         })
         .collect();
     if sets.len() < 2 {
+        sets.clear();
+        set_spans.clear();
         sets = set_re2
             .captures_iter(body)
             .filter_map(|c| {
-                Some((
-                    c.get(1)?.as_str().to_string(),
-                    c.get(2)?.as_str().parse::<i64>().ok()?,
-                ))
+                let name = c.get(1)?.as_str().to_string();
+                let count = c.get(2)?.as_str().parse::<i64>().ok()?;
+                set_spans.push((c.get(2)?.start(), c.get(0)?.end()));
+                Some((name, count))
             })
             .collect();
     }
@@ -1035,8 +1045,14 @@ fn solve_two_sets(body: &str) -> Option<String> {
         r"(?:商会有|共有|单位有|班有|全班|总共有?|访问了?|调查了?|统计了?|采访了?|询问了?)\s*(\d+)\s*(?:名|位|个|人|家|户)",
     )
     .unwrap();
+    // First `N 人` that is *not* already owned by a set match: the earliest such
+    // match is the population clause, later ones are the per-set counts.
     let total = tot_re
-        .captures(body)
+        .captures_iter(body)
+        .find(|c| match c.get(0) {
+            Some(m) => !set_spans.iter().any(|&(s, e)| s < m.end() && m.start() < e),
+            None => false,
+        })
         .and_then(|c| c.get(1)?.as_str().parse::<i64>().ok());
 
     // Neither (`还有 N 人既不...` / `两样都不会的有 N 人` / `都不经营的有 N 人`)
@@ -1530,14 +1546,17 @@ fn solve_port_fee(body: &str) -> Option<String> {
             fee -= cc.get(1)?.as_str().parse::<f64>().ok()?;
         }
     } else if body.contains("是公会成员") && !body.contains("不是公会成员") {
-        let half_re = Regex::new(r"半价减免[（(]即减\s*(\d+)").unwrap();
-        let relief = half_re
+        // Only apply relief when the question explicitly states the amount;
+        // guessing `base * 0.5` silently invents a discount on unrelated prompts.
+        let half_re = Regex::new(r"半价减免[（(]即减\s*(\d+(?:\.\d+)?)\s*元?[）)]").unwrap();
+        if let Some(relief) = half_re
             .captures(body)
             .and_then(|c| c.get(1)?.as_str().parse::<f64>().ok())
-            .unwrap_or(base * 0.5);
-        let cancel_guild = body.contains("取消公会减免") && is_overweight && is_night;
-        if !cancel_guild {
-            fee -= relief;
+        {
+            let cancel_guild = body.contains("取消公会减免") && is_overweight && is_night;
+            if !cancel_guild {
+                fee -= relief;
+            }
         }
     }
 
@@ -1974,4 +1993,60 @@ pub fn solve_extra_math(prompt: &str) -> Option<(String, &'static str)> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod port_fee_tests {
+    use super::solve_port_fee;
+
+    fn body(relief: &str) -> String {
+        format!(
+            "鲸港入港规章：基础入港费为 200 鲸币；运载 10 单位以内不额外收费，\
+             严格超过 10 单位的，加收超重费 50 鲸币。该船是公会成员{relief}。"
+        )
+    }
+
+    #[test]
+    fn guild_member_with_explicit_relief_is_deducted() {
+        // 200 (base) + 50 (overweight, 12 > 10) - 30 (relief) = 220
+        let p = body("，享半价减免（即减 30 元）").replace("运载 10 单位以内", "运载 12 单位");
+        assert_eq!(solve_port_fee(&p).as_deref(), Some("220"));
+    }
+
+    #[test]
+    fn guild_member_without_relief_phrase_is_not_halved() {
+        // No stated relief -> must NOT silently apply base * 0.5.
+        let p = body("").replace("运载 10 单位以内", "运载 12 单位");
+        assert_eq!(solve_port_fee(&p).as_deref(), Some("250"));
+    }
+}
+
+#[cfg(test)]
+mod incl_excl_tests {
+    use super::solve_incl_excl;
+
+    // `…共有 N 人` is matched by BOTH the set extractor and `tot_re`. Only the
+    // population clause (`共有40人，`) has no set verb in front of it, so it is
+    // the one that must feed `total`; the set counts belong to `set_re2`.
+    const SET_PHRASE: &str = "远航南洋的本地船长共有18人，北上天津卫的本地船长共有12人。";
+
+    #[test]
+    fn set_count_phrase_is_not_mistaken_for_total() {
+        // Population 40, |A|=18, |B|=12, |A∩B|=6 => union = 24.
+        // Before the fix `tot_re` read B's own count (`…共有12人`) as the
+        // population, so union came out as 12 - 6 = 6 and `…都不…` answered 6
+        // instead of 16.
+        let p = format!("某港共有40人，{SET_PHRASE}同时远航南洋和北上天津卫的有6人。\
+                         问两样都不会的有多少人？");
+        assert_eq!(solve_incl_excl(&p).as_deref(), Some("16"));
+    }
+
+    #[test]
+    fn set_count_phrase_with_total_equal_to_set_is_still_rejected() {
+        // Same shape with population 12: |A|+|B|=30 > 12 is impossible, so the
+        // solver must decline rather than emit a number.
+        let p = format!("某港共有12人，{SET_PHRASE}同时远航南洋和北上天津卫的有6人。\
+                         问两样都不会的有多少人？");
+        assert_eq!(solve_incl_excl(&p), None);
+    }
 }
