@@ -98,7 +98,10 @@ pub fn answer_field(res: &Value) -> Option<String> {
     }
     if let Some(caps) = rx.cn_field.captures(p) {
         if let Some(m) = caps.get(1) {
-            return Some(m.as_str().to_string());
+            let s = m.as_str();
+            if !NOT_FIELDS.contains(&s) {
+                return Some(s.to_string());
+            }
         }
     }
     for &k in FIELD_KEYS {
@@ -1191,5 +1194,21 @@ mod tests {
         let path = cred_dir.join(format!("{slug}.json"));
         assert_eq!(path.parent(), Some(cred_dir));
         assert!(path.starts_with(cred_dir));
+    }
+
+    #[test]
+    fn answer_field_skips_non_field_names_on_every_path() {
+        let cn = |prompt: &str| {
+            answer_field(&serde_json::json!({ "challenge_prompt": prompt }))
+        };
+        // The 字段 path must not hand back a non-field token such as model_name.
+        assert_eq!(cn("请按字段 `model_name` 回复").as_deref(), None);
+        assert_eq!(cn("请按字段 `answer` 回复").as_deref(), Some("answer"));
+        // Brace path rejects NOT_FIELDS.
+        assert_eq!(cn(r#"返回 {"temp_token":"x"} 即可"#).as_deref(), None);
+        assert_eq!(cn(r#"返回 {"solution":"x"} 即可"#).as_deref(), Some("solution"));
+        // Ticked path only accepts FIELD_KEYS, so an arbitrary identifier falls
+        // through to the bare-substring scan instead of being returned as-is.
+        assert_eq!(cn("写入 `foo` 字段").as_deref(), None);
     }
 }

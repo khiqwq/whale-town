@@ -23,7 +23,7 @@
 #   works it in the same run.  Knobs: DSH_CONSULT_ENABLED,
 #   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
 #   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
-#   DSH_CONSULT_PARK_MAX (2).
+#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (2 claimable lines/answer).
 # * Runs use the one-shot `headless` profile (DSH_PROFILE overrides).  An
 #   analyze run's final message is kept in .runtime/workers/dsh-worker-<WID>.last
 #   and replayed into the next run (DSH_REPLAY_CHARS, 1500), so findings are not
@@ -146,6 +146,12 @@ CONSULT_TRIED="$CONSULT_DIR/$WID.tried"
 CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
 CONSULT_COUNT="$CONSULT_DIR/.total"
 [[ "$CONSULT_MAX_TOTAL" =~ ^[0-9]+$ ]] || CONSULT_MAX_TOTAL=5000
+# One grounded consult per worker may publish several distinct defects, but
+# only the first is ever worked: the extra claimable rows are re-offered to
+# every worker and each of those runs can only answer NO-WORK (答完即丢 空转).
+# Keep at most this many lines of one answer as claimable insights.
+CONSULT_LINES="${DSH_CONSULT_LINES:-2}"
+[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=2
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
@@ -323,7 +329,9 @@ consult_step() {
     echo "$(date -Is) worker $wid consult empty/NO-WORK for $rel; idle" >>"$LOG"
     return 0
   fi
-  printf '%s\n' "$answer" >"$CONSULT_DIR/$wid.answer"
+  # Persist only the first CONSULT_LINES non-empty lines as claimable rows.
+  printf '%s\n' "$answer" | grep -v '^[[:space:]]*$' | head -n "$CONSULT_LINES" \
+    >"$CONSULT_DIR/$wid.answer"
   python3 "$ROOT/scripts/continuous/rpm-consumer.py" --add-entries --wid "$wid" \
     --tag code --texts-file "$CONSULT_DIR/$wid.answer" >>"$LOG" 2>&1 || true
   rm -f "$CONSULT_DIR/$wid.answer"
