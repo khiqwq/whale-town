@@ -349,11 +349,19 @@ impl Brains {
                 .clone()
                 .or_else(|| mg_lane_ov.and_then(|o| o.model.clone()))
                 .unwrap_or_else(|| mg.model.clone());
-            let chosen_effort = lane_effort
-                .clone()
-                .or_else(|| mg_lane_ov.and_then(|o| o.effort.clone()))
-                .or_else(|| mg.default_effort.clone())
-                .or_else(|| g.base_llm.effort.clone());
+            // Lanes/magpie may still *configure* an effort, but the wire value
+            // is always "none" (thinking burns the answer budget on CodeFlow).
+            let chosen_effort = Some(
+                crate::llm::wire_reasoning_effort(
+                    lane_effort
+                        .clone()
+                        .or_else(|| mg_lane_ov.and_then(|o| o.effort.clone()))
+                        .or_else(|| mg.default_effort.clone())
+                        .or_else(|| g.base_llm.effort.clone())
+                        .as_deref(),
+                )
+                .to_string(),
+            );
 
             let client = LlmClient::from_config(&json!({
                 "base_url": mg.base_url,
@@ -375,7 +383,9 @@ impl Brains {
             } else {
                 g.base_llm.clone()
             };
-            let eff = lane_effort.or_else(|| g.base_llm.effort.clone());
+            let eff = Some(
+                crate::llm::wire_reasoning_effort(lane_effort.as_deref()).to_string(),
+            );
             return (Some(client), eff);
         }
 
@@ -1308,7 +1318,7 @@ async fn compress_journal_with_llm(
         json!({"role": "system", "content": "你是简练的团队档案员，只输出合并后的摘要正文。"}),
         json!({"role": "user", "content": prompt}),
     ];
-    let (resp, _) = llm.chat(&msgs, &[], None, Some("low"), None).await.ok()?;
+    let (resp, _) = llm.chat(&msgs, &[], None, Some(crate::llm::DEFAULT_REASONING_EFFORT), None).await.ok()?;
     resp.get("content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())

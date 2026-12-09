@@ -1,66 +1,60 @@
 #!/usr/bin/env python3
-"""Feed CodeFlow insights from the RPM hammer to individual dsh workers.
+"""Turn CodeFlow answers into *jobs* that a dsh worker actually settles.
 
-The hammer (rpm-hammer.py) publishes deduped, hit-ranked insight texts to
-``.runtime/rpm-insights.json`` and a short focus list to
-``.runtime/dsh-focus.md`` (plus ``.runtime/rpm/optimization.md``).  This tool
-turns them into a deterministic, *disjoint* per-worker task section so 6-8
-dsh workers do not all chase the same two lines, and tracks which insight a
-worker already consumed so a response is used at most once per reuse window.
+Why this file exists
+--------------------
+The hammer publishes up to tens of thousands of unique answers (play advice,
+code findings, ...).  Most of them are short, non-verifiable advice; a few are
+concrete findings.  The old pipeline fed ranked ``rpm-insights.json`` rows to
+dsh workers and committed them after *one* run, so:
 
-Modes
------
-    rpm-consumer.py --wid a3
-        Print a task section for worker ``a3``.  The first line is
-        ``KEYS:<k1>,<k2>``; the rest is the prompt text.  With no claimable
-        insight the section is empty (the worker must then idle instead of
-        spending a request that can only be discarded).  This is read-only.
+* the same advice was re-fed every reuse window and re-answered forever
+  (答完即丢 / 空转), and
+* a run could "settle" advice it never actually checked (bluff commits).
 
-    rpm-consumer.py --wid a3 --out PATH
-        Same, written atomically to PATH (used by dsh-worker-loop.sh).
+This tool keeps a durable, newline-delimited job store
+(``.runtime/rpm/jobs.jsonl``) in which **every job carries the evidence it must
+verify** (the exact prompt that produced the answer, a file anchor, or a source
+line).  A job is settled by exactly one verdict:
 
-    rpm-consumer.py --claim --wid a3 [--out PATH]
-        Same as ``--wid`` but records an idempotent claim, so the supervisor's
-        ``--peek`` sees that this worker is *about* to spend a request.
+    applied   the run changed the worktree and named the evidence
+    rejected  the evidence did not hold (「不成立」 + why)
+    no-work   the evidence held but no edit was warranted (quoted evidence)
 
-    rpm-consumer.py --peek [--wid a3] --json
-        Machine summary for orchestration (supervisor gate / write-status):
-        ``{"claimable": n, "pending": n, "done": n, "waiters": [...]}``.
-        ``claimable`` counts insights this worker could take right now.
+A job without verifiable evidence is never handed to a worker: no claimable
+job means no dsh run, so no request is spent on something that can only be
+discarded.  Completed jobs never come back (``RPM_MAX_WORK_CYCLES``, default
+1); a claim that was never committed (timeout/crash) is released after
+``RPM_CLAIM_TTL_SEC`` so the item is retried instead of being lost.
 
-    rpm-consumer.py --commit --wid a3 --keys k1,k2 [--verdict applied|rejected|no-work]
-        Mark those insights consumed by ``a3`` (call after a dsh run, whatever
-        its outcome).  ``applied``/``rejected`` additionally close the matching
-        taskboard rows, so the same insight never re-enters the queue.
-        Also accepts ``--keys-file PATH`` or ``--keys -`` (stdin).
+Commands
+--------
+    rpm-consumer.py --wid a3 --claim --out PATH
+        Pick + claim one job for the run about to start and write the section
+        (first line ``KEYS:<job id>``).  Empty section == nothing to do.
 
-    rpm-consumer.py --verdict applied|rejected --id ID [--note TEXT]
-        Record a verdict for one taskboard row id.
+    rpm-consumer.py --wid a3 --claim --print
+        Same, to stdout (dry-run / tests).
 
-    rpm-consumer.py --status
-        Print a short JSON summary (for debugging / write-status).
+    rpm-consumer.py --commit --wid a3 --keys JOBID --verdict applied \
+        --evidence "scripts/x.sh:12 ..."
+        Settle the job.  ``applied`` without ``--evidence`` is downgraded to
+        ``no-work``: a claim is only worth as much as its evidence.
 
-Selection
----------
-* insights are sorted by ``(-hits, -ts, tag)``;
-* ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
-* worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
-  ``DSH_ANALYZE_WORKERS``, default 6); a bare integer ``N`` is accepted too;
-* slice ``items[offset::n_workers]`` (index 0 == slot 0), at most
-  ``RPM_INSIGHT_MAX`` (3) items per call, each text capped at 160 chars;
-* an insight is skipped when it was consumed less than
-  ``RPM_INSIGHT_REUSE_SEC`` (3600) seconds ago, and when its text looks like
-  a secret;
-* an insight is skipped forever when it was *rejected* (「不成立」) or when it
-  is ``done`` on the taskboard: re-feeding a disproved answer is pure 空转;
-* insights whose source file mtime is older than ``RPM_INSIGHT_MAX_AGE_SEC``
-  (86400) are ignored entirely.
+    rpm-consumer.py --peek [--wid a3]
+        JSON: fleet ``claimable``, this worker's ``claimable``, in-flight
+        claims, counts by verdict, and (for ``--wid``) the ``reason`` the
+        worker has nothing to do.  Read-only; used by write-status/supervisor.
 
-Environment
------------
-RPM_INSIGHTS_PATH, RPM_CONSUMED_PATH, RPM_INSIGHT_REUSE_SEC,
-RPM_INSIGHT_MAX_AGE_SEC, RPM_INSIGHT_MAX, DSH_ANALYZE_WORKERS,
-DSH_EDIT_WORKERS.
+    rpm-consumer.py --status            job-store summary (JSON)
+    rpm-consumer.py --ingest [--once]   materialize jobs from advisories +
+                                        findings (the supervisor runs this)
+    rpm-consumer.py --verdict ... --id ID   (taskboard rows, legacy)
+
+Environment: WHALE_ROOT, RPM_JOBS_PATH, RPM_INSIGHT_MAX (1),
+RPM_MAX_WORK_CYCLES (1), RPM_CLAIM_TTL_SEC (5400), RPM_INSIGHT_REUSE_SEC
+(86400), RPM_MAX_WORK_AGE_SEC (604800), DSH_ANALYZE_WORKERS, DSH_EDIT_WORKERS,
+RPM_CODE_ANCHORS (1), RPM_SKIP_SYNTHETIC (1).
 
 Stdlib only; no network access; never prints credential material.
 """
@@ -76,41 +70,34 @@ import re
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterable
 
 ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town").rstrip("/") or "/"
 RUNTIME = os.path.join(ROOT, ".runtime")
+STATE = os.path.join(ROOT, "state")
 
+ADVISORIES_PATH = os.environ.get("RPM_ADVISORIES_PATH") or os.path.join(
+    STATE, "rpm", "advisories.jsonl"
+)
+FINDINGS_PATH = os.environ.get("RPM_FINDINGS_PATH") or os.path.join(
+    STATE, "rpm", "findings.jsonl"
+)
+JOBS_PATH = os.environ.get("RPM_JOBS_PATH") or os.path.join(RUNTIME, "rpm", "jobs.jsonl")
 INSIGHTS_PATH = os.environ.get("RPM_INSIGHTS_PATH") or os.path.join(
     RUNTIME, "rpm-insights.json"
-)
-CONSUMED_PATH = os.environ.get("RPM_CONSUMED_PATH") or os.path.join(
-    RUNTIME, "rpm", "consumed.json"
 )
 TASKBOARD_PATH = os.environ.get("RPM_TASKBOARD_PATH") or os.path.join(
     RUNTIME, "taskboard.json"
 )
 
-
-def lock_path() -> str:
-    """Lock lives next to the *current* consumed file (honours env overrides)."""
-    return os.path.join(os.path.dirname(CONSUMED_PATH) or ".", "consumed.lock")
-
-
-def board_lock_path() -> str:
-    return os.path.join(os.path.dirname(TASKBOARD_PATH) or ".", "taskboard.lock")
-
-
-LOCK_PATH = lock_path()
-
-REUSE_SEC = 3600  # default; runtime value from RPM_INSIGHT_REUSE_SEC
-MAX_AGE_SEC = 24 * 3600
-TEXT_CAP = 160
-TAG_CAP = 24
-MAX_ITEMS = 3
-CONSUMED_CAP = 5000
+TEXT_CAP = 400
+PROMPT_CAP = 240
+EVIDENCE_CAP = 300
+MAX_JOBS = 20000
 VERDICTS = ("applied", "rejected", "no-work")
-NO_INSIGHT_LINE = ""  # empty section == no claimable work (worker idles)
+TAGS = ("code", "lint", "core", "test")
+TEXT_MIN = 8
+TEXT_MAX = 600
 
 # Anything matching one of these is dropped (and redacted inside kept text).
 _SECRET_PATTERNS = [
@@ -125,6 +112,25 @@ _SECRET_PATTERNS = [
 _SECRET_REDACT = re.compile(
     r"(?i)(bearer\s+\S+|(?:api[_-]?key|secret|token|password|passwd|credential)"
     r"\s*[:=]\s*\S+|\bsk-[A-Za-z0-9_-]{8,})"
+)
+# file:line anchors in an answer (repo-relative or absolute under ROOT)
+_ANCHOR_RE = re.compile(
+    r"(?<![\w/.-])((?:scripts|crates|docs|mingyue|magpie-agent-mingyue|platforms)"
+    r"/[\w./-]+\.(?:rs|py|sh|mjs|js|ts|md|toml|yml|yaml|json|css|html|java|kts)"
+    r"|/workspace/whale-town/(?:scripts|crates|docs|mingyue)/[\w./-]+)"
+    r"(?::(\d+)(?:\s*[-–]\s*(\d+))?)?"
+)
+# A concrete, actionable finding: the answer names a location or a code shape.
+_FINDING_RE = re.compile(
+    r"(第\s*\d+\s*[-–~]?\s*\d*\s*行|:\d+(?::\d+)?\b|`[^`]{3,60}`|def\s+\w+|fn\s+\w+"
+    r"|if\s+|for\s+|while\s+|==|!=\s|\bNone\b|\bnull\b)"
+)
+_NEGATION_RE = re.compile(r"(不成立|不存在|无此|无法复现|not reproducible|does not exist)")
+# Slogans/summaries that contain no verifiable claim at all.
+_SLOGAN_RE = re.compile(
+    r"^(紧急|优先|注意|建议|记住|保持|继续|加油|收到|明白|好的|ok|done|完成|无|暂无)"
+    r"[。.!！]?$",
+    re.I,
 )
 
 
@@ -141,6 +147,13 @@ def env_int(name: str, default: int) -> int:
     return value
 
 
+def env_flag(name: str, default: bool = True) -> bool:
+    raw = str(os.environ.get(name, "")).strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
 def log(msg: str) -> None:
     try:
         sys.stderr.write(f"[rpm-consumer] {msg}\n")
@@ -152,29 +165,31 @@ def normalize_text(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
-def insight_key(text: str) -> str:
-    """Stable key: sha1 of the normalized text."""
-    return hashlib.sha1(normalize_text(text).encode("utf-8", "replace")).hexdigest()
+def redact(text: str) -> str:
+    return _SECRET_REDACT.sub("[redacted]", text)
 
 
-def board_id(text: str) -> str:
-    """Same id taskboard.py derives from an answer (sha256, 16 hex chars)."""
-    return hashlib.sha256(re.sub(r"\s+", "", str(text or "")).encode("utf-8")).hexdigest()[:16]
+def cap(text: str, limit: int) -> str:
+    text = normalize_text(text)
+    if len(text) > limit:
+        text = text[: max(0, limit - 1)].rstrip() + "…"
+    return text
 
 
 def looks_secret(text: str) -> bool:
     return any(p.search(text) for p in _SECRET_PATTERNS)
 
 
-def redact(text: str) -> str:
-    return _SECRET_REDACT.sub("[redacted]", text)
+def digest(*parts: str) -> str:
+    return hashlib.sha256("\x1f".join(parts).encode("utf-8", "replace")).hexdigest()[:16]
 
 
-def cap_text(text: str, limit: int = TEXT_CAP) -> str:
-    text = redact(normalize_text(text))
-    if len(text) > limit:
-        text = text[: max(0, limit - 1)].rstrip() + "…"
-    return text
+def job_id(prompt_id: str, content: str) -> str:
+    return "j" + digest(str(prompt_id), normalize_text(content))
+
+
+def board_id(text: str) -> str:
+    return hashlib.sha256(re.sub(r"\s+", "", str(text or "")).encode("utf-8")).hexdigest()[:16]
 
 
 def worker_offset(wid: str, n_analyze: int) -> int | None:
@@ -189,14 +204,26 @@ def worker_offset(wid: str, n_analyze: int) -> int | None:
     return None
 
 
-def reuse_sec() -> int:
-    value = env_int("RPM_INSIGHT_REUSE_SEC", REUSE_SEC)
-    return value if value >= 0 else REUSE_SEC
+def n_analyze() -> int:
+    return max(0, env_int("DSH_ANALYZE_WORKERS", 6))
 
 
 def n_workers() -> int:
-    n = env_int("DSH_ANALYZE_WORKERS", 6) + env_int("DSH_EDIT_WORKERS", 2)
+    n = n_analyze() + max(0, env_int("DSH_EDIT_WORKERS", 2))
     return n if n > 0 else 8
+
+
+def is_editor(wid: str) -> bool:
+    return str(wid or "").strip().lower().startswith("e")
+
+
+def worker_slot(wid: str) -> int:
+    total = n_workers()
+    offset = worker_offset(wid, n_analyze())
+    if offset is None:
+        log(f"cannot parse worker id {wid!r}; using slot 0")
+        offset = 0
+    return offset % total
 
 
 def file_age_sec(path: str) -> float | None:
@@ -209,8 +236,8 @@ def file_age_sec(path: str) -> float | None:
 class FileLock:
     """Exclusive flock on a sidecar file (shared across processes)."""
 
-    def __init__(self, path: str = "") -> None:
-        self.path = path or lock_path()
+    def __init__(self, path: str) -> None:
+        self.path = path
         self.fh = None
 
     def __enter__(self) -> "FileLock":
@@ -228,89 +255,16 @@ class FileLock:
                 self.fh = None
 
 
-ConsumedLock = FileLock  # backwards-compatible name
-
-
-# ---------------------------------------------------------------------------
-# insights
-# ---------------------------------------------------------------------------
-
-
-def load_insights(now: float) -> list[dict[str, Any]]:
-    age = file_age_sec(INSIGHTS_PATH)
-    if age is None:
-        return []
-    if age > MAX_AGE_SEC:
-        log(f"insights file older than {MAX_AGE_SEC}s ({age:.0f}s); ignored")
-        return []
-    try:
-        with open(INSIGHTS_PATH, encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError) as exc:
-        log(f"cannot read {INSIGHTS_PATH}: {exc}")
-        return []
-    if not isinstance(data, dict):
-        return []
-    raw = data.get("top")
-    if not isinstance(raw, list):
-        return []
-    items: list[dict[str, Any]] = []
-    for entry in raw:
-        if not isinstance(entry, dict):
-            continue
-        text = normalize_text(entry.get("text"))
-        if not text or looks_secret(text):
-            continue
-        try:
-            hits = int(entry.get("hits") or 0)
-        except (TypeError, ValueError):
-            hits = 0
-        try:
-            ts = int(entry.get("ts") or 0)
-        except (TypeError, ValueError):
-            ts = 0
-        tag = re.sub(r"[^A-Za-z0-9_.-]", "", str(entry.get("tag") or "rpm"))[:TAG_CAP]
-        items.append(
-            {
-                "tag": tag or "rpm",
-                "text": text,
-                "hits": hits,
-                "ts": ts,
-                "key": insight_key(text),
-                "board_id": board_id(text),
-            }
-        )
-    items.sort(key=lambda it: (-it["hits"], -it["ts"], it["tag"]))
-    return items
-
-
-# ---------------------------------------------------------------------------
-# taskboard (shared with taskboard.py; same on-disk format)
-# ---------------------------------------------------------------------------
-
-
-def load_board() -> dict[str, Any]:
-    try:
-        with open(TASKBOARD_PATH, encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-        if isinstance(data, dict):
-            return data
-    except (OSError, ValueError):
-        pass
-    return {"pending": [], "done": {}}
-
-
-def write_board(board: dict[str, Any]) -> None:
-    directory = os.path.dirname(os.path.abspath(TASKBOARD_PATH)) or "."
+def atomic_write(path: str, text: str) -> None:
+    directory = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".consumed-board.", suffix=".tmp", dir=directory)
+    fd, tmp = tempfile.mkstemp(prefix=".rpm-consumer.", suffix=".tmp", dir=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(board, fh, ensure_ascii=False, separators=(",", ":"))
-            fh.write("\n")
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, TASKBOARD_PATH)
+        os.replace(tmp, path)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -319,434 +273,682 @@ def write_board(board: dict[str, Any]) -> None:
         raise
 
 
-def board_pending_ids(board: dict[str, Any]) -> set[str]:
-    return {
-        str(row.get("id"))
-        for row in (board.get("pending") or [])
-        if isinstance(row, dict) and row.get("id")
-    }
-
-
-def board_done(board: dict[str, Any]) -> dict[str, Any]:
-    done = board.get("done")
-    return done if isinstance(done, dict) else {}
-
-
 # ---------------------------------------------------------------------------
-# consumption state (flock + atomic write)
+# job store (jsonl, append-only; append/compact under an flock)
 # ---------------------------------------------------------------------------
 
 
-def load_consumed() -> dict[str, dict[str, Any]]:
+def _read_jsonl(path: str) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     try:
-        with open(CONSUMED_PATH, encoding="utf-8", errors="replace") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
-        return {}
-    entries = data.get("entries") if isinstance(data, dict) else None
-    if isinstance(entries, dict):
-        return {k: v for k, v in entries.items() if isinstance(v, dict)}
-    if isinstance(data, dict):  # tolerate a bare mapping
-        return {k: v for k, v in data.items() if isinstance(v, dict)}
-    return {}
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(row, dict):
+                    rows.append(row)
+    except FileNotFoundError:
+        return rows
+    except OSError as exc:
+        log(f"cannot read {path}: {exc}")
+    return rows
 
 
-def write_consumed(entries: dict[str, dict[str, Any]]) -> None:
-    if len(entries) > CONSUMED_CAP:
-        ordered = sorted(
-            entries.items(), key=lambda kv: int(kv[1].get("ts_consumed") or 0)
-        )
-        entries = dict(ordered[-CONSUMED_CAP:])
-    payload = {
-        "version": 1,
-        "updated": int(time.time()),
-        "entries": entries,
-    }
-    directory = os.path.dirname(CONSUMED_PATH) or "."
-    os.makedirs(directory, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".consumed.", suffix=".tmp", dir=directory)
+def load_jobs() -> dict[str, dict[str, Any]]:
+    """Latest version of every job (later lines win)."""
+    jobs: dict[str, dict[str, Any]] = {}
+    for row in _read_jsonl(JOBS_PATH):
+        jid = str(row.get("id") or "")
+        if not jid:
+            continue
+        prev = jobs.get(jid)
+        if prev is None:
+            jobs[jid] = row
+        else:
+            prev.update(row)
+    return jobs
+
+
+def _append_jobs(rows: Iterable[dict[str, Any]]) -> int:
+    rows = list(rows)
+    if not rows:
+        return 0
+    os.makedirs(os.path.dirname(os.path.abspath(JOBS_PATH)) or ".", exist_ok=True)
+    with open(JOBS_PATH, "a", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    return len(rows)
+
+
+def compact_if_needed(jobs: dict[str, dict[str, Any]]) -> None:
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, ensure_ascii=False, sort_keys=True, indent=1)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, CONSUMED_PATH)
-    except BaseException:
+        lines = sum(1 for _ in open(JOBS_PATH, encoding="utf-8", errors="replace"))
+    except OSError:
+        return
+    if lines <= max(1000, 3 * len(jobs)):
+        return
+    ordered = sorted(jobs.values(), key=lambda j: int(j.get("ts") or 0))
+    atomic_write(JOBS_PATH, "".join(
+        json.dumps(j, ensure_ascii=False, separators=(",", ":")) + "\n" for j in ordered
+    ))
+
+
+# ---------------------------------------------------------------------------
+# job construction: evidence decides whether an answer is workable
+# ---------------------------------------------------------------------------
+
+
+def _rel_path(raw: str) -> str | None:
+    raw = str(raw or "").strip()
+    if not raw:
+        return None
+    if raw.startswith("/"):
+        if not raw.startswith(ROOT + "/"):
+            return None
+        raw = raw[len(ROOT) + 1:]
+    raw = raw.lstrip("./")
+    if ".." in raw.split("/"):
+        return None
+    return raw or None
+
+
+def file_anchors(text: str) -> list[str]:
+    anchors: list[str] = []
+    for m in _ANCHOR_RE.finditer(text):
+        rel = _rel_path(m.group(1))
+        if not rel:
+            continue
         try:
-            os.unlink(tmp)
+            exists = os.path.isfile(os.path.join(ROOT, rel))
         except OSError:
-            pass
-        raise
-
-
-def is_available(entry: dict[str, Any] | None, now: float) -> bool:
-    if not entry:
-        return True
-    if str(entry.get("verdict") or "") == "rejected":
-        return False  # disproved by a worker: never ask the same question again
-    try:
-        consumed = int(entry.get("ts_consumed") or 0)
-    except (TypeError, ValueError):
-        consumed = 0
-    return (now - consumed) >= reuse_sec()
-
-
-def is_available_for(entry: dict[str, Any] | None, wid: str, now: float) -> bool:  # noqa: ARG001
-    """Available if never consumed, or the reuse window has elapsed.
-
-    Ownership (``wid``) does not re-expose an item: an insight this worker
-    already committed is only fed again after RPM_INSIGHT_REUSE_SEC, so each
-    response is used once per window instead of being re-fed forever.
-    """
-    return is_available(entry, now)
-
-
-# ---------------------------------------------------------------------------
-# commands
-# ---------------------------------------------------------------------------
-
-
-def _blocked(item: dict[str, Any], consumed: dict[str, Any], done: dict[str, Any]) -> bool:
-    if item["board_id"] in done:
-        return True  # already settled on the taskboard
-    entry = consumed.get(item["key"]) or {}
-    return str(entry.get("verdict") or "") == "rejected"
-
-
-def select(
-    wid: str,
-    now: float,
-    items: list[dict[str, Any]] | None = None,
-    consumed: dict[str, Any] | None = None,
-    done: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    n_an = env_int("DSH_ANALYZE_WORKERS", 6)
-    offset = worker_offset(wid, n_an)
-    if offset is None:
-        log(f"cannot parse worker id {wid!r}; using offset 0")
-        offset = 0
-    total = n_workers()
-    if items is None:
-        items = load_insights(now)
-    if consumed is None:
-        consumed = load_consumed()
-    if done is None:
-        done = board_done(load_board())
-    picked: list[dict[str, Any]] = []
-    limit = max(1, env_int("RPM_INSIGHT_MAX", MAX_ITEMS))
-    # Round-robin over the whole list starting at this worker's slot, so
-    # workers stay on different items while every insight is still reachable
-    # (a strict stride skipped the tail: with 2 workers and 1 item, e0 never
-    # got work, which starved the edit workers).
-    n = len(items)
-    for step in range(n):
-        item = items[(offset + step) % n]
-        if _blocked(item, consumed, done):
-            continue
-        entry = consumed.get(item["key"])
-        if not is_available_for(entry, wid, now):
-            continue
-        if any(p["key"] == item["key"] for p in picked):
-            continue
-        picked.append(item)
-        if len(picked) >= limit:
+            exists = False
+        if exists:
+            anchors.append(rel)
+        if len(anchors) >= 3:
             break
-    return picked
+    return anchors
+
+
+def answer_negates(content: str) -> bool:
+    return bool(_NEGATION_RE.search(content))
+
+
+def build_job(row: dict[str, Any], source: str) -> tuple[dict[str, Any] | None, str]:
+    """Return (job, "") or (None, reason)."""
+    content = normalize_text(row.get("content"))
+    if len(content) < TEXT_MIN:
+        return None, "short"
+    if len(content) > TEXT_MAX:
+        return None, "too-long"
+    if looks_secret(content):
+        return None, "secret"
+    if _SLOGAN_RE.match(content):
+        return None, "slogan"
+    prompt = normalize_text(row.get("prompt") or row.get("prompt_text"))
+    tag = str(row.get("tag") or "rpm")[:24]
+    if source == "advisories":
+        # Play advice ("3 farming priorities") has no verifiable evidence: the
+        # worker could only restate it, which is exactly 答完即丢.  Only tagged
+        # code findings and untagged answers that name a location qualify.
+        if tag not in TAGS and not file_anchors(content):
+            return None, "no-evidence"
+        if not _FINDING_RE.search(content):
+            return None, "no-evidence"
+    anchors = file_anchors(content)
+    if source == "findings":
+        # Findings written by dsh consult steps already carry file:line.
+        if not anchors and not prompt:
+            return None, "no-evidence"
+    jid = job_id(str(row.get("prompt_id") or source), content)
+    job = {
+        "id": jid,
+        # The question that produced the answer: every re-answer shares it, so
+        # a settled question retires its older/newer generations (superseded).
+        "prompt_id": str(row.get("prompt_id") or "")[:80],
+        "source": source,
+        "tag": tag or "rpm",
+        "ts": int(row.get("ts") or time.time()),
+        "prompt": cap(prompt, PROMPT_CAP),
+        "text": cap(redact(content), TEXT_CAP),
+        "anchors": anchors,
+        "board_id": board_id(content),
+        "status": "open",
+        "cycles": 0,
+        "ingested_ts": int(time.time()),
+    }
+    return job, ""
+
+
+def ingest(force: bool = False) -> dict[str, int]:
+    """Materialize new jobs from advisories.jsonl + findings.jsonl.
+
+    Cursor (``.runtime/rpm/ingest-cursor.json``) holds each source's inode and
+    byte offset, so an already-ingested file is never re-read; a changed inode
+    (rotation) restarts from 0.  ``force`` re-reads everything but still
+    dedupes by job id.
+    """
+    counts = {"added": 0, "skipped": 0, "errors": 0}
+    with FileLock(os.path.join(os.path.dirname(os.path.abspath(JOBS_PATH)) or ".", "jobs.lock")):
+        jobs = load_jobs()
+        cursor_path = os.path.join(RUNTIME, "rpm", "ingest-cursor.json")
+        try:
+            cursor = json.load(open(cursor_path, encoding="utf-8"))
+            if not isinstance(cursor, dict):
+                cursor = {}
+        except (OSError, ValueError):
+            cursor = {}
+        new_rows: list[dict[str, Any]] = []
+        reasons: dict[str, int] = {}
+        for source, path in (("advisories", ADVISORIES_PATH), ("findings", FINDINGS_PATH)):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            state = cursor.get(source) or {}
+            start = 0 if force else (
+                int(state.get("offset") or 0) if int(state.get("ino") or -1) == st.st_ino else 0
+            )
+            if start > st.st_size:
+                start = 0
+            try:
+                with open(path, "rb") as fh:
+                    fh.seek(start)
+                    chunk = fh.read()
+            except OSError as exc:
+                log(f"cannot read {path}: {exc}")
+                counts["errors"] += 1
+                continue
+            consumed = 0
+            for raw in chunk.splitlines(keepends=True):
+                if not raw.endswith(b"\n"):
+                    break  # a half-written tail line: read it next time
+                consumed += len(raw)
+                try:
+                    row = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if not isinstance(row, dict):
+                    continue
+                job, reason = build_job(row, source)
+                if job is None:
+                    reasons[reason] = reasons.get(reason, 0) + 1
+                    continue
+                if job["id"] in jobs:
+                    continue
+                jobs[job["id"]] = job
+                new_rows.append(job)
+            cursor[source] = {"ino": st.st_ino, "offset": start + consumed}
+        # Compact *before* appending the new jobs: append-then-compact rewrites
+        # the store from the stale `jobs` snapshot and drops the new rows, so
+        # every answer ingested on a compaction tick was lost (答完即丢).
+        compact_if_needed(jobs)
+        counts["added"] = _append_jobs(new_rows)
+        counts["skipped"] = sum(reasons.values())
+        if reasons:
+            log("ingest skipped " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+        atomic_write(cursor_path, json.dumps(cursor, sort_keys=True) + "\n")
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# selection
+# ---------------------------------------------------------------------------
+
+
+def claim_ttl() -> int:
+    return max(60, env_int("RPM_CLAIM_TTL_SEC", 5400))
+
+
+def max_cycles() -> int:
+    return max(1, env_int("RPM_MAX_WORK_CYCLES", 1))
+
+
+def reuse_sec() -> int:
+    return max(0, env_int("RPM_INSIGHT_REUSE_SEC", 86400))
+
+
+def max_age_sec() -> int:
+    return max(0, env_int("RPM_MAX_WORK_AGE_SEC", 7 * 86400))
+
+
+def in_flight(job: dict[str, Any], now: float) -> bool:
+    """Claimed by a live run (not committed, claim not expired)."""
+    if job.get("status") != "claimed":
+        return False
+    return (now - float(job.get("claimed_ts") or 0)) < claim_ttl()
+
+
+def is_open(job: dict[str, Any], now: float) -> bool:
+    """Settled jobs never return; live claims are excluded; stale claims are retried."""
+    if job.get("verdict"):
+        if int(job.get("cycles") or 0) >= max_cycles():
+            return False
+        if (now - float(job.get("settled_ts") or 0)) < reuse_sec():
+            return False
+    if in_flight(job, now):
+        return False
+    if job.get("status") == "expired":
+        return False
+    return True
+
+
+def superseded(job: dict[str, Any], jobs: dict[str, dict[str, Any]]) -> bool:
+    """True when a newer generation of the same question already exists.
+
+    ``job_id`` hashes (prompt_id, content), so every *re-answer* of the same
+    question is a new job.  Once a generation was rejected/applied, the older
+    generations of that question can only repeat a settled answer: claiming
+    them is 空转 (the exact same finding, re-verified forever).
+    """
+    if not job.get("prompt_id"):
+        return False
+    for other in jobs.values():
+        if other.get("prompt_id") != job["prompt_id"] or other["id"] == job["id"]:
+            continue
+        if other.get("verdict") or other.get("status") in ("expired", "superseded"):
+            return True
+        if int(other.get("ts") or 0) > int(job.get("ts") or 0):
+            return True  # a newer answer to the same question exists
+    return False
+
+
+def is_expired(job: dict[str, Any], now: float) -> bool:
+    """Too old to be worth a run (RPM_MAX_WORK_AGE_SEC, measured from ingest).
+
+    A stale answer is dropped when claimed, never handed to a worker: spending
+    a model turn on advice from days ago is 空转.
+    """
+    age = max_age_sec()
+    if not age:
+        return False
+    born = float(job.get("ingested_ts") or job.get("ts") or 0)
+    return born > 0 and (now - born) > age
+
+
+def select(wid: str, jobs: dict[str, dict[str, Any]] | None = None, now: float | None = None) -> list[dict[str, Any]]:
+    """Jobs this worker may claim right now.
+
+    The edit worker (``e*``) gets the oldest open job that names files, so
+    landable findings are applied first; analyze workers (``a*``) verify the
+    rest, spread over the fleet by slot so two workers never verify the same
+    finding.
+    """
+    now = time.time() if now is None else now
+    jobs = load_jobs() if jobs is None else jobs
+    # Expired / superseded jobs are skipped here; claim() drops them.
+    open_jobs = [
+        j for j in jobs.values()
+        if is_open(j, now) and not is_expired(j, now) and not superseded(j, jobs)
+    ]
+    # One global FIFO order.  A hash-slot shard (id % n_workers == slot) looks
+    # fair but leaves a worker with nothing to claim whenever the queue is
+    # short or clumpy -- the supervisor's peek gate then never starts it, so
+    # the other workers serialise the backlog.  The claim lock below makes
+    # "oldest first" race-free: two workers never take the same job.
+    open_jobs.sort(key=lambda j: (int(j.get("ts") or 0), j["id"]))
+    if is_editor(wid):
+        with_anchor = [j for j in open_jobs if j.get("anchors")]
+        return (with_anchor or open_jobs)[:1]
+    return open_jobs[:1]
+
+
+def no_work_reason(wid: str, jobs: dict[str, dict[str, Any]] | None = None, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    jobs = load_jobs() if jobs is None else jobs
+    if not jobs:
+        return "no-jobs (hammer paused or nothing ingestable yet)"
+    if any(in_flight(j, now) for j in jobs.values()):
+        return "all-claimed (in flight)"
+    if any(not j.get("verdict") and is_open(j, now) for j in jobs.values()):
+        return "race (claimable now)"
+    return "done (every job settled)"
 
 
 SECTION_HEADER = (
-    "## 本次工单（CodeFlow 洞察 → 可验证落地）\n"
-    "- 每条洞察先用 read/grep 核实；不成立就记一句「不成立」并跳过，不要硬改。\n"
-    "- 落地必须附验证（cargo test -p <crate> / bash -n / python3 -m py_compile / node --test）。\n"
+    "## 本次工单（CodeFlow 答案 → 可验证结论；只做这一条）\n"
+    "- 先 read/grep 核实「证据」；回答里带虚构的行号是常态，以代码为准。\n"
+    "- 结论三选一，写在回复最后一行：`VERDICT: applied|rejected|no-work` + 一句理由。\n"
+    "- applied 必须同时给出 `EVIDENCE: <文件:行> ...`（改了哪里）；rejected 写清为什么证据不成立；\n"
+    "  no-work 说明证据成立但无需改动，并引用证据原文。没有证据的 applied 会被降级为 no-work。\n"
     "- 禁止触碰 secrets/credentials/.runtime/env/mingyue.secrets.json/mingyue.json；禁止 git push。"
 )
 
 
-def _claim(wid: str, keys: list[str]) -> None:
-    """Idempotent claim: record that ``wid`` is about to work on ``keys``."""
-    if not keys:
-        return
-    now = int(time.time())
-    with ConsumedLock():
-        entries = load_consumed()
-        for key in keys:
-            entry = entries.get(key)
-            if entry is None:
-                entries[key] = {"ts_first_seen": now, "ts_claimed": now, "wid": wid}
-            else:
-                entry["ts_claimed"] = now
-                entry["wid"] = wid
-        write_consumed(entries)
+def render_section(wid: str, picked: list[dict[str, Any]]) -> str:
+    lines = [f"KEYS:{','.join(j['id'] for j in picked)}"]
+    if not picked:
+        return "\n".join(lines) + "\n"
+    lines.append(SECTION_HEADER)
+    for i, job in enumerate(picked, 1):
+        lines.append(f"### {i}. [{job.get('tag')}] job={job['id']} source={job.get('source')}")
+        if job.get("prompt"):
+            lines.append(f"- 证据·原始提问：{cap(job['prompt'], PROMPT_CAP)}")
+        if job.get("anchors"):
+            lines.append("- 证据·涉及文件：" + ", ".join(job["anchors"]))
+        lines.append(f"- 待核实答案：{cap(job.get('text') or '', TEXT_CAP)}")
+        mode = "编辑（可在 worktree 落地）" if is_editor(wid) else "只读核实（不要编辑文件）"
+        lines.append(f"- 你的角色：{mode}")
+    return "\n".join(lines) + "\n"
 
 
-def cmd_prompt(wid: str, out_path: str | None = None, claim: bool = False) -> int:
-    now = time.time()
-    picked = select(wid, now)
-    keys = [p["key"] for p in picked]
-    lines = [f"KEYS:{','.join(keys)}"]
-    if picked:
-        lines.append(SECTION_HEADER)
-        for i, item in enumerate(picked, 1):
-            lines.append(
-                f"{i}. [{item['tag']}] (hits={item['hits']}, key={item['key'][:10]}) "
-                f"{cap_text(item['text'])}"
-            )
-    elif NO_INSIGHT_LINE:
-        lines.append(NO_INSIGHT_LINE)
-    text = "\n".join(lines) + "\n"
-    if out_path:
-        # Atomic write: the worker loop reads the file right after this exits.
-        tmp = f"{out_path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.replace(tmp, out_path)
-    else:
-        try:
-            sys.stdout.write(text)
-        except BrokenPipeError:
-            return 0
-    if claim:
-        _claim(wid, keys)
-    return 0
-
-
-def _mark_done(entries: dict[str, Any], item: dict[str, Any], verdict: str, wid: str, now: int) -> None:
-    entry = entries.get(item["key"])
-    if entry is None:
-        entry = {"ts_first_seen": now}
-        entries[item["key"]] = entry
-    entry["ts_consumed"] = now
-    entry["wid"] = wid
-    entry["verdict"] = verdict
-    entry["cycles"] = int(entry.get("cycles") or 0) + 1
-
-
-def _close_board(board: dict[str, Any], item: dict[str, Any], verdict: str, note: str, now: int) -> bool:
-    """Move a matching pending row to done.  Returns True if anything changed."""
-    done = board_done(board)
-    pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
-    changed = False
-    for row in list(pending):
-        same = str(row.get("id")) == item["board_id"] or content_key_match(row, item)
-        if not same:
-            continue
-        pending.remove(row)
-        done[item["board_id"]] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": item["tag"]}
-        changed = True
-    if changed:
-        board["pending"] = pending
-        board["done"] = done
-        board["ts"] = now
-    return changed
-
-
-def content_key_match(row: dict[str, Any], item: dict[str, Any]) -> bool:
-    """True when a pending row was queued from the same answer text.
-
-    The board truncates titles to 200 chars, so compare the shared prefix of
-    the first 40 characters (a cheap, collision-safe identity check).
-    """
-    title = normalize_text(row.get("title"))[:40]
-    if len(title) < 20:
-        return False
-    return normalize_text(item["text"])[:40] == title
-
-
-def cmd_commit(wid: str, keys: list[str], verdict: str = "consumed", note: str = "") -> int:
-    keys = [k.strip() for k in keys if k and k.strip()]
-    now = int(time.time())
-    settled = 0
-    with ConsumedLock():
-        entries = load_consumed()
-        n_new = n_upd = 0
-        for key in keys:
-            if not re.fullmatch(r"[0-9a-f]{8,64}", key):
-                log(f"ignoring malformed key {key[:16]!r}")
-                continue
-            entry = entries.get(key)
-            if entry is None:
-                entries[key] = {
-                    "ts_first_seen": now,
-                    "ts_consumed": now,
-                    "wid": wid,
-                    "cycles": 1,
+def claim(wid: str) -> list[dict[str, Any]]:
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        now = time.time()
+        # Mark jobs that can never be worked (aged out / repeated a settled
+        # question) so status stays honest; they would be skipped by select()
+        # anyway, so this only stops them from bloating the open count.
+        dead = [
+            j for j in jobs.values()
+            if not j.get("verdict")
+            and (is_expired(j, now) or superseded(j, jobs))
+        ]
+        if dead:
+            _append_jobs(
+                {
+                    "id": j["id"],
+                    "status": "expired" if is_expired(j, now) else "superseded",
+                    "expired_ts": int(now),
                 }
-                n_new += 1
-            else:
-                entry["ts_consumed"] = now
-                entry["wid"] = wid
-                entry["cycles"] = int(entry.get("cycles") or 0) + 1
-                entry.setdefault("ts_first_seen", now)
-                if verdict in ("applied", "rejected"):
-                    entry["verdict"] = verdict
-                n_upd += 1
-        write_consumed(entries)
-    # Close the taskboard rows for these insights (applied or rejected):
-    # a settled insight must not come back through taskboard.py.
-    if verdict in ("applied", "rejected") and keys:
-        by_key = {it["key"]: it for it in load_insights(now)}
-        with FileLock(board_lock_path()):
-            board = load_board()
-            for key in keys:
-                item = by_key.get(key)
-                if item is None:
-                    continue
-                if _close_board(board, item, verdict, note, now):
-                    settled += 1
-            if settled:
-                write_board(board)
-    log(f"commit wid={wid} verdict={verdict} new={n_new} updated={n_upd} total={len(entries)} board_closed={settled}")
-    return 0
+                for j in dead
+            )
+            for j in dead:
+                jobs[j["id"]]["status"] = (
+                    "expired" if is_expired(j, now) else "superseded"
+                )
+        picked = select(wid, jobs, now)
+        rows = []
+        # Identifies *this* claim, so a late release from an expired run can
+        # never clear a newer claim by another worker.
+        claim_id = "c" + digest(str(now), wid, ",".join(j["id"] for j in picked))[:12]
+        for job in picked:
+            row = {
+                "id": job["id"],
+                "status": "claimed",
+                "claimed_ts": int(now),
+                "wid": wid,
+                "cycles": int(job.get("cycles") or 0),
+                "verdict": job.get("verdict") or "",
+                "claim_id": claim_id,
+            }
+            rows.append(row)
+        _append_jobs(rows)
+        # Compact while we still hold the lock (the rows above are already on
+        # disk; compact_if_needed rewrites the latest version of every job).
+        if rows:
+            merged = dict(jobs)
+            for row in rows:
+                merged[row["id"]] = {**merged.get(row["id"], {}), **row}
+            compact_if_needed(merged)
+    return picked
 
 
-def cmd_verdict(ids: list[str], verdict: str, note: str = "") -> int:
-    if verdict not in VERDICTS:
-        log(f"unknown verdict {verdict!r}")
-        return 2
+# ---------------------------------------------------------------------------
+# commit
+# ---------------------------------------------------------------------------
+
+
+def parse_verdict(text: str) -> tuple[str, str]:
+    """Extract (verdict, evidence) from a run's final answer.
+
+    Returns ("", "") when the run did not state a verdict (bluff/aborted).
+    """
+    m = re.search(r"VERDICT\s*[:：]\s*(applied|rejected|no-work)\b", text or "", re.I)
+    if not m:
+        return "", ""
+    verdict = m.group(1).lower()
+    ev = re.search(r"EVIDENCE\s*[:：]\s*(.+)", text or "", re.I)
+    evidence = normalize_text(ev.group(1)) if ev else ""
+    return verdict, evidence[:EVIDENCE_CAP]
+
+
+def _close_board(job: dict[str, Any], verdict: str, note: str, now: int) -> int:
+    try:
+        board = json.load(open(TASKBOARD_PATH, encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(board, dict):
+        return 0
+    pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
+    done = board.get("done") if isinstance(board.get("done"), dict) else {}
+    keep = [row for row in pending if str(row.get("id")) != job.get("board_id")]
+    closed = len(pending) - len(keep)
+    if not closed:
+        return 0
+    done[str(job.get("board_id"))] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": job.get("tag")}
+    board.update({"pending": keep, "done": done, "ts": now})
+    atomic_write(TASKBOARD_PATH, json.dumps(board, ensure_ascii=False, separators=(",", ":")) + "\n")
+    return closed
+
+
+def commit(wid: str, keys: list[str], verdict: str, evidence: str = "", note: str = "") -> dict[str, Any]:
+    """Settle jobs.  Returns a summary; ``released`` jobs go back to open."""
     now = int(time.time())
-    moved = 0
-    with FileLock(board_lock_path()):
-        board = load_board()
-        pending = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
-        done = board_done(board)
-        wanted = set(ids)
-        for row in list(pending):
-            if str(row.get("id")) not in wanted:
+    effective = verdict if verdict in VERDICTS else "no-work"
+    downgraded = []
+    if effective == "applied" and not (evidence or "").strip():
+        effective = "no-work"
+        downgraded = list(keys)
+        note = (note + " " if note else "") + "applied without EVIDENCE -> no-work"
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    summary = {"settled": 0, "released": 0, "unknown": 0, "verdict": effective, "downgraded": downgraded}
+    rows: list[dict[str, Any]] = []
+    closed_board = 0
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        for key in keys:
+            key = str(key).strip()
+            job = jobs.get(key)
+            if job is None:
+                summary["unknown"] += 1
                 continue
-            pending.remove(row)
-            done[str(row.get("id"))] = {"ts": now, "verdict": verdict, "note": note[:200], "tag": row.get("tag")}
-            moved += 1
-        if moved:
-            board["pending"] = pending
-            board["done"] = done
-            board["ts"] = now
-            write_board(board)
-    log(f"verdict={verdict} moved={moved}/{len(wanted)}")
-    return 0
+            if job.get("verdict") and int(job.get("cycles") or 0) >= max_cycles():
+                summary["unknown"] += 1  # already settled: never re-settle
+                continue
+            cycles = int(job.get("cycles") or 0) + 1
+            rows.append(
+                {
+                    "id": key,
+                    "status": "settled",
+                    "verdict": effective,
+                    "evidence": cap(evidence or note, EVIDENCE_CAP),
+                    "wid": wid,
+                    "settled_ts": now,
+                    "cycles": cycles,
+                }
+            )
+            summary["settled"] += 1
+            closed_board += _close_board(job, effective, evidence or note, now)
+        _append_jobs(rows)
+        compact_if_needed(jobs)
+    summary["board_closed"] = closed_board
+    log(f"commit wid={wid} verdict={effective} settled={summary['settled']} "
+        f"unknown={summary['unknown']} board_closed={closed_board}")
+    return summary
+
+
+def release(wid: str, keys: list[str], reason: str = "") -> int:
+    """Return a claimed-but-unsettled job to the pool (timeout/crash)."""
+    lock_dir = os.path.dirname(os.path.abspath(JOBS_PATH)) or "."
+    now = int(time.time())
+    released = 0
+    with FileLock(os.path.join(lock_dir, "jobs.lock")):
+        jobs = load_jobs()
+        rows = []
+        for key in keys:
+            job = jobs.get(str(key).strip())
+            if job is None or job.get("status") != "claimed" or job.get("verdict"):
+                continue
+            # A late release (timeout cleanup) must not free a claim that a
+            # newer run already holds: only the holder may release.
+            if job.get("wid") and str(job.get("wid")) != wid:
+                log(f"release ignored: {job['id']} is claimed by {job.get('wid')}, not {wid}")
+                continue
+            # A released claim does not clear the verdict: a job settled on a
+            # previous cycle keeps its settled_ts, so a cleanup release can
+            # never re-open it (settled jobs never come back).
+            rows.append({"id": job["id"], "status": "open", "released_ts": now,
+                         "release_reason": cap(reason, 120), "wid": wid,
+                         "verdict": job.get("verdict") or ""})
+            released += 1
+        _append_jobs(rows)
+    if released:
+        log(f"release wid={wid} n={released} reason={reason[:80]}")
+    return released
+
+
+# ---------------------------------------------------------------------------
+# views
+# ---------------------------------------------------------------------------
+
+
+def stats_view(jobs: dict[str, dict[str, Any]], now: float | None = None) -> dict[str, Any]:
+    now = time.time() if now is None else now
+    by_verdict: dict[str, int] = {}
+    for job in jobs.values():
+        if job.get("verdict"):
+            by_verdict[job["verdict"]] = by_verdict.get(job["verdict"], 0) + 1
+    # Open == claimable right now (superseded/expired jobs are not open), so
+    # write-status/peek never claim "work available" that select() refuses.
+    open_n = sum(
+        1 for j in jobs.values()
+        if not j.get("verdict") and is_open(j, now) and not superseded(j, jobs)
+    )
+    claimed_n = sum(1 for j in jobs.values() if in_flight(j, now))
+    anchors_n = sum(1 for j in jobs.values() if j.get("anchors") and not j.get("verdict"))
+    return {
+        "jobs": len(jobs),
+        "open": open_n,
+        "claimed": claimed_n,
+        "with_evidence": anchors_n,
+        "verdicts": by_verdict,
+        "jobs_path": JOBS_PATH,
+        "advisories_age_sec": file_age_sec(ADVISORIES_PATH),
+    }
 
 
 def cmd_peek(wid: str | None) -> int:
     now = time.time()
-    items = load_insights(now)
-    consumed = load_consumed()
-    board = load_board()
-    done = board_done(board)
-    pending_ids = board_pending_ids(board)
-    def in_flight(key: str) -> bool:
-        # Claimed by a run that has not committed yet: already being worked.
-        entry = consumed.get(key) or {}
-        return int(entry.get("ts_claimed") or 0) > int(entry.get("ts_consumed") or 0)
-
-    if wid:
-        claimable = sum(1 for it in select(wid, now, items, consumed, done) if not in_flight(it["key"]))
-    else:
-        claimable = sum(
-            1
-            for it in items
-            if not _blocked(it, consumed, done) and is_available(consumed.get(it["key"]), now)
-        )
-    waiters = sorted(
-        {
-            str(v.get("wid"))
-            for v in consumed.values()
-            if isinstance(v, dict)
-            and v.get("wid")
-            and int(v.get("ts_claimed") or 0) > int(v.get("ts_consumed") or 0)
-        }
-    )
-    pending_rows = [row for row in (board.get("pending") or []) if isinstance(row, dict)]
-    pending_open = [row for row in pending_rows if str(row.get("id")) in pending_ids]
+    jobs = load_jobs()
+    view = stats_view(jobs, now)
+    claimable = view["open"]
     payload = {
         "ts": int(now),
-        "insights": len(items),
         "claimable": claimable,
-        "pending": len(pending_open),
-        "done": len(done),
-        "waiters": waiters,
-        "wid": wid,
+        "jobs": view["jobs"],
+        "open": view["open"],
+        "claimed": view["claimed"],
+        "verdicts": view["verdicts"],
+        "waiters": sorted({str(j.get("wid")) for j in jobs.values() if in_flight(j, now) and j.get("wid")}),
     }
+    if wid:
+        payload["wid"] = wid
+        payload["worker_claimable"] = len(select(wid, jobs, now))
+        if not payload["worker_claimable"]:
+            payload["reason"] = no_work_reason(wid, jobs, now)
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
 def cmd_status() -> int:
     now = time.time()
-    items = load_insights(now)
-    consumed = load_consumed()
-    done = board_done(load_board())
-    available = [
-        it for it in items if not _blocked(it, consumed, done) and is_available(consumed.get(it["key"]), now)
-    ]
-    verdicts: dict[str, int] = {}
-    for entry in consumed.values():
-        verdict = str(entry.get("verdict") or "consumed")
-        verdicts[verdict] = verdicts.get(verdict, 0) + 1
-    payload = {
-        "insights_path": INSIGHTS_PATH,
-        "consumed_path": CONSUMED_PATH,
-        "taskboard_path": TASKBOARD_PATH,
-        "insights": len(items),
-        "available": len(available),
-        "consumed": len(consumed),
-        "verdicts": verdicts,
-        "board_done": len(done),
-        "insights_age_sec": file_age_sec(INSIGHTS_PATH),
-        "n_workers": n_workers(),
-        "reuse_sec": reuse_sec(),
-    }
+    payload = stats_view(load_jobs(), now)
+    payload.update({"n_workers": n_workers(), "max_cycles": max_cycles(), "claim_ttl_sec": claim_ttl()})
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(
-        description="Per-worker CodeFlow insight consumer for dsh workers"
-    )
+    ap = argparse.ArgumentParser(description="CodeFlow answers -> dsh worker jobs")
     ap.add_argument("--wid", help="worker id, e.g. a0..a5, e0..e1")
-    ap.add_argument("--mark", action="store_true", help="deprecated alias of --commit")
-    ap.add_argument("--commit", action="store_true", help="mark keys consumed")
-    ap.add_argument("--keys", default="", help="comma separated insight keys")
-    ap.add_argument("--keys-file", help="file with comma/whitespace separated keys")
-    ap.add_argument("--status", action="store_true", help="print JSON status")
-    ap.add_argument("--out", help="write the section to this file (atomic) instead of stdout")
-    ap.add_argument("--claim", action="store_true", help="record an idempotent claim for the picked keys")
-    ap.add_argument("--peek", action="store_true", help="print claimable/pending JSON for orchestration")
-    ap.add_argument("--json", action="store_true", help="(with --peek) JSON output")
-    ap.add_argument("--verdict", choices=VERDICTS, help="verdict for --commit or --id")
-    ap.add_argument("--id", action="append", default=[], help="taskboard row id (with --verdict)")
+    ap.add_argument("--claim", action="store_true", help="claim one job for this worker")
+    ap.add_argument("--commit", "--mark", dest="commit", action="store_true", help="settle claimed jobs")
+    ap.add_argument("--release", action="store_true", help="release claimed jobs without a verdict")
+    ap.add_argument("--keys", default="", help="comma separated job ids")
+    ap.add_argument("--keys-file", help="file with comma/whitespace separated job ids")
+    ap.add_argument("--verdict", choices=VERDICTS, help="verdict for --commit")
+    ap.add_argument("--evidence", default="", help="file:line evidence quoted by the run")
     ap.add_argument("--note", default="", help="short note stored with the verdict")
+    ap.add_argument("--reason", default="", help="why (with --release)")
+    ap.add_argument("--out", help="write the claimed section to this file (atomic)")
+    ap.add_argument("--print", dest="to_stdout", action="store_true", help="write the claimed section to stdout")
+    ap.add_argument("--peek", action="store_true", help="print claimable JSON")
+    ap.add_argument("--status", action="store_true", help="print job-store JSON")
+    ap.add_argument("--ingest", action="store_true", help="materialize jobs from advisories/findings")
+    ap.add_argument("--force", action="store_true", help="(with --ingest) re-read from offset 0")
+    ap.add_argument("--json", action="store_true", help="JSON output where applicable")
+    ap.add_argument("--id", action="append", default=[], help="taskboard row id (legacy --verdict)")
     args = ap.parse_args(argv)
 
     if args.status:
         return cmd_status()
     if args.peek:
         return cmd_peek((args.wid or "").strip() or None)
+    if args.ingest:
+        print(json.dumps(ingest(force=args.force), ensure_ascii=False))
+        return 0
+    # Positional worker mode (documented, legacy-friendly): `--wid a3` without
+    # --claim is the same claim (superset of the old read-only print), because
+    # a section handed to a worker without a claim is a duplicate-run source.
+    if not any((args.claim, args.commit, args.release)):
+        args.claim = True
 
     wid = (args.wid or "").strip()
-    if args.commit or args.mark:
+    keys = [k for k in re.split(r"[,\s]+", args.keys or "") if k]
+    if args.keys_file:
+        try:
+            with open(args.keys_file, encoding="utf-8", errors="replace") as fh:
+                keys += [k for k in re.split(r"[,\s]+", fh.read()) if k]
+        except OSError as exc:
+            log(f"cannot read keys file: {exc}")
+
+    if args.commit:
         if not wid:
             ap.error("--commit requires --wid")
-        keys = [k for k in re.split(r"[,\s]+", args.keys or "") if k]
-        if args.keys_file:
-            try:
-                with open(args.keys_file, encoding="utf-8", errors="replace") as fh:
-                    keys += [k for k in re.split(r"[,\s]+", fh.read()) if k]
-            except OSError as exc:
-                log(f"cannot read keys file: {exc}")
         if not keys:
             log("nothing to commit")
             return 0
-        return cmd_commit(wid, keys, args.verdict or "consumed", args.note)
-
+        verdict = args.verdict or "no-work"
+        out = commit(wid, keys, verdict, args.evidence, args.note)
+        if args.json:
+            print(json.dumps(out, ensure_ascii=False))
+        return 0
+    if args.release:
+        if not wid:
+            ap.error("--release requires --wid")
+        n = release(wid, keys, args.reason)
+        if args.json:
+            print(json.dumps({"released": n}, ensure_ascii=False))
+        return 0
     if args.id:
-        if args.verdict not in ("applied", "rejected"):
-            ap.error("--id requires --verdict applied|rejected")
-        return cmd_verdict(args.id, args.verdict, args.note)
-
+        ap.error("--id/--verdict row mode was removed; jobs carry their own verdicts")
     if not wid:
         ap.error("--wid is required")
-    return cmd_prompt(wid, args.out, claim=bool(args.claim))
+    picked = claim(wid)
+    text = render_section(wid, picked)
+    if args.out:
+        atomic_write(args.out, text)
+    elif args.to_stdout or args.claim:
+        # Always show the claimed section on stdout when no --out is given
+        # (the documented `--wid a0` / `--claim --print` contract).
+        try:
+            sys.stdout.write(text)
+        except BrokenPipeError:
+            return 0
+    return 0
 
 
 if __name__ == "__main__":

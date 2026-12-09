@@ -8,7 +8,8 @@ survives the last hop (答完即丢 at the queue boundary).  This test closes th
 gap with the real classes and the real CLI, no network:
 
   1. AdvisoryQueue.add() writes a row;
-  2. `rpm-consumer.py --wid a0` renders it into the worker's section (KEYS:);
+  1b. `rpm-consumer.py --ingest` materializes it as a job;
+  2. `rpm-consumer.py --wid a0` claims it into the worker's section (KEYS:);
   3. `rpm-consumer.py --commit` marks it consumed, so a second claim is empty;
   4. a duplicate add() is not queued twice.
 
@@ -38,12 +39,21 @@ def _load_hammer():
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="rpm-wiring-") as tmp:
         adv_path = os.path.join(tmp, "advisories.jsonl")
+        # Isolate *every* store the consumer touches: an inherited
+        # RPM_JOBS_PATH / WHALE_ROOT pointed the claim at the live job store,
+        # where the test's answer is legitimately absent (spurious failure),
+        # and a claim there would burn a real job.
         env = dict(
             os.environ,
+            WHALE_ROOT=tmp,
             RPM_ADVISORIES_PATH=adv_path,
+            RPM_FINDINGS_PATH=os.path.join(tmp, "findings.jsonl"),
+            RPM_JOBS_PATH=os.path.join(tmp, "rpm", "jobs.jsonl"),
+            RPM_TASKBOARD_PATH=os.path.join(tmp, "taskboard.json"),
             RPM_INSIGHTS_PATH=os.path.join(tmp, "insights.json"),  # absent
             RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "consumed.json"),
             DSH_ANALYZE_WORKERS="1",
+            DSH_EDIT_WORKERS="1",
             RPM_INSIGHT_MAX="4",
         )
         hammer = _load_hammer()
@@ -52,6 +62,12 @@ def main() -> int:
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is True
         assert adv.add("p1", "code", "review verb_label", text, "stop", {}) is False
 
+        # The hammer only writes advisories.jsonl; turning a row into a job is
+        # the consumer's own ingest step (run every supervisor cycle).
+        subprocess.run(
+            [sys.executable, str(CONSUMER), "--ingest"],
+            env=env, capture_output=True, text=True, check=True,
+        )
         out = subprocess.run(
             [sys.executable, str(CONSUMER), "--wid", "a0"],
             env=env, capture_output=True, text=True, check=True,
@@ -65,8 +81,12 @@ def main() -> int:
             [sys.executable, str(CONSUMER), "--commit", "--wid", "a0", "--keys", keys],
             env=env, capture_output=True, text=True, check=True,
         )
-        consumed = json.loads(Path(env["RPM_CONSUMED_PATH"]).read_text())
-        assert keys.split(",")[0] in consumed.get("entries", {}), consumed
+        jobs = {
+            json.loads(line)["id"]: json.loads(line)
+            for line in Path(env["RPM_JOBS_PATH"]).read_text().splitlines() if line.strip()
+        }
+        assert keys.split(",")[0] in jobs, jobs
+        assert jobs[keys.split(",")[0]].get("status") == "settled", jobs
 
         again = subprocess.run(
             [sys.executable, str(CONSUMER), "--wid", "a0"],

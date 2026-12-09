@@ -1,7 +1,8 @@
 //! Pooled async OpenAI-compatible `/chat/completions` client (`LlmClient`).
 //!
 //! Supports DeepSeek / OpenAI / vLLM / Ollama / Magpie gateway (`X-Magpie-Session`),
-//! `reasoning_effort` auto-fallback on 400/422, prompt-cache token accounting, and transient retries.
+//! a hard `reasoning_effort: "none"` on every request (see [`DEFAULT_REASONING_EFFORT`]),
+//! prompt-cache token accounting, one empty-`length` retry, and transient retries.
 
 use parking_lot::Mutex;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
@@ -62,8 +63,19 @@ impl LlmUsage {
 /// The CodeFlow `deepseek-ai/DeepSeek-V4.1-Flash` route spends the *entire* `max_tokens`
 /// on hidden reasoning when effort is omitted or anything other than `"none"`, then returns
 /// `finish_reason == "length"` with empty content — i.e. a full-priced empty answer.
-/// Always send `"none"` unless the operator explicitly configures something else.
+/// [`LlmClient::request_body`] therefore always serializes this exact value; per-lane and
+/// per-call effort overrides are accepted but cannot re-enable thinking.
 pub const DEFAULT_REASONING_EFFORT: &str = "none";
+
+/// `reasoning_effort` for the wire. Only `"none"` is honoured: anything else (omitted,
+/// `"low"`, `"high"`, a lane/magpie override, ...) means "think first" on CodeFlow and
+/// burns the answer budget, so it is normalised to `"none"`.
+pub fn wire_reasoning_effort(requested: Option<&str>) -> &'static str {
+    match requested.map(str::trim) {
+        Some("none") | Some("off") | Some("disabled") => DEFAULT_REASONING_EFFORT,
+        _ => DEFAULT_REASONING_EFFORT,
+    }
+}
 
 /// Whether a parsed response is an "empty but truncated" completion: no visible content,
 /// no tool calls, and `finish_reason == "length"`.
@@ -193,6 +205,8 @@ impl LlmClient {
             .and_then(|o| o.get("reasoning_effort"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
+            // Keep what the operator asked for (settings/UI show it), but the
+            // wire value is always `none` -- see `request_body`.
             .map(str::to_string);
         let timeout_sec = obj
             .and_then(|o| o.get("timeout_sec"))
@@ -255,6 +269,48 @@ impl LlmClient {
         self.usage.lock().clone()
     }
 
+    /// The single place a `/chat/completions` body is built.
+    ///
+    /// `reasoning_effort` is ALWAYS present and ALWAYS `"none"`: omitting the
+    /// field (or sending low/medium/high) makes CodeFlow DeepSeek think first,
+    /// consume the whole `max_tokens` budget and return empty `length`
+    /// content.  `effort_override` / `self.effort` are intentionally ignored
+    /// for the wire (they only describe what the operator configured).
+    fn request_body(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tool_choice: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Value {
+        let mut body = json!({
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "reasoning_effort": wire_reasoning_effort(
+                effort_override.or(self.effort.as_deref())
+            ),
+        });
+        if !tools.is_empty() {
+            body["tools"] = json!(tools);
+            body["tool_choice"] = json!(tool_choice.unwrap_or("auto"));
+        }
+        body
+    }
+
+    /// Test hook: the exact JSON body `chat()` would send.
+    #[doc(hidden)]
+    pub fn debug_request_body(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        tool_choice: Option<&str>,
+        effort_override: Option<&str>,
+    ) -> Value {
+        self.request_body(messages, tools, tool_choice, effort_override)
+    }
+
     pub async fn chat(
         &self,
         messages: &[Value],
@@ -295,36 +351,9 @@ impl LlmClient {
                     if (200..300).contains(&status) {
                         let out: Value = serde_json::from_str(&raw)
                             .map_err(|e| LlmError(format!("JSON 解析失败: {e}")))?;
-                        let u = out.get("usage").and_then(Value::as_object);
-                        let pt = u
-                            .and_then(|o| o.get("prompt_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let ct = u
-                            .and_then(|o| o.get("completion_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let hit = u
-                            .and_then(|o| o.get("prompt_cache_hit_tokens"))
-                            .or_else(|| {
-                                u.and_then(|o| o.get("prompt_tokens_details"))
-                                    .and_then(Value::as_object)
-                                    .and_then(|d| d.get("cached_tokens"))
-                            })
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let miss = u
-                            .and_then(|o| o.get("prompt_cache_miss_tokens"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or_else(|| pt.saturating_sub(hit));
-
-                        let call_usage = LlmUsage {
-                            prompt_tokens: pt,
-                            completion_tokens: ct,
-                            calls: 1,
-                            cache_hit: hit,
-                            cache_miss: miss,
-                        };
+                        // Counts reasoning tokens and length finishes too, so a
+                        // regression (thinking re-enabled) is visible in usage.
+                        let call_usage = usage_from_response(&out);
                         self.usage.lock().add_assign(&call_usage);
 
                         let choice = out
@@ -341,20 +370,32 @@ impl LlmClient {
                         if let Some(fin) = choice.get("finish_reason") {
                             msg.insert("_finish".into(), fin.clone());
                         }
+                        // A budget-burned answer ("think" ate max_tokens) is a
+                        // paid-for empty result: retry exactly once instead of
+                        // reporting an empty success.
+                        if !length_retried && is_empty_length_completion(&msg) {
+                            length_retried = true;
+                            if let Some(bo) = body.as_object_mut() {
+                                if let Some(mt) = bo.get("max_tokens").and_then(Value::as_u64) {
+                                    bo["max_tokens"] = json!(mt.saturating_mul(2).max(256));
+                                }
+                            }
+                            continue;
+                        }
                         return Ok((msg, call_usage));
                     }
 
                     let clipped: String = raw.chars().take(400).collect();
                     let last = format!("HTTP {status} {clipped}");
-                    if matches!(status, 400 | 422)
-                        && body.get("reasoning_effort").is_some()
-                        && raw.to_ascii_lowercase().contains("reasoning")
+                    if matches!(status, 400 | 422) && raw.to_ascii_lowercase().contains("reasoning")
                     {
-                        if let Some(bo) = body.as_object_mut() {
-                            bo.remove("reasoning_effort");
-                        }
+                        // Never fall back to *omitting* reasoning_effort: the
+                        // omission is what enables thinking.  One retry without
+                        // it is pointless; surface the cause instead.
                         self.effort_unsupported.store(true, Ordering::Release);
-                        continue;
+                        return Err(LlmError(format!(
+                            "端点拒绝 reasoning_effort=\"none\"（HTTP {status}）；拒绝在缺少该字段时继续（缺省会触发思考并烧光 max_tokens）: {clipped}"
+                        )));
                     }
                     if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
                         attempt += 1;

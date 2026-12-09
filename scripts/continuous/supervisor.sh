@@ -498,18 +498,17 @@ worker_should_start() {
     # Never let a broken peek stall the pipeline: fall back to starting.
     return 0
   fi
-  local claimable waiters
-  claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
-  # waiters is a JSON array; count its elements (1 for "[]" == 0).
-  waiters=$(printf '%s' "$out" | grep -o '"waiters": *\[[^]]*\]' | grep -o '"' | wc -l)
-  waiters=$(( waiters / 2 ))
-  claimable=${claimable:-0}
-  waiters=${waiters:-0}
-  if (( claimable > 0 && waiters > 0 )); then
-    # Another worker already holds a claim on the only claimable insight(s).
-    return 1
+  local worker_claimable
+  # Per-worker claimability, not fleet-wide: with global FIFO claims every
+  # worker can take the next open job, so "claimable>0 && someone is in flight"
+  # must NOT keep a worker idle (that serialised the whole fleet on one job).
+  worker_claimable=$(printf '%s' "$out" | grep -o '"worker_claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
+  if [[ -z "$worker_claimable" ]]; then
+    # Older consumer: fall back to the fleet count.
+    worker_claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
   fi
-  if (( claimable > 0 )); then
+  worker_claimable=${worker_claimable:-0}
+  if (( worker_claimable > 0 )); then
     DSH_GATE_LOGGED=""
     return 0
   fi
@@ -520,10 +519,22 @@ worker_should_start() {
   return 1
 }
 
+# advisories.jsonl -> jobs.jsonl.  Without this step the hammer's answers
+# never become claimable jobs and every worker idles (答完即丢).  Cheap
+# (cursor-based), atomic, and a failure must never stop the cycle.
+ingest_jobs() {
+  local consumer
+  consumer=$(script_path rpm-consumer.py)
+  [[ -f "$consumer" ]] || return 0
+  timeout 30 env WHALE_ROOT="$ROOT" python3 "$consumer" --ingest \
+    >>"$RUNTIME/logs/consumer.log" 2>&1 || true
+}
+
 ensure_workers() {
   local i=0 dsh git wid
   dsh=$(script_path dsh-worker-loop.sh)
   git=$(script_path git-sync-loop.sh)
+  ingest_jobs
   if ! dsh_credential_ok; then
     if (( DSH_CRED_MISSING_LOGGED == 0 )); then
       logf "[supervisor] dsh model credential missing (CODEFLOW_API_KEY); not spawning dsh workers"

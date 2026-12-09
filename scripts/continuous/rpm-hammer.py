@@ -1937,6 +1937,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
                 # Feed the reviewed work queue too: taskboard.py reads
                 # advisories.jsonl, so a persisted answer reaches a dsh worker
                 # even after responses.jsonl rotates past it.
+                note_answer(prompt_id)
                 if outcome == "persisted":
                     ok = ADVISORIES.add(
                         prompt_id,
@@ -1996,10 +1997,112 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# Work-aware prompt rotation
+# ---------------------------------------------------------------------------
+# A round-robin over the pool re-asks *every* question forever, including the
+# ones whose answers the dsh workers already settled: each such call is a
+# fresh request whose answer is immediately 答完即丢 (the job is superseded by
+# its own settled generation).  The job store knows which questions are done;
+# the hammer skips them and only re-opens a settled question after
+# RPM_REASK_AFTER_SEC (0 = never), and even then it prefers questions that
+# were never asked.  Best effort: a missing/unreadable store never stops the
+# hammer, it just falls back to plain round-robin.
+JOBS_PATH = _path_env("RPM_JOBS_PATH", os.path.join(ROOT, ".runtime", "rpm", "jobs.jsonl"))
+JOBS_POLL_SEC = max(5.0, _env_float("RPM_JOBS_POLL_SEC", 15.0))
+REASK_AFTER_SEC = max(0.0, _env_float("RPM_REASK_AFTER_SEC", 0.0))
+# A prompt whose answers saturate (MAX_UNIQUE_PER_PROMPT) is parked for good.
+_prompt_state_lock = threading.Lock()
+_prompt_state: dict[str, tuple[float, set[str]]] = {}
+_prompt_last_used: dict[str, float] = {}
+_asked: set[str] = set()
+_prompt_scan_at = 0.0
+
+
+def _scan_jobs(now: float) -> None:
+    """Refresh {prompt_id: (latest_settled_ts, settled_ids)} from the store."""
+    settled: dict[str, tuple[float, set[str]]] = {}
+    try:
+        with open(JOBS_PATH, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if '"verdict"' not in line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(row, dict) or not row.get("verdict"):
+                    continue
+                pid = str(row.get("prompt_id") or "")
+                if not pid:
+                    continue
+                ts = float(row.get("settled_ts") or 0)
+                prev_ts, ids = settled.get(pid, (0.0, set()))
+                ids.add(str(row.get("id") or ""))
+                settled[pid] = (max(prev_ts, ts), ids)
+    except OSError:
+        return
+    with _prompt_state_lock:
+        _prompt_state.clear()
+        _prompt_state.update(settled)
+
+
+def prompt_parked(prompt_id: str) -> bool:
+    """True when this question should not be asked again right now."""
+    with _prompt_state_lock:
+        last, ids = _prompt_state.get(prompt_id, (0.0, set()))
+        asked = prompt_id in _asked
+    if len(ids) >= MAX_UNIQUE_PER_PROMPT:
+        return True  # saturated: every further answer is a duplicate
+    if not ids and not asked:
+        return False  # never asked, nothing settled: ask it now
+    if REASK_AFTER_SEC <= 0:
+        return True  # asked before (settled, or answered pre-restart): done
+    return (time.time() - last) < REASK_AFTER_SEC
+
+
+def note_answer(prompt_id: str) -> None:
+    with _prompt_state_lock:
+        _asked.add(prompt_id)
+        _prompt_last_used[prompt_id] = time.time()
+
+
+def refresh_prompt_state(force: bool = False) -> None:
+    global _prompt_scan_at
+    now = time.monotonic()
+    with _prompt_state_lock:
+        due = force or (now - _prompt_scan_at) >= JOBS_POLL_SEC
+        if due:
+            _prompt_scan_at = now
+    if due:
+        _scan_jobs(time.time())
+
+
 def next_prompt() -> dict:
-    """Round-robin over the rotating pool; each item carries a stable id."""
+    """Round-robin over the rotating pool; each item carries a stable id.
+
+    Parked questions (settled answers, saturated) are skipped; when every
+    question is parked the least recently used one is picked, so the hammer
+    never stalls (it is paused/deadline-bounded anyway).
+    """
+    refresh_prompt_state()
     pool = PROMPT_POOL
-    item = pool[next(_prompt_counter) % len(pool)]
+    size = len(pool)
+    item = None
+    for _ in range(size):
+        candidate = pool[next(_prompt_counter) % size]
+        if not prompt_parked(prompt_id_for(candidate["tag"], candidate["prompt"])):
+            item = candidate
+            break
+    if item is None:
+        with _prompt_state_lock:
+            item = min(
+                pool,
+                key=lambda c: _prompt_last_used.get(
+                    prompt_id_for(c["tag"], c["prompt"]), 0.0
+                ),
+            )
+        note_answer(prompt_id_for(item["tag"], item["prompt"]))
     return {
         "tag": item["tag"],
         "prompt": item["prompt"],
@@ -2110,6 +2213,7 @@ def reporter(stats_path: str, insights_path: str) -> None:
 
 def selftest() -> int:
     """No network, no API key: verify payload, parsing, aggregation, writes."""
+    global JOBS_PATH, _prompt_scan_at
     try:
         # Payload building.
         payload = build_payload("hello", include_reasoning=True)
@@ -2685,6 +2789,38 @@ def selftest() -> int:
         for path in paths:
             assert path.startswith(root + os.sep), (path, root)
         print("PASS output paths follow WHALE_ROOT")
+
+        # Work-aware rotation: a question whose answer was settled is not
+        # asked again (that answer would be superseded == 答完即丢).
+        with tempfile.TemporaryDirectory(prefix="rpm-rotation-") as tmp:
+            jobs = os.path.join(tmp, "jobs.jsonl")
+            first = PROMPT_POOL[0]
+            first_id = prompt_id_for(first["tag"], first["prompt"])
+            with open(jobs, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({
+                    "id": "j1", "prompt_id": first_id, "verdict": "rejected",
+                    "settled_ts": int(time.time()),
+                }) + "\n")
+            with _prompt_state_lock:
+                _prompt_state.clear()
+                _asked.clear()
+                _prompt_last_used.clear()
+            saved = JOBS_PATH
+            JOBS_PATH = jobs
+            _prompt_scan_at = 0.0
+            try:
+                refresh_prompt_state(force=True)
+                assert prompt_parked(first_id), "settled prompt was not parked"
+                picks = {next_prompt()["prompt_id"] for _ in range(40)}
+                assert first_id not in picks, "settled prompt was re-asked"
+            finally:
+                JOBS_PATH = saved
+                _prompt_scan_at = 0.0
+                with _prompt_state_lock:
+                    _prompt_state.clear()
+                    _asked.clear()
+                    _prompt_last_used.clear()
+        print("PASS work-aware prompt rotation")
         print("SELFTEST OK")
         return 0
     except Exception as exc:  # noqa: BLE001

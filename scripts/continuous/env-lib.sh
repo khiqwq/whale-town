@@ -30,13 +30,17 @@ CODEFLOW_UA=Mozilla/5.0 (compatible; whale-supervisor/1.0)
 PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
-DSH_WORKER_SLEEP_SEC=60
-# we1: longer poll while the hammer is paused (nothing new is published).
+# Every run consumes exactly one claimed work item (or idles without spending a
+# request), so a loop can keep going without a long backoff in between.
+DSH_WORKER_SLEEP_SEC=5
+# Longer poll while the hammer is paused (nothing new can be published).
 DSH_PAUSED_IDLE_SEC=120
-# we1: supervisor wait-for-work gate (0 = start every worker loop, as before).
-DSH_GATE=1
-DSH_WORKER_MAX_RUNS=3
+DSH_WORKER_JITTER_SEC=5
+DSH_WORKER_MAX_RUNS=50
 DSH_RUN_TIMEOUT_SEC=1800
+# A `dsh` call that dies before reaching the model (bad flags, missing session)
+# is a code/config bug, not a transient error: retry it at most this often.
+DSH_QUICK_EXIT_BACKOFF_SEC=300
 DSH_STRAY_REAP=1
 GIT_SYNC_SEC=180
 GIT_SNAPSHOT_MIN_SEC=60
@@ -48,6 +52,9 @@ RPM_HAMMER_CONCURRENCY=220
 RPM_TARGET=5000
 RPM_MAX_TOKENS=96
 RPM_REASONING_EFFORT=none
+RPM_INSIGHT_REUSE_SEC=86400
+RPM_MAX_WORK_CYCLES=1
+RPM_CONSUMER_IDLE_SEC=60
 RPM_STATS_PATH=
 RPM_INSIGHTS_PATH=
 RPM_ADVISORY_DIR=
@@ -103,7 +110,8 @@ _whale_source_env_file() {
 _whale_apply_defaults() {
   local pair key val
   while IFS= read -r pair; do
-    [[ -n "$pair" ]] || continue
+    # The defaults block may carry `#` comments; they are not KEY=VALUE lines.
+    [[ "$pair" == *=* && "$pair" != \#* ]] || continue
     key="${pair%%=*}"
     val="${pair#*=}"
     if [[ -z "${!key:-}" ]]; then
@@ -127,6 +135,25 @@ whale_load_env() {
   _whale_source_env_file "$RUNTIME/env"
 
   _whale_apply_defaults
+
+  # --- reasoning waste guard -----------------------------------------------
+  # CodeFlow DeepSeek-V4.1-Flash treats an omitted reasoning_effort (and
+  # low/medium/high) as "think first": with a small max_tokens the budget goes
+  # to hidden reasoning and the answer is empty (finish_reason=length).  The
+  # wire value must therefore always be "none".  A value from .runtime/env or
+  # the parent environment is overridden here (one place, every loop sources
+  # this file); the dsh overlay scripts/continuous/dsh-codeflow.patch.yml pins
+  # the same value for every `dsh` run.
+  case "${RPM_REASONING_EFFORT:-none}" in
+    ''|none|None|NONE|off|0|false) RPM_REASONING_EFFORT=none ;;
+    *)
+      echo "env-lib: forcing RPM_REASONING_EFFORT=none (was '${RPM_REASONING_EFFORT}'; thinking wastes max_tokens)" >&2
+      RPM_REASONING_EFFORT=none
+      ;;
+  esac
+  export RPM_REASONING_EFFORT
+  # Cheap pre-call guard: a direct CodeFlow caller may test this before sending.
+  whale_reasoning_ok() { [[ "${RPM_REASONING_EFFORT:-none}" == "none" ]]; }
 
   case "${DSH_TELEMETRY_MODE:-DISABLED}" in
     OFF|off|0|"") DSH_TELEMETRY_MODE=DISABLED ;;
@@ -167,6 +194,6 @@ whale_rpm_paused() {
 
 if [[ "${1:-}" == "--check" ]]; then
   whale_load_env "${2:-${WHALE_ROOT:-/workspace/whale-town}}"
-  echo "env-lib: ok root=$WHALE_ROOT runtime=$RUNTIME telemetry=$DSH_TELEMETRY_MODE paused=$(whale_rpm_paused && echo 1 || echo 0)"
+  echo "env-lib: ok root=$WHALE_ROOT runtime=$RUNTIME telemetry=$DSH_TELEMETRY_MODE paused=$(whale_rpm_paused && echo 1 || echo 0) reasoning=$RPM_REASONING_EFFORT"
   exit 0
 fi

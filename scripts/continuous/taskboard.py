@@ -101,20 +101,33 @@ def write_board(board: dict) -> None:
         raise
 
 
+# Bounded read window: at RPM_TARGET=100k the response log rotates at 32MB,
+# and re-scanning it every supervisor cycle (every 20s) was pure CPU spin for
+# rows that were already classified.  The newest bytes are what matters.
+TAIL_BYTES = max(65536, int(os.environ.get("RPM_TASKBOARD_TAIL_BYTES", str(4 * 1024 * 1024))))
+
+
 def _iter_jsonl(path: str):
     """Yield dict rows with string content; a missing file is not an error."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and isinstance(row.get("content"), str):
-                    yield row
+        with open(path, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - TAIL_BYTES))
+            data = handle.read().decode("utf-8", "replace")
+        lines = data.splitlines()
+        if size > TAIL_BYTES:
+            lines = lines[1:]  # first line may be cut mid-row
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and isinstance(row.get("content"), str):
+                yield row
     except FileNotFoundError:
         return
     except OSError:

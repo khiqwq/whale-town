@@ -853,3 +853,43 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
 
     app.shutdown();
 }
+
+// 4. `reasoning_effort` is always on the wire and always "none".
+//
+// CodeFlow DeepSeek-V4.1-Flash spends the whole `max_tokens` budget on hidden
+// reasoning when the field is omitted (or low/medium/high), returning empty
+// `length` content. `LlmClient::request_body` is the only body builder, so a
+// regression here silently re-enables paid-for empty answers.
+#[test]
+fn request_body_always_sends_reasoning_effort_none() {
+    use mingyue_core::llm::{wire_reasoning_effort, LlmClient};
+    let msgs = vec![json!({"role": "user", "content": "hi"})];
+    for configured in [Value::Null, json!(""), json!("low"), json!("high")] {
+        let client = LlmClient::from_config(&json!({
+            "base_url": "https://codeflow.sh/v1",
+            "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+            "api_key": "test-key",
+            "reasoning_effort": configured,
+        }));
+        for override_effort in [None, Some("low"), Some("high"), Some("none")] {
+            let body = client.debug_request_body(&msgs, &[], None, override_effort);
+            assert_eq!(
+                body.get("reasoning_effort").and_then(Value::as_str),
+                Some("none"),
+                "configured={configured} override={override_effort:?}"
+            );
+        }
+    }
+    for requested in [None, Some(""), Some("off"), Some("low"), Some("medium"), Some("max")] {
+        assert_eq!(wire_reasoning_effort(requested), "none", "{requested:?}");
+    }
+    // Tool rounds carry tools/tool_choice and still pin the effort.
+    let body = LlmClient::from_config(&json!({
+        "base_url": "https://codeflow.sh/v1",
+        "model": "m",
+        "api_key": "k",
+    }))
+    .debug_request_body(&msgs, &[json!({"type": "function"})], Some("auto"), None);
+    assert_eq!(body["reasoning_effort"], json!("none"));
+    assert_eq!(body["tool_choice"], json!("auto"));
+}

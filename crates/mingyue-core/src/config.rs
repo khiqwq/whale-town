@@ -192,7 +192,7 @@ pub fn defaults_json() -> Value {
             "api_key": "",
             "temperature": 0.2,
             "max_tokens": 8000,
-            "reasoning_effort": null,
+            "reasoning_effort": "none",
             "timeout_sec": 180,
             "max_tool_rounds": 8
         },
@@ -573,7 +573,7 @@ pub struct MagpieLaneChoice {
     pub effort: Option<String>,
 }
 
-const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "max"];
+const VALID_EFFORTS: &[&str] = &["none", "low", "medium", "high", "max"];
 
 /// Read `~/.config/mingyue/magpie.json`; returns `Some(...)` only when `base_url`, `api_key`, and `model` are all non-empty.
 pub fn read_magpie(path: Option<&Path>) -> Option<MagpieOverlay> {
