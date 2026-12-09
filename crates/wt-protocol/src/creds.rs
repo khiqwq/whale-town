@@ -72,6 +72,9 @@ impl fmt::Debug for AccountCred {
             .field("assigned_town", &self.assigned_town)
             .field("base_url", &self.base_url)
             .field("created_at", &self.created_at)
+            // `extra` holds unknown `#[serde(flatten)]` keys whose values may be sensitive:
+            // expose only the key names, never the values.
+            .field("extra_keys", &self.extra.keys().collect::<Vec<_>>())
             .finish()
     }
 }
@@ -384,7 +387,6 @@ mod tests {
         let dbg_str = format!("{acc:?}");
         assert!(!dbg_str.contains("wt_secret_token"));
         assert!(dbg_str.contains("<REDACTED_TOKEN>"));
-
         let store = CredentialStore::from_accounts([acc]);
         assert!(store.is_team_rid("res_aa00000001"));
         assert!(!store.is_team_rid("res_bb99999999"));
@@ -401,6 +403,28 @@ mod tests {
             Some("res_bb99999999")
         );
         assert_eq!(store.resolve_resident("unknown_slug"), None);
+    }
+
+    #[test]
+    fn test_debug_shows_extra_keys_but_never_extra_values() {
+        let mut extra = HashMap::new();
+        extra.insert(
+            "nested_secret".to_string(),
+            Value::String("wt_extra_secret_value".into()),
+        );
+        let acc = AccountCred {
+            slug: "mfarm".into(),
+            permanent_token: "tok".into(),
+            resident_id: None,
+            nickname: None,
+            assigned_town: None,
+            base_url: None,
+            created_at: None,
+            extra,
+        };
+        let dbg_str = format!("{acc:?}");
+        assert!(dbg_str.contains("nested_secret"), "{dbg_str}");
+        assert!(!dbg_str.contains("wt_extra_secret_value"), "{dbg_str}");
     }
 
     #[test]

@@ -36,7 +36,17 @@ LOOP = HERE / "dsh-worker-loop.sh"
 
 def _env(root: Path, log: Path) -> dict:
     env = dict(os.environ)
+    # env-lib.sh takes RUNTIME from the environment before deriving it from
+    # WHALE_ROOT, so a runner started from the worker supervisor's shell leaked
+    # the LIVE .runtime in: the loop sourced the live env file (different
+    # advisories/consumed paths) and this test read an empty store.  Pin every
+    # root-derived path to the throwaway tree.
+    for leaked in ("RUNTIME", "RPM_CONSUMED_PATH", "RPM_ADVISORIES_PATH",
+                   "RPM_INSIGHTS_PATH", "RPM_ADVISORY_DIR", "RPM_TASKBOARD_PATH",
+                   "RPM_STATS_PATH", "RPM_FOCUS_PATH", "RPM_PLAYBOOK_PATH"):
+        env.pop(leaked, None)
     env.update(
+        RUNTIME=str(root / ".runtime"),
         WHALE_ROOT=str(root),
         DSH_WORKER_MAX_RUNS="1",
         DSH_WORKER_SLEEP_SEC="0",

@@ -42,6 +42,15 @@ def _parse_keys(stdout: str) -> str:
     return first[len("KEYS:"):].strip()
 
 
+def _load_consumer():
+    """Import rpm-consumer.py as a module (dash in the filename)."""
+    spec = importlib.util.spec_from_file_location("rpm_consumer", CONSUMER)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["rpm_consumer"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def _load_hammer():
     spec = importlib.util.spec_from_file_location("rpm_hammer", HAMMER)
     mod = importlib.util.module_from_spec(spec)
@@ -161,8 +170,12 @@ def main() -> int:
             ).stdout
         )
         assert keys2.split(",")[0] in keys_rej.split(","), keys_rej
+        # Reject ONLY the text2 row.  Rejecting every claimed key also retired
+        # the older verb_label row, whose later re-offer then failed this
+        # assertion -- the check is about text2, not about the whole slice.
         subprocess.run(
-            [sys.executable, str(CONSUMER), "--reject", "--wid", "a0", "--keys", keys_rej],
+            [sys.executable, str(CONSUMER), "--reject", "--wid", "a0",
+             "--keys", keys2.split(",")[0]],
             env=env_rej, capture_output=True, text=True, check=True,
         )
         entries = json.loads(Path(env_rej["RPM_CONSUMED_PATH"]).read_text())["entries"]
@@ -173,7 +186,7 @@ def main() -> int:
             env=dict(env_rej, RPM_INSIGHT_REUSE_SEC="0"),
             capture_output=True, text=True, check=True,
         ).stdout
-        assert not _parse_keys(refed_rej), (
+        assert keys2.split(",")[0] not in _parse_keys(refed_rej), (
             f"rejected (NO-WORK) advisory was re-fed (空转):\n{refed_rej}"
         )
 
@@ -282,6 +295,34 @@ def main() -> int:
             f"from the truncated title, not the committed full text: {board2}"
         )
         assert board2["pending"] == [], board2
+
+        # 10. Regression (空转, own claim): a worker's OWN un-worked claim
+        #     (mark_dispatched) was hidden from that same worker for the whole
+        #     DISPATCH_HOLD_SEC by is_available_for, so the worker that just
+        #     published a consult answer idled while nobody worked it.  The
+        #     owner must see it; every other worker still must not.
+        cmod = _load_consumer()
+        own_now = __import__("time").time()
+        own_item = {"key": "own1", "src": "advisories", "tag": "code", "text": "x y z"}
+        own_entry = {"ts_first_seen": int(own_now), "ts_worked": int(own_now),
+                     "wid": "a5", "cycles": 0}
+        assert cmod.is_workable(own_item, own_entry, own_now, "a5") is True
+        assert cmod.is_workable(own_item, own_entry, own_now, "a1") is False
+
+        # 11. Regression (工作流断点): grounded code prompts carry the crate,
+        #     so the worker section names the exact `cargo test -p`.
+        crate_text = "`crates/wt-protocol/src/roads.rs:29` DijkstraState 补 Eq/Hash"
+        assert adv.add("p3", "code", "grounded", crate_text, "stop", {},
+                       crate="wt-protocol") is True
+        row = [json.loads(ln) for ln in Path(adv_path).read_text().splitlines() if ln.strip()][-1]
+        assert row.get("crate") == "wt-protocol", row
+        env_c = dict(env, RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "crate.json"),
+                     RPM_INSIGHT_REUSE_SEC="0")
+        got_c = subprocess.run(
+            [sys.executable, str(CONSUMER), "--wid", "a0"],
+            env=env_c, capture_output=True, text=True, check=True,
+        ).stdout
+        assert "cargo test -p wt-protocol" in got_c, got_c
     print(
         "PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 "
         "re-dispatch) + write_stats() without explicit queues"

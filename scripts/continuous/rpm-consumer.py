@@ -351,6 +351,10 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
             except (TypeError, ValueError):
                 ts = 0
             prompt = str(row.get("prompt") or "")[:200]
+            # Grounded code prompts carry the crate, so the worker is told
+            # exactly which `cargo test -p <crate>` verifies the insight
+            # instead of guessing (or falling back to "不成立: no verification").
+            crate = re.sub(r"[^A-Za-z0-9_.-]", "", str(row.get("crate") or ""))[:40]
             items.append(
                 {
                     "tag": tag or "rpm",
@@ -360,6 +364,7 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
                     "key": key,
                     "src": "advisories",
                     "ctx": prompt,
+                    "crate": crate,
                 }
             )
     items.sort(key=lambda it: -it["ts"])
@@ -560,7 +565,12 @@ def is_available_for(
     return (now - max(consumed, worked)) >= rework_gap_sec(cycles)
 
 
-def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) -> bool:
+def is_workable(
+    item: dict[str, Any],
+    entry: dict[str, Any] | None,
+    now: float,
+    wid: str = "",
+) -> bool:
     """A claimable insight must be *new work*, not a known non-issue.
 
     ``select()`` used to re-offer every committed insight after the flat reuse
@@ -570,6 +580,22 @@ def is_workable(item: dict[str, Any], entry: dict[str, Any] | None, now: float) 
     never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
     """
     src = str(item.get("src") or "insights")
+    if entry and wid:
+        # A worker's OWN un-worked claim (consult answer it persisted this run,
+        # or a section it never got to work) is still new work for that
+        # worker.  ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the
+        # worker that created it idled while the row sat unclaimed -- the
+        # "answered then thrown away" 空转 this gate exists to stop.
+        try:
+            own_unworked = (
+                int(entry.get("ts_consumed") or 0) <= 0
+                and int(entry.get("cycles") or 0) <= 0
+                and str(entry.get("wid") or "") == wid
+            )
+        except (TypeError, ValueError):
+            own_unworked = False
+        if own_unworked:
+            entry = None
     if not is_available_for(entry, "", now, src):
         return False
     if entry:
@@ -630,7 +656,7 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
         start = (offset + stride * total) % len(items)
         item = items[start]
         entry = consumed.get(item["key"])
-        if not is_workable(item, entry, now):
+        if not is_workable(item, entry, now, wid):
             continue
         if any(p["key"] == item["key"] for p in picked):
             continue
@@ -692,6 +718,10 @@ def cmd_prompt(wid: str, out_path: str | None = None, source: str | None = None)
                 )
                 if item.get("src") == "advisories" and item.get("ctx"):
                     lines.append(f"   问题：{cap_text(item['ctx'], 120)}")
+                if item.get("crate"):
+                    lines.append(
+                        f"   验证：cargo test -p {item['crate']}（片段来自该 crate）"
+                    )
         elif NO_INSIGHT_LINE:
             lines.append(NO_INSIGHT_LINE)
         text = "\n".join(lines) + "\n"

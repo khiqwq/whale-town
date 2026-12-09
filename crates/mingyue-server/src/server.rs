@@ -1814,7 +1814,26 @@ fn decode_quoted_printable(s: &str) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::SpectatorCache;
+    use super::{spectator_ttl, SpectatorCache};
+
+    #[test]
+    fn spectator_ttl_known_paths_and_fallback() {
+        for (path, want) in [
+            ("/api/spectator/overview", Some(10.0)),
+            ("/api/spectator/leaderboards", Some(30.0)),
+            ("/api/spectator/events", Some(10.0)),
+            ("/api/spectator/newspaper", Some(60.0)),
+            ("/api/spectator/forum", Some(30.0)),
+            ("/api/spectator/towns", Some(60.0)),
+            ("/api/spectator/market/summary", Some(20.0)),
+            ("/api/spectator/market/kline", Some(20.0)),
+            ("/api/spectator/unknown", None),
+            ("/api/spectator/overview/", None),
+            ("/health", None),
+        ] {
+            assert_eq!(spectator_ttl(path), want, "unexpected TTL for {path}");
+        }
+    }
 
     #[test]
     fn spectator_cache_key_is_scoped_by_upstream() {

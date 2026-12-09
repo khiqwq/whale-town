@@ -21,7 +21,9 @@
 #
 # POSIX-ish on purpose (only bash builtins); works when sourced by bash.
 
-# The complete set of variables the scripts may reference.  `:=` on an unset
+# The complete set of variables the scripts may reference.
+# DSH_WORKER_MAX_RUNS=2, not 3: after a committed claim the next run has no new
+# work (rpm-consumer.py is_workable), so a 3rd run only re-checked the same task.  `:=` on an unset
 # OR empty variable, so callers never need `${X:-}` for these.
 _WHALE_ENV_DEFAULTS='
 DSH_TELEMETRY_MODE=DISABLED
@@ -31,7 +33,7 @@ PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
 DSH_WORKER_SLEEP_SEC=60
-DSH_WORKER_MAX_RUNS=3
+DSH_WORKER_MAX_RUNS=2
 DSH_RUN_TIMEOUT_SEC=1800
 DSH_STRAY_REAP=1
 GIT_SYNC_SEC=180

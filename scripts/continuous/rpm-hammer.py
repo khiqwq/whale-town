@@ -133,6 +133,9 @@ FALLBACK_MAX_TOKENS = max(
 # finish with stop.  If the server rejects the field we fall back globally.
 REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
 
+# How often the built-in pool (grounded excerpt windows) is rebuilt in-process.
+POOL_REFRESH_SEC = max(0, _env_int("RPM_POOL_REFRESH_SEC", 600))
+
 # Bounded-run verification knobs.  0 means unlimited.
 MAX_REQUESTS = max(0, _env_int("RPM_MAX_REQUESTS", 0))
 DURATION_SEC = max(0.0, _env_float("RPM_DURATION_SEC", 0.0))
@@ -244,6 +247,12 @@ CODE_FILES = [
     "scripts/continuous/dsh-worker-loop.sh",
 ]
 
+# CODE_FILES beyond this index are self-hosting hazards: the live supervisor
+# starts the hammer from scripts/continuous/*.py, so editing one of those files
+# re-executes new code mid-edit (and a syntax error pauses the whole fleet).
+# They stay in CODE_FILES for callers, but build_builtin_pool() skips them.
+SELF_HOSTED_PREFIX = "scripts/continuous/"
+
 CODE_TEMPLATES = [
     "读 {file}，给出1个减少无效HTTP的具体改动，1句。",
     "读 {file}，指出1个最可能出错的边界，1句。",
@@ -251,6 +260,18 @@ CODE_TEMPLATES = [
     "读 {file}，列出1个缺失的测试点，1句。",
     "读 {file}，给1条并发安全改进，1句。",
 ]
+
+# Grounded prompt: CodeFlow has no filesystem, so "读 <file>" answers came from
+# memory -- unverifiable, and the worker could only answer 不成立 (答完即丢).
+# This one ships a real line-numbered excerpt, the same shape the worker's own
+# consult_step uses, and requires symbol+line evidence or NO-WORK.
+GROUNDED_TEMPLATE = (
+    "只依据下面片段作答（行号在行首）。指出最值得做的1处小而有证据的改进：\n"
+    "1) 引用真实函数名/常量/行号；2) 具体改法；3) 验证命令（cargo test -p <crate> / bash -n / python3 -m py_compile）。"
+    "片段里没有可落地的缺陷就只回 NO-WORK。最多5行。\n"
+    "----- {file}:{start}-{end} -----\n{excerpt}\n----- 片段结束 -----"
+)
+GROUNDED_LINES = max(20, _env_int("RPM_GROUNDED_LINES", 80))
 
 # Small rotation axes so the pool is larger than 16 static questions.
 PLAY_TEMPLATES = [
@@ -266,15 +287,98 @@ PLAY_TEMPLATES = [
 PLAY_BASES = ["3,3", "4,2", "2,5", "5,4"]
 PLAY_CROPS = ["主粮", "辅料", "种子", "饲料"]
 
+GROUNDED_WINDOWS = max(1, _env_int("RPM_GROUNDED_WINDOWS", 3))
+
 _builtin_pool: list[dict] | None = None
 
 
-def build_builtin_pool() -> list[dict]:
-    """Static prompts + repo-file code prompts + play rotation variants."""
+def code_excerpt(path: str, start: int, lines: int = GROUNDED_LINES) -> str:
+    """Line-numbered ``path:start..start+lines`` excerpt, '' when unusable.
+
+    Grounds the code prompts in real source instead of a filename the model
+    cannot read.  A missing/short file yields '' so the caller can skip it
+    rather than spending a request on an unverifiable question.
+    """
+    # Follow the module ROOT (not an import-time constant): the selftest
+    # repoints ROOT at a temp dir, where no excerpt exists.
+    full = os.path.join(globals()["ROOT"], path)
+    try:
+        with open(full, encoding="utf-8", errors="replace") as handle:
+            rows = handle.readlines()
+    except OSError:
+        return ""
+    total = len(rows)
+    if total < 10:
+        return ""
+    lines = min(lines, total)
+    start = max(1, min(int(start or 1), total - lines + 1))
+    return "".join(
+        f"{n}\t{rows[n - 1]}" for n in range(start, start + lines)
+    ).rstrip()
+
+
+def grounded_prompts(path: str, now: float) -> list[dict]:
+    """``GROUNDED_WINDOWS`` excerpt prompts per file, window rotating with ``now``.
+
+    The window is offset by ``now / 600`` (same 10-minute rotation the worker
+    consult uses), so consecutive rounds ask about different code instead of
+    re-asking one question and collecting duplicates.
+    """
+    out: list[dict] = []
+    seen: set[str] = set()
+    for index in range(GROUNDED_WINDOWS):
+        start = 1 + ((int(now) // 600 + index * 97) % 4096)
+        excerpt = code_excerpt(path, start)
+        # Short files clamp several windows onto the same tail; a repeated
+        # prompt is a repeated prompt_id and every repeat is a duplicate.
+        if not excerpt or excerpt in seen:
+            continue
+        seen.add(excerpt)
+        # Real start after clamping, for the prompt header.
+        first = excerpt.split("\t", 1)[0]
+        try:
+            real_start = int(first)
+        except ValueError:
+            real_start = 1
+        end = real_start + excerpt.count("\n")
+        out.append(
+            {
+                "tag": "code",
+                "prompt": GROUNDED_TEMPLATE.format(
+                    file=path, start=real_start, end=end, excerpt=excerpt
+                ),
+                "crate": crate_of(path),
+            }
+        )
+    return out
+
+
+def crate_of(path: str) -> str:
+    """``crates/<name>/...`` -> ``<name>``; '' for anything else."""
+    parts = path.split("/")
+    if len(parts) >= 3 and parts[0] == "crates":
+        return parts[1]
+    return ""
+
+
+def build_builtin_pool(now: float | None = None) -> list[dict]:
+    """Static prompts + grounded code prompts + play rotation variants."""
+    now = time.time() if now is None else now
     pool: list[dict] = [dict(item) for item in PROMPTS]
     for index, path in enumerate(CODE_FILES):
+        if path.startswith(SELF_HOSTED_PREFIX):
+            continue
+        crate = crate_of(path)
+        grounded = grounded_prompts(path, now)
+        if grounded:
+            pool.extend(grounded)
+            continue
+        # No readable excerpt (fresh checkout / test fixture): keep the old
+        # filename prompt so the pool never silently loses its code lane.
         template = CODE_TEMPLATES[index % len(CODE_TEMPLATES)]
-        pool.append({"tag": "code", "prompt": template.format(file=path)})
+        pool.append(
+            {"tag": "code", "prompt": template.format(file=path), "crate": crate}
+        )
     for number, (tag, template) in enumerate(PLAY_TEMPLATES):
         base = PLAY_BASES[number % len(PLAY_BASES)]
         crop = PLAY_CROPS[number % len(PLAY_CROPS)]
@@ -1200,6 +1304,7 @@ class AdvisoryQueue:
         content: str,
         finish_reason: str,
         usage: object,
+        crate: str = "",
     ) -> bool:
         """Append a unique answer; False for a duplicate or a write error."""
         text = re.sub(r"\s+", " ", str(content or "")).strip()
@@ -1222,6 +1327,8 @@ class AdvisoryQueue:
                 "usage": usage if isinstance(usage, dict) else {},
                 "model": MODEL,
             }
+            if crate:
+                row["crate"] = str(crate)[:40]
             try:
                 os.makedirs(
                     os.path.dirname(os.path.abspath(self.path)), exist_ok=True
@@ -1653,8 +1760,13 @@ def retry_after_seconds(headers: dict[str, str]) -> float | None:
 # ---------------------------------------------------------------------------
 
 
-def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
+def perform(
+    endpoint: Endpoint, prompt: str, tag: str, crate: str = ""
+) -> str:
     """Send one logical request with bounded transport/HTTP/reasoning retries.
+
+    ``crate`` (from a grounded code prompt) is stamped on the advisory row so
+    the worker knows which ``cargo test -p <crate>`` verifies the insight.
 
     Returns "persisted" / "duplicate" / "cap" when an answer reached the
     durable store, "unusable" when the prompt produced nothing worth keeping
@@ -1779,6 +1891,7 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
                         content,
                         parsed["finish_reason"],
                         parsed["usage"],
+                        crate=crate,
                     )
                     STATS.record_advisory(ok)
                 return result
@@ -1832,6 +1945,23 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def refresh_prompt_pool(now: float | None = None) -> int:
+    """Rebuild the grounded windows in place; returns the new pool size.
+
+    A long-running hammer (RPM_PAUSED cleared once) otherwise keeps the pool
+    built at startup, so the 10-minute excerpt rotation never happens and the
+    same windows are re-asked forever -- every repeat can only come back as a
+    duplicate (答完即丢).  Only the *built-in* pool is refreshed: an explicit
+    RPM_PROMPT_POOL is the operator's list and must not be rewritten.
+    """
+    global PROMPT_POOL, _builtin_pool
+    if os.environ.get("RPM_PROMPT_POOL", "").strip():
+        return len(PROMPT_POOL)
+    _builtin_pool = build_builtin_pool(now)
+    PROMPT_POOL = _builtin_pool
+    return len(PROMPT_POOL)
+
+
 def next_prompt() -> dict:
     """Round-robin over the rotating pool; each item carries a stable id."""
     pool = PROMPT_POOL
@@ -1839,6 +1969,7 @@ def next_prompt() -> dict:
     return {
         "tag": item["tag"],
         "prompt": item["prompt"],
+        "crate": str(item.get("crate") or ""),
         "prompt_id": prompt_id_for(item["tag"], item["prompt"]),
     }
 
@@ -1880,7 +2011,9 @@ def worker(endpoint: Endpoint) -> None:
             item = next_prompt()
             tries = 1
             while True:
-                outcome = perform(endpoint, item["prompt"], item["tag"])
+                outcome = perform(
+                    endpoint, item["prompt"], item["tag"], item.get("crate", "")
+                )
                 # An unusable answer (empty content, discarded finish, HTTP
                 # error) used to be dropped for good: the prompt stayed
                 # unsolved for the rest of the run.  Ask the same prompt again
@@ -2116,8 +2249,39 @@ def selftest() -> int:
         assert prompt_id_for("a", "same") != prompt_id_for("a", "other")
         assert any("crates/" in i["prompt"] for i in PROMPT_POOL)
         picked = next_prompt()
-        assert set(picked) == {"tag", "prompt", "prompt_id"}, picked
+        assert set(picked) == {"tag", "prompt", "crate", "prompt_id"}, picked
         print(f"PASS prompt pool ({len(PROMPT_POOL)} prompts, stable ids)")
+
+        # Grounded code prompts: a real excerpt (not a filename the model
+        # cannot read), rotated by time, never self-hosting, crate-tagged so the
+        # advisory row tells the worker which `cargo test -p` verifies it.
+        saved_env = os.environ.get("RPM_PROMPT_POOL")
+        saved_builtin = globals()["_builtin_pool"]
+        try:
+            os.environ.pop("RPM_PROMPT_POOL", None)
+            globals()["_builtin_pool"] = None
+            a = build_builtin_pool(1000)
+            b = build_builtin_pool(1000 + 600 * 5)
+            assert globals()["_builtin_pool"] is None
+            assert refresh_prompt_pool(1000) == len(PROMPT_POOL)
+        finally:
+            globals()["_builtin_pool"] = saved_builtin
+            if saved_env is None:
+                os.environ.pop("RPM_PROMPT_POOL", None)
+            else:
+                os.environ["RPM_PROMPT_POOL"] = saved_env
+        windows = [i for i in a if i["tag"] == "code" and "\t" in i["prompt"]]
+        rotated = [i for i in b if i["tag"] == "code" and "\t" in i["prompt"]]
+        # Source files are present in a checkout; a wheel-like layout without
+        # them falls back to the filename prompts, which this block skips.
+        if windows:
+            assert [i["prompt"] for i in windows] != [i["prompt"] for i in rotated], (
+                "window did not rotate"
+            )
+            assert all(i.get("crate") == crate_of(CODE_FILES[0]) for i in windows[:1])
+            assert all(i.get("crate") for i in windows if "crates/" in i["prompt"])
+            assert not any(SELF_HOSTED_PREFIX in i["prompt"] for i in windows)
+        print("PASS grounded code prompts (excerpt, rotation, crate tag)")
 
         # Dry-run payloads: no auth header, reasoning_effort none, max_tokens.
         rows = dry_run_payloads(PROMPT_POOL, limit=3)
@@ -2468,12 +2632,26 @@ def _handle_signal(signum: int, frame: object) -> None:
     stop.set()
 
 
+def _handle_sighup(_signum: int, _frame: object) -> None:
+    """Rebuild the grounded pool (window rotation) without a restart."""
+    try:
+        refresh_prompt_pool()
+    except Exception as exc:  # noqa: BLE001 - a bad signal handler kills us
+        log_rare(f"pool refresh failed: {exc}")
+
+
 def _install_signals() -> None:
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             signal.signal(sig, _handle_signal)
         except (ValueError, OSError):
             pass
+    # SIGHUP is not a shutdown: the supervisor restarts the hammer on pause
+    # only, so it must never terminate on a hangup.
+    try:
+        signal.signal(signal.SIGHUP, _handle_sighup)
+    except (AttributeError, ValueError, OSError):
+        pass
 
 
 def dry_run() -> int:
@@ -2502,12 +2680,56 @@ def dry_run() -> int:
     return 0
 
 
+PID_FILE = os.environ.get(
+    "RPM_PID_FILE", os.path.join(ROOT, ".runtime", "workers", "rpm-hammer.pid")
+)
+
+
+def _write_pid_file() -> None:
+    """Publish our pid so `--refresh-pool` (and status) can find the live hammer."""
+    try:
+        os.makedirs(os.path.dirname(PID_FILE), exist_ok=True)
+        tmp = f"{PID_FILE}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(f"{os.getpid()}\n")
+        os.replace(tmp, PID_FILE)
+    except OSError as exc:
+        log_rare(f"pid file write failed: {exc}")
+
+
+def _remove_pid_file() -> None:
+    try:
+        if os.path.exists(PID_FILE):
+            with open(PID_FILE, encoding="utf-8") as handle:
+                if handle.read().strip() == str(os.getpid()):
+                    os.unlink(PID_FILE)
+    except OSError:
+        pass
+
+
+def refresh_pool_file() -> int:
+    """SIGHUP the live hammer (pid file); 0 when signalled, 3 when not running."""
+    try:
+        with open(PID_FILE, encoding="utf-8") as handle:
+            pid = int(handle.read().strip())
+        os.kill(pid, signal.SIGHUP)
+    except (OSError, ValueError):
+        return 3
+    print(f"rpm-hammer: refresh-pool signalled pid={pid}", file=sys.stderr)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if "--selftest" in args:
         return selftest()
     if "--dry-run" in args:
         return dry_run()
+    if "--refresh-pool" in args:
+        # Supervisor hook: rotate the excerpt windows of a running hammer via
+        # the pid file, because the main loop only rebuilds on POOL_REFRESH_SEC
+        # and a restart would drop in-flight keep-alive connections.
+        return refresh_pool_file()
     if DEDUPE_MODE not in ("persist", "off"):
         print(
             f"invalid RPM_DEDUPE_MODE={DEDUPE_MODE!r} (persist|off)",
@@ -2578,9 +2800,19 @@ def main(argv: list[str] | None = None) -> int:
             thread.start()
         started_pool = True
     report_thread.start()
+    _write_pid_file()
 
+    next_refresh = time.monotonic() + POOL_REFRESH_SEC
     try:
         while not stop.wait(0.2):
+            # Rotate the grounded excerpt windows without a restart (see
+            # refresh_prompt_pool): the index is read atomically by next_prompt.
+            if POOL_REFRESH_SEC > 0 and time.monotonic() >= next_refresh:
+                next_refresh = time.monotonic() + POOL_REFRESH_SEC
+                try:
+                    refresh_prompt_pool()
+                except Exception as exc:  # noqa: BLE001 - never kill the loop
+                    log_rare(f"pool refresh failed: {exc}")
             if not started_pool and not is_paused():
                 for thread in threads:
                     thread.start()
@@ -2595,12 +2827,18 @@ def main(argv: list[str] | None = None) -> int:
         stop.set()
     finally:
         stop.set()
+        _remove_pid_file()
         close_all_connections()
         join_deadline = time.monotonic() + 8.0
         for thread in threads:
             remaining = join_deadline - time.monotonic()
             if remaining <= 0:
                 break
+            # A run that stayed paused never started its pool; joining an
+            # unstarted thread raises RuntimeError and skipped the final
+            # stats flush (the supervisor SIGTERMs a paused hammer on resume).
+            if thread.ident is None:
+                continue
             thread.join(timeout=remaining)
         close_all_connections()
         report_thread.join(timeout=5.0)

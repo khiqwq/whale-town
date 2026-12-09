@@ -50,18 +50,19 @@ pub struct OneOfGroup {
 }
 
 impl OneOfGroup {
-    pub fn any(params: &[&str]) -> Self {
+    fn new(mode: OneOfMode, params: &[&str]) -> Self {
         Self {
-            mode: OneOfMode::Any,
+            mode,
             params: params.iter().map(|s| (*s).to_string()).collect(),
         }
     }
 
+    pub fn any(params: &[&str]) -> Self {
+        Self::new(OneOfMode::Any, params)
+    }
+
     pub fn all(params: &[&str]) -> Self {
-        Self {
-            mode: OneOfMode::All,
-            params: params.iter().map(|s| (*s).to_string()).collect(),
-        }
+        Self::new(OneOfMode::All, params)
     }
 }
 
@@ -145,6 +146,13 @@ impl ParamType {
 
     pub fn choice(opts: &[&str]) -> Self {
         Self::Choice(opts.iter().map(|s| (*s).to_string()).collect())
+    }
+
+    /// Inclusive integer range constructor. Panics on `min > max` (unsatisfiable: every
+    /// value would be rejected, silently violating the documented `min..=max` semantics).
+    pub fn int_range(min: i64, max: i64) -> Self {
+        assert!(min <= max, "ParamType::int_range: min ({min}) > max ({max})");
+        Self::IntRange { min, max }
     }
 }
 
@@ -3232,5 +3240,28 @@ mod tests {
         .unwrap();
         assert_eq!(p, "/inbox/dismiss");
         assert_eq!(b, json!({"peer_resident_id": "res_aa00000001"}));
+    }
+}
+
+#[cfg(test)]
+mod int_range_ctor_tests {
+    use super::ParamType;
+
+    #[test]
+    fn int_range_constructor_keeps_inclusive_bounds() {
+        assert_eq!(
+            ParamType::int_range(1, 20),
+            ParamType::IntRange { min: 1, max: 20 }
+        );
+        assert_eq!(
+            ParamType::int_range(5, 5),
+            ParamType::IntRange { min: 5, max: 5 }
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "min (9) > max (1)")]
+    fn int_range_constructor_rejects_inverted_bounds() {
+        let _ = ParamType::int_range(9, 1);
     }
 }

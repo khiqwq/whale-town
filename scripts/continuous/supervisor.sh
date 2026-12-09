@@ -119,7 +119,11 @@ pid_matches() {
   [[ -n "$pid" && -n "$marker" && -d "/proc/$pid" ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
   local cmdline
-  cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 1
+  # `2>/dev/null` only silences the redirect error: when the process exits
+  # between `-d /proc/$pid` and this read, bash still prints "line 122:
+  # /proc/N/cmdline: No such file or directory" to stderr, which filled
+  # supervisor.log.  Probe first, then read inside a guarded group.
+  { cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null); } 2>/dev/null || return 1
   [[ "$cmdline" == *"$marker"* ]]
 }
 
@@ -464,6 +468,9 @@ ensure_dsh_web() {
 # again on resume, not every cycle.
 RPM_PAUSE_LAST=0
 RPM_PAUSE_STATE=""
+RPM_POOL_REFRESH_LAST=0
+RPM_POOL_REFRESH_SEC="${RPM_POOL_REFRESH_SEC:-600}"
+[[ "$RPM_POOL_REFRESH_SEC" =~ ^[0-9]+$ ]] || RPM_POOL_REFRESH_SEC=600
 ensure_rpm_hammer() {
   local rpm pidfile pid now
   rpm=$(script_path rpm-hammer.py)
@@ -490,8 +497,17 @@ ensure_rpm_hammer() {
   if [[ "$RPM_PAUSE_STATE" == "paused" ]]; then
     logf "[supervisor] RPM hammer resumed (no $RUNTIME/RPM_PAUSED)"
     RPM_PAUSE_STATE=""
+    RPM_POOL_REFRESH_LAST=0
   fi
   start_bg rpm-hammer "$rpm" python3 "$rpm"
+  # Rotate the grounded excerpt windows of the running hammer.  The hammer
+  # also rebuilds on RPM_POOL_REFRESH_SEC, but a restart would drop its
+  # keep-alive connections; a SIGHUP via --refresh-pool is free (no request).
+  if (( now - RPM_POOL_REFRESH_LAST >= RPM_POOL_REFRESH_SEC )); then
+    if python3 "$rpm" --refresh-pool >/dev/null 2>&1; then
+      RPM_POOL_REFRESH_LAST=$now
+    fi
+  fi
 }
 
 # dsh needs a model credential.  Without it every run dies instantly with

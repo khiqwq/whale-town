@@ -73,8 +73,10 @@ impl FromStr for QualityTier {
 /// Note: `RUBBER` is classified as `GOODS` in Trade Post (`SELL_GOODS` / `BUY_GOODS`).
 pub const BASE_RESOURCES: [&str; 4] = ["ORE", "WOOD", "SALT", "FRUIT"];
 
+/// Case- and whitespace-insensitive check for `ORE`/`WOOD`/`SALT`/`FRUIT` (no allocation).
 pub fn is_base_resource(code: &str) -> bool {
-    BASE_RESOURCES.contains(&code.trim().to_ascii_uppercase().as_str())
+    let code = code.trim();
+    BASE_RESOURCES.iter().any(|r| r.eq_ignore_ascii_case(code))
 }
 
 // ============================================================================
@@ -957,6 +959,17 @@ pub fn is_valid_resident_id(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_is_base_resource_case_and_whitespace_insensitive() {
+        assert!(is_base_resource("ORE"));
+        assert!(is_base_resource(" ore "));
+        assert!(is_base_resource("\tFruit\n"));
+        assert!(is_base_resource("salt"));
+        assert!(!is_base_resource("RUBBER"));
+        assert!(!is_base_resource(""));
+        assert!(!is_base_resource("  "));
+    }
 
     #[test]
     fn test_dynamic_grid_dim_centers_and_bounds() {

@@ -7,8 +7,10 @@
 #   .runtime/logs/dsh-worker-<WID>.log), otherwise the same path is derived.
 # * Between runs it sleeps DSH_WORKER_SLEEP_SEC (default 60) plus 0..jitter so
 #   the same prompt is never re-issued immediately (answer-and-discard spin).
-# * Exits 0 after DSH_WORKER_MAX_RUNS (default 3) consecutive runs so the
-#   supervisor can replace the process with fresh context.
+# * Exits 0 after DSH_WORKER_MAX_RUNS (default 2) consecutive runs so the
+#   supervisor can replace the process with fresh context.  3 was one run too
+#   many: after a committed insight the claim is spent (is_workable), so the
+#   3rd run re-ran the same task with no new work and only re-checked it.
 # * Holds .runtime/workers/<name>.lock so only one loop (and thus one dsh)
 #   runs per worker; a second copy exits immediately.
 # * Every child `dsh` runs under `timeout DSH_RUN_TIMEOUT_SEC`.
@@ -23,7 +25,7 @@
 #   works it in the same run.  Knobs: DSH_CONSULT_ENABLED,
 #   DSH_CONSULT_MIN_INTERVAL_SEC (120), DSH_CONSULT_MAX_TOKENS (384),
 #   DSH_CONSULT_TIMEOUT_SEC (30), DSH_CONSULT_BACKOFF_SEC (900),
-#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (2 claimable lines/answer).
+#   DSH_CONSULT_PARK_MAX (2), DSH_CONSULT_LINES (1 claimable line/answer).
 # * Runs use the one-shot `headless` profile (DSH_PROFILE overrides).  An
 #   analyze run's final message is kept in .runtime/workers/dsh-worker-<WID>.last
 #   and replayed into the next run (DSH_REPLAY_CHARS, 1500), so findings are not
@@ -52,7 +54,9 @@ export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
 WID="${1:?worker id}"
 MODE="${2:-analyze}"
 LOG="${3:-$RUNTIME/logs/dsh-worker-${WID}.log}"
-if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
+# Exact name, not substring: `*"1"*` also matched dsh-worker-10.log, so worker
+# 1 was told its own log was foreign and re-derived the canonical path anyway.
+if [[ "$(basename "$LOG")" != "dsh-worker-${WID}.log" ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
@@ -61,11 +65,11 @@ mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers"
 
 SLEEP_SEC="${DSH_WORKER_SLEEP_SEC:-60}"
 JITTER_SEC="${DSH_WORKER_JITTER_SEC:-30}"
-MAX_RUNS="${DSH_WORKER_MAX_RUNS:-3}"
+MAX_RUNS="${DSH_WORKER_MAX_RUNS:-2}"
 RUN_TIMEOUT="${DSH_RUN_TIMEOUT_SEC:-1800}"
 [[ "$SLEEP_SEC" =~ ^[0-9]+$ ]] || SLEEP_SEC=60
 [[ "$JITTER_SEC" =~ ^[0-9]+$ ]] || JITTER_SEC=30
-[[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=3
+[[ "$MAX_RUNS" =~ ^[0-9]+$ ]] || MAX_RUNS=2
 [[ "$RUN_TIMEOUT" =~ ^[0-9]+$ ]] || RUN_TIMEOUT=1800
 (( MAX_RUNS >= 1 )) || MAX_RUNS=1
 
@@ -150,8 +154,11 @@ CONSULT_COUNT="$CONSULT_DIR/.total"
 # only the first is ever worked: the extra claimable rows are re-offered to
 # every worker and each of those runs can only answer NO-WORK (答完即丢 空转).
 # Keep at most this many lines of one answer as claimable insights.
-CONSULT_LINES="${DSH_CONSULT_LINES:-2}"
-[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=2
+# Default 1: a run works only its first key (the header line), so line 2 was
+# published as a claimable row nobody ever worked -- it stayed pending until
+# expiry and was re-offered to other workers (答完即丢 空转).
+CONSULT_LINES="${DSH_CONSULT_LINES:-1}"
+[[ "$CONSULT_LINES" =~ ^[0-9]+$ ]] && (( CONSULT_LINES >= 1 )) || CONSULT_LINES=1
 declare -A CONSULT_TRY=()
 CONSULT_PARKED=0
 CONSULT_PARK_UNTIL=0
@@ -184,7 +191,12 @@ consult_step() {
   now=$(date +%s)
   [[ -r "$CONSULT_TS" ]] && last=$(cat "$CONSULT_TS" 2>/dev/null || echo 0)
   [[ "$last" =~ ^[0-9]+$ ]] || last=0
-  if (( now - last < CONSULT_MIN_INTERVAL_SEC )); then
+  # While the hammer is paused the consult is the ONLY producer of work, and
+  # the rate limit plus the 600s dispatch hold left every worker idle (105
+  # "no claimable work" rounds in the logs).  The global consult cap
+  # (DSH_CONSULT_MAX_TOTAL) still bounds total spend, so skip only the
+  # per-worker interval then; a running hammer already feeds the queue.
+  if ! whale_rpm_paused && (( now - last < CONSULT_MIN_INTERVAL_SEC )); then
     echo "$(date -Is) worker $wid consult skipped (last $(( now - last ))s ago < ${CONSULT_MIN_INTERVAL_SEC}s)" >>"$LOG"
     return 0
   fi
@@ -477,7 +489,9 @@ while (( runs < MAX_RUNS )); do
   fi
   # An empty section (or one without a "## " work block) == nothing to do.
   if [[ ! -s "$MY_SECTION" ]] || ! grep -q '^## ' "$MY_SECTION"; then
-    echo "$(date -Is) worker $WID no claimable insight; idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
+    # Honest label: "insight" implied the RPM pipeline was starved even when
+    # the taskboard queue or the global consult cap was the real reason.
+    echo "$(date -Is) worker $WID no claimable work (insights/taskboard/consult); idle ${SLEEP_SEC}s (no request spent)" >>"$LOG"
     sleep "$SLEEP_SEC"
     continue
   fi
