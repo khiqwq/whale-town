@@ -135,8 +135,13 @@ while true; do
   } >>"$LOG" 2>&1 || true
   run_rc="$(head -n1 "$rc_file" 2>/dev/null || true)"
   [[ "$run_rc" =~ ^[0-9]+$ ]] || run_rc=1
+  # timeout(1) exits 124 when it killed dsh at RUN_TIMEOUT; record it explicitly
+  # so a hung run is distinguishable from a dsh crash in the log.
+  if (( run_rc == 124 )); then
+    echo "$(date -Is) worker=$WID dsh timed out after ${RUN_TIMEOUT}s; rejecting claim" >>"$LOG"
+  fi
   # Settle the claim: a clean run commits it (one-shot, never re-fed); a failed
-  # run rejects it so the same row is not offered to every worker in a loop.
+  # or timed-out run rejects it so the same row is not offered to every worker in a loop.
   if (( run_rc == 0 )); then
     timeout 30 python3 "$ROOT/scripts/continuous/rpm-consumer.py" --commit \
       --wid "$WID" --keys "$claim_keys" >>"$LOG" 2>&1 || true
