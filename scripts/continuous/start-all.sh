@@ -34,6 +34,10 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# A stack started from inside a dsh session inherits DSH_SESSION_ID / DSH_PROFILE
+# / DSH_WEB_URL.  Workers must not look like nested dsh sessions (the loop's
+# nested guard would refuse to run) and must not inherit the web profile.
+unset DSH_SESSION_ID DSH_PROFILE DSH_WEB_URL 2>/dev/null || true
 # Explicit, audited pause override: .runtime/env is a protected file, so the
 # operator cannot simply edit RPM_PAUSED there.  RPM_PAUSED_OVERRIDE=0|1 is an
 # environment-only escape hatch (never persisted): 0 removes the sentinel and
@@ -105,10 +109,13 @@ write_deploy_fingerprint || true
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
-if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
+if [[ -e "$RUNTIME/RPM_RESUME" ]]; then
+  export RPM_PAUSED=0
+  rm -f "$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+elif [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
-  printf 'paused_at=%s reason=start-all:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+  printf 'paused_at=%s reason=%s:RPM_PAUSED=%s\n' "$(date -Is)" "start-all" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
 fi
 
 if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then

@@ -67,6 +67,15 @@ if [[ "$(basename "$LOG")" != *"${WID}"* ]]; then
   # Never log into another worker's file (supervisor/status read per-WID logs).
   LOG="$RUNTIME/logs/dsh-worker-${WID}.log"
 fi
+# Nested-session guard: a dsh agent that runs this script from its bash tool
+# would start a second paid loop for the same WID (it has no inherited lock fd,
+# so flock cannot catch it).  Refuse when started inside a dsh session; the
+# supervisor starts workers from a plain shell, so it is unaffected.
+if [[ -n "${DSH_SESSION_ID:-}" && "${DSH_ALLOW_NESTED_LOOP:-0}" != "1" ]]; then
+  echo "$(date -Is) refusing to start worker $WID inside dsh session ${DSH_SESSION_ID} (set DSH_ALLOW_NESTED_LOOP=1 to override)" >>"$LOG"
+  exit 0
+fi
+
 WT="$RUNTIME/worktrees/w${WID}"
 mkdir -p "$(dirname "$LOG")" "$RUNTIME/worktrees" "$RUNTIME/workers" "$RUNTIME/rpm"
 
@@ -168,6 +177,21 @@ if [[ "$MODE" == "edit" ]]; then
       git -C "$ROOT" worktree add -f -b "$WT_BRANCH" "$WT" "$BASE" >>"$LOG" 2>&1 || true
     fi
     echo "$(date -Is) worker $WID worktree=$WT branch=$WT_BRANCH base=$BASE" >>"$LOG"
+  fi
+  # The add above is `|| true`: a failed add used to fall through to
+  # WORKDIR="$ROOT" and the edit landed in the shared main tree.  Assert the
+  # worktree is registered and really on our branch before trusting it.
+  wt_real=$(cd "$WT" 2>/dev/null && pwd -P || true)
+  wt_ok=0
+  while IFS= read -r wt_line; do
+    wt_path="${wt_line#worktree }"
+    [[ -n "$wt_path" && "$wt_path" == "$wt_line" ]] || continue
+    [[ "$(cd "$wt_path" 2>/dev/null && pwd -P || true)" == "$wt_real" ]] && wt_ok=1
+  done < <(git -C "$ROOT" worktree list --porcelain 2>/dev/null || true)
+  cur=$(git -C "$WT" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  if [[ "$wt_ok" != 1 || "$cur" != "$WT_BRANCH" ]]; then
+    echo "$(date -Is) ERROR worker $WID worktree=$WT not registered on branch=$WT_BRANCH (registered=$wt_ok cur=${cur:-none}); refusing to edit shared tree" >>"$LOG"
+    exit 1
   fi
   WORKDIR="$WT"; [[ -d "$WORKDIR" ]] || WORKDIR="$ROOT"
 else

@@ -21,6 +21,10 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+# A stack started from inside a dsh session inherits DSH_SESSION_ID / DSH_PROFILE
+# / DSH_WEB_URL.  Workers must not look like nested dsh sessions (the loop's
+# nested guard would refuse to run) and must not inherit the web profile.
+unset DSH_SESSION_ID DSH_PROFILE DSH_WEB_URL 2>/dev/null || true
 # Explicit, audited pause override: .runtime/env is a protected file, so the
 # operator cannot simply edit RPM_PAUSED there.  RPM_PAUSED_OVERRIDE=0|1 is an
 # environment-only escape hatch (never persisted): 0 removes the sentinel and
@@ -65,10 +69,13 @@ export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
-if [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
+if [[ -e "$RUNTIME/RPM_RESUME" ]]; then
+  export RPM_PAUSED=0
+  rm -f "$RUNTIME/RPM_PAUSED" 2>/dev/null || true
+elif [[ -e "$RUNTIME/RPM_PAUSED" ]]; then
   export RPM_PAUSED=1
 elif [[ "${RPM_PAUSED:-}" == "1" || "${RPM_PAUSED:-}" == "true" ]]; then
-  printf 'paused_at=%s reason=supervisor:RPM_PAUSED=%s\n' "$(date -Is)" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
+  printf 'paused_at=%s reason=%s:RPM_PAUSED=%s\n' "$(date -Is)" "supervisor" "$RPM_PAUSED" >"$RUNTIME/RPM_PAUSED"
 fi
 SELF_PID="$$"
 STRAY_REAP="${DSH_STRAY_REAP:-1}"
@@ -863,12 +870,13 @@ while true; do
     fi
     logf "[supervisor] deployed runtime changed ($old_fp -> ${new_fp:-unknown}); restarting supervisor"
     stop_dsh_worker_loops || true
-    # Exec in place: same pid, same flock fd (8) and the NEW supervisor.sh.
-    # Exiting here would leave nothing to respawn us when the deploy was not
-    # done through start-all.  The lock fd must be marked close-on-exec
-    # (CLOEXEC), otherwise the new process *inherits* fd 8 and its own
-    # `flock -n` sees the lock as taken -- and exits.
+    # Re-exec the NEW supervisor.sh in place.  Closing fd 8 first is required:
+    # the child would otherwise inherit the lock description, its own
+    # `flock -n 8` would succeed as "same description" and two supervisors
+    # would run.  (The old code closed fd 8 but kept running the OLD script --
+    # it lost the lock and the new deploy never took effect.)
     exec 8>&-
+    exec bash "$0" "$@"
   fi
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then
     python3 "$(script_path write-status.py)" >/dev/null || true
