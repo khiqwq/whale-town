@@ -744,8 +744,17 @@ def cmd_commit(wid: str, keys: list[str]) -> int:
     return 0
 
 
-def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
-    """Publish CodeFlow answers a worker persisted as claimable insights."""
+def cmd_add_entries(
+    wid: str, texts_path: str, tag: str, print_keys: bool = False
+) -> int:
+    """Publish CodeFlow answers a worker persisted as claimable insights.
+
+    With ``print_keys`` the sha1 keys of the rows actually added are written to
+    stdout, one per line (``log()`` goes to stderr).  A caller that publishes N
+    answers and then works only the first needs the keys to commit *that* one:
+    without them the loop committed nothing, so the worked row was re-offered
+    to every worker (答完即丢 空转).
+    """
     try:
         with open(texts_path, encoding="utf-8", errors="replace") as fh:
             raw_lines = fh.read().splitlines()
@@ -780,10 +789,12 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
             if isinstance(e, dict)
         }
         fresh: list[dict[str, Any]] = []
+        fresh_keys: list[str] = []
         for text in texts:
             key = insight_key(text)
             if key in entries or key in existing:
                 continue
+            fresh_keys.append(key)
             fresh.append(
                 {
                     "tag": re.sub(r"[^A-Za-z0-9_.-]", "", tag or "code")[:TAG_CAP]
@@ -834,6 +845,9 @@ def cmd_add_entries(wid: str, texts_path: str, tag: str) -> int:
             raise
         added = len(fresh)
     log(f"add-entries wid={wid} added={added}")
+    if print_keys and added:
+        sys.stdout.write("\n".join(fresh_keys) + "\n")
+        sys.stdout.flush()
     return 0
 
 
@@ -888,6 +902,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--tag", default="code", help="tag for --add-entries rows")
     ap.add_argument("--texts-file", help="one answer per line for --add-entries")
+    ap.add_argument(
+        "--print-keys",
+        action="store_true",
+        help="--add-entries: print the sha1 keys of the rows added (one per line)",
+    )
     args = ap.parse_args(argv)
 
     if args.status:
@@ -897,7 +916,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.add_entries:
         if not args.texts_file:
             ap.error("--add-entries requires --texts-file")
-        return cmd_add_entries(wid or "runner", args.texts_file, args.tag)
+        return cmd_add_entries(
+            wid or "runner", args.texts_file, args.tag, args.print_keys
+        )
     if args.commit or args.mark:
         if not wid:
             ap.error("--commit requires --wid")

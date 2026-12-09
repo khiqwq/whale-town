@@ -723,8 +723,8 @@ mod tests {
         assert!(!reasoning_consumed(&msg));
     }
 
-    #[test]
-    fn client_defaults_and_overrides() {
+    #[tokio::test]
+    async fn client_defaults_and_overrides() {
         let cfg = json!({"api_key": "k", "base_url": "http://x/", "model": "m"});
         let c = LlmClient::from_config(&cfg);
         assert_eq!(c.user_agent, DEFAULT_USER_AGENT);
@@ -733,7 +733,10 @@ mod tests {
         assert!(c.assistant_prefill.is_none());
 
         // api_key 为空时回退到 api_key_env 指定的环境变量（使用本次进程独有的变量名避免干扰）。
+        // 与 env_override_of_user_agent_wins 共用 ENV_LOCK：并发测试里进程环境是共享状态，
+        // 不加锁时另一测试的 set_var/remove_var 会让本测试偶发失败。
         let env_name = format!("MINGYUE_TEST_LLM_KEY_{}", std::process::id());
+        let _guard = ENV_LOCK.lock().await;
         std::env::set_var(&env_name, "sk-from-env");
         let c2 = LlmClient::from_config(&json!({
             "api_key_env": env_name,
@@ -744,6 +747,7 @@ mod tests {
             "max_tokens": 4000,
         }));
         std::env::remove_var(&env_name);
+        drop(_guard);
         assert!(c2.is_configured(), "api_key_env 必须被识别");
         assert_eq!(c2.user_agent, "custom/1.0");
         assert_eq!(c2.assistant_prefill.as_deref(), Some("结论："));
