@@ -5,7 +5,11 @@
 
 use futures::future::join_all;
 use mingyue_core::{
+<<<<<<< HEAD
     AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, ToolScope, WorldCache,
+=======
+    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, Resident, ToolScope,
+>>>>>>> wha1/we1
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -738,6 +742,133 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
         quote_42["ring_formula_quote"]["required_coins"],
         json!(6500)
     );
+
+    // 10. With no awake resident anywhere (all sleeping), a live probe is impossible: the
+    //     cached `our_listings` snapshot must be preserved instead of being wiped to `[]`.
+    {
+        let cached = json!([
+            { "id": "lst_cached_01", "seller_id": "res_abcdef", "grid": "A:6,4:1,1" }
+        ]);
+        {
+            let mut rg = app.ctx.roster.write();
+            for r in rg.res.values_mut() {
+                r.status = "sleeping".to_string();
+            }
+        }
+        app.ctx.world.market.write().insert(
+            "6,4".to_string(),
+            json!({ "our_listings": cached.clone() }),
+        );
+        let fallback = app.ctx.fetch_our_listings_in_block("6,4").await;
+        assert_eq!(
+            json!(fallback),
+            cached,
+            "cached our_listings must survive when no awake probe token exists"
+        );
+
+        // The user-visible `get_market(our_only=true)` fast path must preserve the same snapshot.
+        let market = app
+            .tools
+            .call(
+                &app.ctx,
+                "shop",
+                "get_market",
+                json!({ "block": "6,4", "our_only": true }),
+                "test",
+            )
+            .await;
+        assert_eq!(
+            market["our_listings"], cached,
+            "get_market(our_only) must not wipe cached listings while everyone sleeps: {market}"
+        );
+    }
+
+    // 11. An awake probe token exists in `9,9`, but no roster/tracked/cached seller maps there:
+    //     keep the cached snapshot instead of destructively wiping it.
+    {
+        let cached = json!([
+            { "id": "lst_cached_02", "seller_id": "res_not_in_roster", "grid": "A:9,9:1,1" }
+        ]);
+        {
+            let mut rg = app.ctx.roster.write();
+            for r in rg.res.values_mut() {
+                r.status = "sleeping".to_string();
+                r.items.clear();
+            }
+            let r = rg.res.get_mut(&target_slug).unwrap();
+            r.status = "awake".to_string();
+            r.block = Some("9,9".to_string());
+            r.lane = "farm".to_string();
+        }
+        app.ctx.world.active_sellers_by_block.write().clear();
+        app.ctx.world.market.write().insert(
+            "9,9".to_string(),
+            json!({ "our_listings": cached.clone() }),
+        );
+        let fallback = app.ctx.fetch_our_listings_in_block("9,9").await;
+        assert_eq!(
+            json!(fallback),
+            cached,
+            "cached our_listings must survive when no candidate seller maps to the block"
+        );
+    }
+
+    // 12. Conversely, once a live seller probe succeeds with `200 OK` empty, stale cached
+    //     listings for that seller must be cleared (do not turn the fail-safe into a ghost cache).
+    {
+        let target_rid = {
+            let rg = app.ctx.roster.read();
+            rg.res
+                .get(&target_slug)
+                .and_then(|r| r.rid.clone())
+                .expect("target resident has a rid")
+        };
+        let stale = json!([
+            { "id": "lst_cached_03", "seller_id": target_rid, "grid": "A:9,9:1,1" }
+        ]);
+        app.ctx.world.market.write().insert(
+            "9,9".to_string(),
+            json!({ "our_listings": stale, "updated_at": 1.0 }),
+        );
+        app.ctx
+            .world
+            .active_sellers_by_block
+            .write()
+            .insert("9,9".to_string(), [target_slug.clone()].into_iter().collect());
+        let live = app.ctx.fetch_our_listings_in_block("9,9").await;
+        assert!(
+            live.is_empty(),
+            "a successful empty seller probe must clear stale cache, got: {live:?}"
+        );
+    }
+
+    // 13. `awake_blocks()` remembers only the first awake slug per block. If that slug has no
+    //     credential (partially imported roster / stale roster entry), block scanning must fall
+    //     through to another awake teammate in the same block instead of giving up on the block.
+    {
+        {
+            let mut rg = app.ctx.roster.write();
+            for r in rg.res.values_mut() {
+                r.status = "sleeping".to_string();
+            }
+            let mut ghost = Resident::new("aaaa_ghost", "intel");
+            ghost.status = "awake".to_string();
+            ghost.block = Some("3,3".to_string());
+            rg.res.insert(ghost.slug.clone(), ghost);
+            let shop = rg.res.get_mut("mshop").expect("demo roster has mshop");
+            shop.status = "awake".to_string();
+            shop.block = Some("3,3".to_string());
+        }
+        assert_eq!(
+            app.ctx.awake_blocks().get("3,3").map(String::as_str),
+            Some("aaaa_ghost"),
+            "test premise: the credential-less ghost must be the block's first awake slug"
+        );
+        assert!(
+            app.ctx.scan_block("3,3").await,
+            "scan_block must skip the credential-less awake probe and use mshop's credential"
+        );
+    }
 
     app.shutdown();
 }

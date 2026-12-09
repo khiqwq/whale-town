@@ -71,6 +71,7 @@ run_priv() {
 
 TS_JSON=""
 status_json() {
+<<<<<<< HEAD
   local out rc timed_out=0
   out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
   (( rc == 124 )) && timed_out=1
@@ -82,6 +83,14 @@ status_json() {
     if (( timed_out )); then
       log "tailscale status timed out"
     fi
+=======
+  local out rc
+  out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+    out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
+  fi
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+>>>>>>> wha1/we1
     return 1
   fi
   TS_JSON="$out"

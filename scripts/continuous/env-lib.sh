@@ -31,6 +31,13 @@ PATH_EXTRA=
 DSH_ANALYZE_WORKERS=6
 DSH_EDIT_WORKERS=2
 DSH_WORKER_SLEEP_SEC=60
+<<<<<<< HEAD
+=======
+# we1: longer poll while the hammer is paused (nothing new is published).
+DSH_PAUSED_IDLE_SEC=120
+# we1: supervisor wait-for-work gate (0 = start every worker loop, as before).
+DSH_GATE=1
+>>>>>>> wha1/we1
 DSH_WORKER_MAX_RUNS=3
 DSH_RUN_TIMEOUT_SEC=1800
 DSH_STRAY_REAP=1

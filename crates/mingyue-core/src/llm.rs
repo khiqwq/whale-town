@@ -25,9 +25,19 @@ pub struct LlmUsage {
     pub calls: u64,
     pub cache_hit: u64,
     pub cache_miss: u64,
+<<<<<<< HEAD
     /// `usage.completion_tokens_details.reasoning_tokens`（隐藏思维链消耗，`completion_tokens` 的子集）。
     #[serde(default)]
     pub reasoning_tokens: u64,
+=======
+    /// Hidden reasoning tokens reported in `usage.completion_tokens_details.reasoning_tokens`.
+    /// These are the tokens that make a turn "empty but expensive" when effort is on.
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// Number of responses whose `finish_reason == "length"` (truncated / budget exhausted).
+    #[serde(default)]
+    pub length_finish: u64,
+>>>>>>> wha1/we1
 }
 
 impl LlmUsage {
@@ -38,6 +48,10 @@ impl LlmUsage {
         self.cache_hit += other.cache_hit;
         self.cache_miss += other.cache_miss;
         self.reasoning_tokens += other.reasoning_tokens;
+<<<<<<< HEAD
+=======
+        self.length_finish += other.length_finish;
+>>>>>>> wha1/we1
     }
 
     pub fn to_json(&self) -> Value {
@@ -48,10 +62,15 @@ impl LlmUsage {
             "cache_hit": self.cache_hit,
             "cache_miss": self.cache_miss,
             "reasoning_tokens": self.reasoning_tokens,
+<<<<<<< HEAD
+=======
+            "length_finish": self.length_finish,
+>>>>>>> wha1/we1
         })
     }
 }
 
+<<<<<<< HEAD
 /// Preferred reasoning setting for latency/token-sensitive calls: no hidden reasoning
 /// tokens, so the model can finish with `finish_reason=stop` inside the token budget.
 pub const EFFORT_NONE: &str = "none";
@@ -180,6 +199,86 @@ pub fn retry_backoff(attempt: usize, retry_after: Option<f64>) -> Duration {
     Duration::from_secs(1u64 << attempt.min(3))
 }
 
+=======
+/// Default `reasoning_effort` on the wire.
+///
+/// The CodeFlow `deepseek-ai/DeepSeek-V4.1-Flash` route spends the *entire* `max_tokens`
+/// on hidden reasoning when effort is omitted or anything other than `"none"`, then returns
+/// `finish_reason == "length"` with empty content — i.e. a full-priced empty answer.
+/// Always send `"none"` unless the operator explicitly configures something else.
+pub const DEFAULT_REASONING_EFFORT: &str = "none";
+
+/// Whether a parsed response is an "empty but truncated" completion: no visible content,
+/// no tool calls, and `finish_reason == "length"`.
+fn is_empty_length_completion(msg: &Map<String, Value>) -> bool {
+    let content_empty = msg
+        .get("content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .is_empty();
+    let no_tools = msg
+        .get("tool_calls")
+        .and_then(Value::as_array)
+        .map(|a| a.is_empty())
+        .unwrap_or(true);
+    let length = msg
+        .get("_finish")
+        .and_then(Value::as_str)
+        .map(|f| f.eq_ignore_ascii_case("length"))
+        .unwrap_or(false);
+    content_empty && no_tools && length
+}
+
+fn usage_from_response(out: &Value) -> LlmUsage {
+    let u = out.get("usage").and_then(Value::as_object);
+    let pt = u
+        .and_then(|o| o.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let ct = u
+        .and_then(|o| o.get("completion_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hit = u
+        .and_then(|o| o.get("prompt_cache_hit_tokens"))
+        .or_else(|| {
+            u.and_then(|o| o.get("prompt_tokens_details"))
+                .and_then(Value::as_object)
+                .and_then(|d| d.get("cached_tokens"))
+        })
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let miss = u
+        .and_then(|o| o.get("prompt_cache_miss_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| pt.saturating_sub(hit));
+    let reasoning = u
+        .and_then(|o| o.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .and_then(|d| d.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let length_finish = out
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("finish_reason"))
+        .and_then(Value::as_str)
+        .map(|f| u64::from(f.eq_ignore_ascii_case("length")))
+        .unwrap_or(0);
+    LlmUsage {
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        calls: 1,
+        cache_hit: hit,
+        cache_miss: miss,
+        reasoning_tokens: reasoning,
+        length_finish,
+    }
+}
+
+>>>>>>> wha1/we1
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
@@ -319,6 +418,7 @@ impl LlmClient {
             return Err(LlmError("LLM 未配置 api_key 或 base_url".to_string()));
         }
 
+<<<<<<< HEAD
         let mut body = json!({
             "model": self.model,
             "messages": apply_prefill(messages, self.assistant_prefill.as_deref()),
@@ -340,6 +440,14 @@ impl LlmClient {
         let url = format!("{}/chat/completions", self.base_url);
         let mut attempt = 0usize;
         let mut escalated = false;
+=======
+        let mut body = self.request_body(messages, tools, tool_choice, effort_override);
+
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut attempt = 0usize;
+        // At most one "empty + length" escalation per `chat()` call.
+        let mut length_retried = false;
+>>>>>>> wha1/we1
 
         loop {
             let mut req = self

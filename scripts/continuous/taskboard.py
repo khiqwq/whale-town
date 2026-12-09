@@ -8,6 +8,7 @@ each unique answer as a concrete task candidate and maintains
 
     {"ts":..., "pending":[{"id","tag","title","status","ts"}...], "done":{id:ts}}
 
+<<<<<<< HEAD
 * items consumed by a worker (``rpm-consumer.py --commit``, i.e. present in
   .runtime/rpm/consumed.json with a ``ts_consumed``) are moved from ``pending``
   to ``done``, so the queue is worked off instead of living until the TTL;
@@ -15,6 +16,9 @@ each unique answer as a concrete task candidate and maintains
 * drop synthetic slogans (tag ``lane`` / "1. x 2. y" enumerations without a
   file/function reference) — a worker can only answer "不成立", so queueing
   them is 空转; ``RPM_SKIP_SYNTHETIC=0`` restores the old behaviour;
+=======
+* dedupe by content key (same answer never queued twice);
+>>>>>>> wha1/we1
 * bounded (RPM_TASKBOARD_MAX, default 24) and TTL (RPM_TASKBOARD_TTL_SEC, 7d);
 * dsh-worker-loop.sh injects the newest pending titles into every task, so the
   queue is actually worked off instead of being an artifact nobody reads.
@@ -23,6 +27,10 @@ Usage: taskboard.py --once [--json]   (no network, safe to run anytime)
 """
 from __future__ import annotations
 
+<<<<<<< HEAD
+=======
+import fcntl
+>>>>>>> wha1/we1
 import hashlib
 import json
 import os
@@ -40,6 +48,7 @@ ADVISORIES = os.environ.get(
     "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
 )
 BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.json"))
+<<<<<<< HEAD
 CONSUMED = os.environ.get(
     "RPM_CONSUMED_PATH", os.path.join(RUNTIME, "rpm", "consumed.json")
 )
@@ -49,6 +58,11 @@ MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
 # Pending titles are re-injected into every dsh prompt; keep them short enough
 # that MAX_ITEMS of them cannot dominate the task text.
 TITLE_MAX = max(40, int(os.environ.get("RPM_TASKBOARD_TITLE_MAX", "200")))
+=======
+MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
+TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
+MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
+>>>>>>> wha1/we1
 
 # Answers that only restate the question or contain no actionable verb are not
 # tasks; they stay in responses.jsonl/insights but never reach the queue.
@@ -57,6 +71,7 @@ _STOPWORDS = re.compile(
 )
 
 
+<<<<<<< HEAD
 SKIP_SYNTHETIC = str(os.environ.get("RPM_SKIP_SYNTHETIC", "1")).strip().lower() not in (
     "0",
     "false",
@@ -81,10 +96,13 @@ def is_synthetic_slogan(tag: str, text: str) -> bool:
     return False
 
 
+=======
+>>>>>>> wha1/we1
 def content_key(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
 
 
+<<<<<<< HEAD
 def _warn(msg: str) -> None:
     print(f"taskboard: WARN {msg}", file=sys.stderr)
 
@@ -131,6 +149,39 @@ def read_board() -> tuple[dict, bool]:
         _warn(f"board {BOARD}: dropping {len(bad)} pending row(s) without a string id")
     data["pending"] = [row for row in pending if _is_board_row(row)]
     return data, True
+=======
+class BoardLock:
+    """Exclusive flock shared with rpm-consumer.py (done-marking)."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.fh = None
+
+    def __enter__(self) -> "BoardLock":
+        os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+        self.fh = open(self.path, "a+")
+        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if self.fh is not None:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                self.fh.close()
+                self.fh = None
+
+
+def read_board() -> dict:
+    try:
+        with open(BOARD, encoding="utf-8") as handle:
+            data = json.load(handle)
+        if isinstance(data, dict):
+            return data
+    except Exception:
+        pass
+    return {"pending": [], "done": {}}
+>>>>>>> wha1/we1
 
 
 def write_board(board: dict) -> None:
@@ -151,6 +202,7 @@ def write_board(board: dict) -> None:
         raise
 
 
+<<<<<<< HEAD
 def load_consumed_keys() -> set[str]:
     """Keys a worker actually committed (``rpm-consumer.py --commit``).
 
@@ -183,6 +235,8 @@ def load_consumed_keys() -> set[str]:
     return keys
 
 
+=======
+>>>>>>> wha1/we1
 def _iter_jsonl(path: str):
     """Yield dict rows with string content; a missing file is not an error."""
     try:
@@ -199,6 +253,7 @@ def _iter_jsonl(path: str):
                     yield row
     except FileNotFoundError:
         return
+<<<<<<< HEAD
     except OSError as exc:
         # A missing file is normal; an unreadable one means answers are being
         # silently dropped, which main() would report as "+0 consumed".
@@ -207,15 +262,25 @@ def _iter_jsonl(path: str):
 
 
 def iter_responses(sources: dict | None = None):
+=======
+    except OSError:
+        return
+
+
+def iter_responses():
+>>>>>>> wha1/we1
     """Yield answers from the advisories queue, then the response log.
 
     advisories.jsonl is the hammer's intended work queue (one row per unique
     usable answer, written live).  responses.jsonl is the full log and is only
     a fallback for rows written before the queue existed or after a rotation.
     Both are deduped by content key in main(), so overlap is harmless.
+<<<<<<< HEAD
 
     When ``sources`` is given, it is filled with ``{path: rows_read}`` so main()
     can distinguish "no answers yet" from "answers are being read but dropped".
+=======
+>>>>>>> wha1/we1
     """
     seen_files = set()
     for path in (ADVISORIES, RESPONSES):
@@ -223,12 +288,16 @@ def iter_responses(sources: dict | None = None):
         if key in seen_files:
             continue
         seen_files.add(key)
+<<<<<<< HEAD
         n = 0
         for row in _iter_jsonl(path):
             n += 1
             yield row
         if sources is not None:
             sources[path] = n
+=======
+        yield from _iter_jsonl(path)
+>>>>>>> wha1/we1
 
 
 def main(argv: list[str]) -> int:
@@ -237,6 +306,7 @@ def main(argv: list[str]) -> int:
         print("usage: taskboard.py --once", file=sys.stderr)
         return 2
     now = int(time.time())
+<<<<<<< HEAD
     board, board_ok = read_board()
     if not board_ok:
         # A transient read error must not be "repaired" into an empty board:
@@ -270,17 +340,46 @@ def main(argv: list[str]) -> int:
             if space >= TITLE_MAX // 2:
                 cut = cut[:space]
             text = cut.rstrip(" ,;:.") + "…"
+=======
+    with BoardLock(os.path.join(os.path.dirname(os.path.abspath(BOARD)), "taskboard.lock")):
+        added, pending_len = _update(now)
+    if "--json" in argv:
+        print(json.dumps({"added": added, "pending": pending_len}, ensure_ascii=False))
+    else:
+        print(f"taskboard: +{added} pending={pending_len}")
+    return 0
+
+
+def _update(now: int) -> tuple[int, int]:
+    board = read_board()
+    pending = [row for row in board.get("pending", []) if isinstance(row, dict)]
+    done = board.get("done") if isinstance(board.get("done"), dict) else {}
+    known = {row.get("id") for row in pending} | set(done)
+    added = 0
+    for row in iter_responses():
+        text = " ".join(row["content"].split()).strip()
+        if len(text) < MIN_LEN or _STOPWORDS.match(text):
+            continue
+        item_id = content_key(text)
+        if item_id in known:
+            continue  # pending, done, or already settled by a worker verdict
+>>>>>>> wha1/we1
         pending.append(
             {
                 "id": item_id,
                 "tag": str(row.get("tag") or row.get("prompt_id") or "rpm")[:24],
+<<<<<<< HEAD
                 "title": text,
+=======
+                "title": text[:200],
+>>>>>>> wha1/we1
                 "status": "pending",
                 "ts": int(row.get("ts") or now),
             }
         )
         known.add(item_id)
         added += 1
+<<<<<<< HEAD
     # Evict stale synthetic rows: the filter above only applies to *new*
     # answers, so a slogan queued before RPM_SKIP_SYNTHETIC existed
     # ("[lane] 紧急补货下单") stayed pending forever and dsh-worker-loop.sh
@@ -360,6 +459,15 @@ def main(argv: list[str]) -> int:
             f"overflow={overflow} completed={completed}"
         )
     return 0
+=======
+    # TTL + bound: keep the newest.
+    pending = [row for row in pending if now - int(row.get("ts") or now) <= TTL_SEC]
+    pending.sort(key=lambda row: -int(row.get("ts") or 0))
+    pending = pending[:MAX_ITEMS]
+    board = {"ts": now, "pending": pending, "done": done}
+    write_board(board)
+    return added, len(pending)
+>>>>>>> wha1/we1
 
 
 if __name__ == "__main__":

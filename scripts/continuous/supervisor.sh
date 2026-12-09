@@ -21,10 +21,13 @@ else
 fi
 whale_load_env "$ROOT"
 export DSH_PERMISSION_MODE="${DSH_PERMISSION_MODE:-danger-full-access}"
+<<<<<<< HEAD
 # A bare `export DSH_RETRY_ON_ERROR` (unset upstream) yields an EMPTY value that
 # every worker inherits; dsh-worker-loop.sh tests it with `!= 0`, so empty used
 # to mean "never retry a transient model error".  Pin the documented default.
 export DSH_RETRY_ON_ERROR="${DSH_RETRY_ON_ERROR:-1}"
+=======
+>>>>>>> wha1/we1
 
 mkdir -p "$RUNTIME/logs" "$RUNTIME/workers" "$RUNTIME/worktrees"
 
@@ -54,11 +57,14 @@ export RPM_INSIGHTS_PATH="${RPM_INSIGHTS_PATH:-$RUNTIME/rpm-insights.json}"
 export RPM_ADVISORY_DIR="${RPM_ADVISORY_DIR:-$RUNTIME/rpm}"
 export RPM_PLAYBOOK_PATH="${RPM_PLAYBOOK_PATH:-$ROOT/state/mingyue/playbook.md}"
 export RPM_FOCUS_PATH="${RPM_FOCUS_PATH:-$RUNTIME/dsh-focus.md}"
+<<<<<<< HEAD
 # Global bound on worker CodeFlow consults (one request per consult).  A dsh
 # worker can spawn subagents and every respawned loop consults again, so
 # without a fleet-wide ceiling "unlimited subagents" means unbounded CodeFlow
 # spend.  Workers skip consults at the cap; 0 disables the cap.
 export DSH_CONSULT_MAX_TOTAL="${DSH_CONSULT_MAX_TOTAL:-5000}"
+=======
+>>>>>>> wha1/we1
 # RPM_PAUSED mirror: the hammer polls the sentinel file every 5s, but a pause
 # exported only through .runtime/env (e.g. `RPM_PAUSED=1 ./start-all.sh`) must
 # also create the file so it survives this shell and is visible in status.
@@ -276,6 +282,7 @@ start_bg() {
 
   rm -f "$pidfile" 2>/dev/null || true
 
+<<<<<<< HEAD
   # dsh worker slots: a quick exit is a crash on the current script revision,
   # not a transient.  Park the slot after DSH_REV_MAX_FAIL such exits instead
   # of respawning it forever (see rev_fail_count).
@@ -292,6 +299,8 @@ start_bg() {
     fi
   fi
 
+=======
+>>>>>>> wha1/we1
   if (( next_start > 0 )); then
     if (( now < next_start )); then return 0; fi
     # Pending backoff elapsed; start with the accumulated failure count.
@@ -304,7 +313,10 @@ start_bg() {
     delay=$(backoff_delay "$failures" 30)
     next_start=$(( now + delay ))
     state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
+<<<<<<< HEAD
     if [[ -n "$rev" ]]; then rev_fail_bump "$name" "$rev"; fi
+=======
+>>>>>>> wha1/we1
     logf "[supervisor] $name quick exit; backoff ${delay}s (failures=$failures)"
     return 0
   fi
@@ -496,6 +508,57 @@ dsh_credential_ok() {
     return 0
   fi
   return 1
+<<<<<<< HEAD
+=======
+}
+
+# ---------------------------------------------------------------------------
+# Wait-for-work gate (we1)
+# ---------------------------------------------------------------------------
+# A dsh run costs one model turn and ~20k prompt tokens.  Spawning it when the
+# insight queue is empty only produces "答完即丢" spin (and 空转 when the model
+# answers something that was already settled).  Before starting any worker the
+# supervisor asks rpm-consumer.py --peek whether *this* worker could claim work
+# right now, and skips the start otherwise.  A worker whose pid exists is busy
+# or sleeping on its own, so it is never gated.
+DSH_GATE_LOGGED=""
+worker_should_start() {
+  local wid="$1" pidfile="$RUNTIME/workers/$2.pid" consumer pid out rc
+  [[ "${DSH_GATE:-1}" == "1" ]] || return 0
+  consumer=$(script_path rpm-consumer.py)
+  [[ -f "$consumer" ]] || return 0
+  if [[ -f "$pidfile" ]]; then
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if pid_matches "$pid" "dsh-worker-loop.sh $wid"; then return 1; fi
+  fi
+  out=$(timeout 15 env WHALE_ROOT="$ROOT" DSH_ANALYZE_WORKERS="$N_ANALYZE" \
+    DSH_EDIT_WORKERS="$N_EDIT" python3 "$consumer" --peek --wid "$wid" --json 2>/dev/null) || rc=$?
+  rc=${rc:-0}
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
+    # Never let a broken peek stall the pipeline: fall back to starting.
+    return 0
+  fi
+  local claimable waiters
+  claimable=$(printf '%s' "$out" | grep -o '"claimable": *[0-9]*' | grep -o '[0-9]*$' | head -n 1)
+  # waiters is a JSON array; count its elements (1 for "[]" == 0).
+  waiters=$(printf '%s' "$out" | grep -o '"waiters": *\[[^]]*\]' | grep -o '"' | wc -l)
+  waiters=$(( waiters / 2 ))
+  claimable=${claimable:-0}
+  waiters=${waiters:-0}
+  if (( claimable > 0 && waiters > 0 )); then
+    # Another worker already holds a claim on the only claimable insight(s).
+    return 1
+  fi
+  if (( claimable > 0 )); then
+    DSH_GATE_LOGGED=""
+    return 0
+  fi
+  if [[ "$DSH_GATE_LOGGED" != "idle" ]]; then
+    logf "[supervisor] no claimable insight; dsh workers wait (no request spent)"
+    DSH_GATE_LOGGED="idle"
+  fi
+  return 1
+>>>>>>> wha1/we1
 }
 
 ensure_workers() {
@@ -524,15 +587,34 @@ ensure_workers() {
     return 0
   fi
   DSH_CRED_MISSING_LOGGED=0
+<<<<<<< HEAD
   while [[ $i -lt $N_ANALYZE ]]; do
     wid="a$i"
     start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
+=======
+  # we1: wait-for-work gate (DSH_GATE=1).  A dsh run costs a model turn, so a
+  # worker is only spawned when rpm-consumer.py --peek says it could claim
+  # work right now; a live worker is never gated.  DSH_GATE=0 restores main's
+  # "always start the loop" behaviour (the loop itself still idles when it
+  # finds nothing, so this only avoids a needless process start).
+  while [[ $i -lt $N_ANALYZE ]]; do
+    wid="a$i"
+    if worker_should_start "$wid" "dsh-analyze-$i"; then
+      start_bg "dsh-analyze-$i" "$dsh $wid" bash "$dsh" "$wid" analyze "$RUNTIME/logs/dsh-worker-$wid.log"
+    fi
+>>>>>>> wha1/we1
     i=$((i+1))
   done
   i=0
   while [[ $i -lt $N_EDIT ]]; do
     wid="e$i"
+<<<<<<< HEAD
     start_bg "dsh-edit-$i" "$dsh $wid" bash "$dsh" "$wid" edit "$RUNTIME/logs/dsh-worker-$wid.log"
+=======
+    if worker_should_start "$wid" "dsh-edit-$i"; then
+      start_bg "dsh-edit-$i" "$dsh $wid" bash "$dsh" "$wid" edit "$RUNTIME/logs/dsh-worker-$wid.log"
+    fi
+>>>>>>> wha1/we1
     i=$((i+1))
   done
   ensure_rpm_hammer
@@ -632,6 +714,7 @@ prune_pidfiles() {
   done
 }
 
+<<<<<<< HEAD
 # A worker that keeps dying on the same in-memory revision is a frozen defect
 # (observed: analyze-5 re-ran one bash syntax error every 30s backoff for an
 # hour, its log cycling once every few minutes).  Count quick exits per
@@ -662,6 +745,8 @@ dsh_rev() {
   printf '%s' "${rev:-0:0}"
 }
 
+=======
+>>>>>>> wha1/we1
 logf "supervisor start n_analyze=$N_ANALYZE n_edit=$N_EDIT hammer=$RPM_HAMMER_CONCURRENCY rpm_target=$RPM_TARGET telemetry=$DSH_TELEMETRY_MODE rpm_paused=$(whale_rpm_paused && echo 1 || echo 0) root=$ROOT"
 while true; do
   if [[ "$(TZ=Asia/Tokyo date +%Y%m%d)" -ge 20261214 ]]; then

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+<<<<<<< HEAD
 import json, os, re, sys, time, pathlib
 from datetime import datetime, timedelta, timezone
 
@@ -30,6 +31,16 @@ def load_json(path, default):
         return default
     return data if isinstance(data, dict) else default
 
+=======
+import json, os, re, time, pathlib
+from datetime import datetime, timedelta, timezone
+
+ROOT = pathlib.Path(os.environ.get('WHALE_ROOT') or '/workspace/whale-town')
+R = pathlib.Path(os.environ.get('RUNTIME') or (ROOT / '.runtime'))
+W = R / 'workers'
+JST = timezone(timedelta(hours=9))
+
+>>>>>>> wha1/we1
 
 def read_pid(p):
     try:
@@ -102,6 +113,7 @@ def as_count(value):
 
 def insights_unique():
     p = R / 'rpm-insights.json'
+<<<<<<< HEAD
     # Same contract as load_json(): absent = 0 (normal), corrupt = 0 + warning,
     # unreadable = fail loudly instead of reporting "0 unique insights".
     try:
@@ -112,6 +124,11 @@ def insights_unique():
         data = json.loads(text)
     except json.JSONDecodeError as exc:
         warn(f'{p.name} is not valid JSON ({exc}); reporting 0 insights')
+=======
+    try:
+        data = json.loads(p.read_text())
+    except Exception:
+>>>>>>> wha1/we1
         return 0
     items = data.get('top') if isinstance(data, dict) else data
     if not isinstance(items, list):
@@ -181,12 +198,27 @@ if W.exists():
             if pid_matches(pid, 'git-sync-loop.sh'):
                 gitp = pid
 
+<<<<<<< HEAD
 rpm_stats = load_json(R / 'rpm-stats.json', {})
 rpm = None
 rpm_usable = 0
 rpm_waste_share = 0.0
 
 try:
+=======
+rpm_stats = {}
+rpm = None
+rpm_usable = 0
+rpm_waste_share = 0.0
+try:
+    rpm_stats = json.loads((R / 'rpm-stats.json').read_text())
+    if not isinstance(rpm_stats, dict):
+        rpm_stats = {}
+except Exception:
+    rpm_stats = {}
+
+try:
+>>>>>>> wha1/we1
     rpm = rpm_stats.get('approx_rpm')
 except Exception:
     rpm = None
@@ -229,8 +261,30 @@ if err is not None and ok is not None and ok + err > 0:
     waste = max(waste, err / (ok + err))
 rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
 
+<<<<<<< HEAD
 advisories = first_num(rpm_stats, ('advisories_unique', 'advisories_written'))
 rpm_insights_unique = int(advisories) if advisories is not None else insights_unique()
+=======
+def advisories_on_disk():
+    """Count usable answers in the hammer's durable work queue."""
+    path = pathlib.Path(os.environ.get('RPM_ADVISORIES_PATH')
+                        or (ROOT / 'state' / 'rpm' / 'advisories.jsonl'))
+    try:
+        with path.open('rb') as fh:
+            return sum(1 for line in fh if line.strip())
+    except Exception:
+        return None
+
+
+advisories = first_num(rpm_stats, ('advisories', 'advisories_unique'))
+if not advisories:
+    # 'advisories_written' is in-memory (resets on restart), so only trust it
+    # above the on-disk count, which survives restarts.
+    written = first_num(rpm_stats, ('advisories_written',), 0)
+    on_disk = advisories_on_disk() or 0
+    advisories = max(written or 0, on_disk)
+rpm_insights_unique = int(advisories) if advisories else insights_unique()
+>>>>>>> wha1/we1
 
 target_rpm = first_num(rpm_stats, ('target_rpm',), 5000.0)
 
@@ -248,7 +302,11 @@ reasoning_tokens = first_num(rpm_stats, ('reasoning_tokens',), 0)
 
 def responses_rows():
     """Newest persisted CodeFlow answers (state/rpm/responses.jsonl)."""
+<<<<<<< HEAD
     path = pathlib.Path('/workspace/whale-town/state/rpm/responses.jsonl')
+=======
+    path = pathlib.Path(os.environ.get('RPM_RESPONSES_PATH') or (ROOT / 'state' / 'rpm' / 'responses.jsonl'))
+>>>>>>> wha1/we1
     try:
         size = path.stat().st_size
         with path.open('rb') as fh:
@@ -274,8 +332,16 @@ resp_rows, resp_bytes = responses_rows()
 section_dir = W / 'sections'
 section_files = len(list(section_dir.glob('*.md'))) if section_dir.exists() else 0
 task_files = list(W.glob('dsh-worker-*.task'))
+<<<<<<< HEAD
 board = load_json(R / 'taskboard.json', {})
 board_pending = len(board.get('pending') or [])
+=======
+try:
+    board = json.loads((R / 'taskboard.json').read_text())
+    board_pending = len(board.get('pending') or []) if isinstance(board, dict) else 0
+except Exception:
+    board_pending = 0
+>>>>>>> wha1/we1
 task_age = min(
     (file_age(p) for p in task_files if file_age(p) is not None), default=None)
 
@@ -284,10 +350,17 @@ day = int(now_dt.strftime('%Y%m%d'))
 phase = 'stopped_deadline' if day >= 20261214 else 'running'
 local = now_dt.isoformat(timespec='seconds')
 
+<<<<<<< HEAD
 cred_count = len(list(pathlib.Path('/workspace/whale-town/credentials').glob('*.json')))
 mode_cfg = 'live'
 try:
     mode_cfg = json.loads(pathlib.Path('/workspace/whale-town/mingyue.json').read_text()).get('mode', 'live')
+=======
+cred_count = len(list((ROOT / 'credentials').glob('*.json')))
+mode_cfg = 'live'
+try:
+    mode_cfg = json.loads((ROOT / 'mingyue.json').read_text()).get('mode', 'live')
+>>>>>>> wha1/we1
 except Exception:
     pass
 mode = f"{mode_cfg}+dsh+rpm"

@@ -44,9 +44,12 @@ def main() -> int:
             RPM_INSIGHTS_PATH=os.path.join(tmp, "insights.json"),  # absent
             RPM_CONSUMED_PATH=os.path.join(tmp, "rpm", "consumed.json"),
             DSH_ANALYZE_WORKERS="1",
+<<<<<<< HEAD
             # n_workers = analyze + edit; the slice stride must be 1 so a
             # single worker can reach both queued rows.
             DSH_EDIT_WORKERS="0",
+=======
+>>>>>>> wha1/we1
             RPM_INSIGHT_MAX="4",
         )
         hammer = _load_hammer()
@@ -78,6 +81,7 @@ def main() -> int:
         assert not again.splitlines()[0][len("KEYS:"):].strip(), (
             f"committed answer was re-fed immediately:\n{again}"
         )
+<<<<<<< HEAD
 
         # 5. Regression (空转): with RPM_INSIGHT_REUSE_SEC=0 the old reuse
         #    window let a *committed* advisory become claimable again, so a
@@ -106,6 +110,9 @@ def main() -> int:
         assert keys2 and "settle" in fresh, f"uncommitted advisory not claimable:\n{fresh}"
         assert keys not in keys2, fresh
     print("PASS hammer -> advisories -> consumer claim/commit (one-shot, no 空转 re-dispatch)")
+=======
+    print("PASS hammer -> advisories -> consumer claim/commit")
+>>>>>>> wha1/we1
     return 0
 
 

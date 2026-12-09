@@ -70,6 +70,7 @@ _raw_target = _env_float("RPM_TARGET", 5000.0)
 TARGET_RPM = max(
     1.0, min(_raw_target if _raw_target > 0 else 5000.0, MAX_TARGET_RPM)
 )
+<<<<<<< HEAD
 STATS_PATH = os.environ.get(
     "RPM_STATS_PATH", "/workspace/whale-town/.runtime/rpm-stats.json"
 )
@@ -86,12 +87,47 @@ FOCUS_PATH = os.environ.get(
 PAUSED_FILE = os.environ.get(
     "RPM_PAUSED_FILE", os.path.join(ROOT, ".runtime", "RPM_PAUSED")
 )
+=======
+ROOT = os.environ.get("WHALE_ROOT", "/workspace/whale-town")
+
+
+def _path_env(name: str, default: str) -> str:
+    """Env path override; an empty value means "use the default".
+
+    ``os.environ.get`` would return "" for an exported-but-empty variable and
+    silently disable the writer, so every path goes through this helper.
+    """
+    value = os.environ.get(name, "").strip()
+    return value or default
+
+
+# Stats and insights must follow ROOT like every other path below.  They used
+# to be hardcoded to /workspace/whale-town, so a run under another root (a
+# worktree, a relocated install, a test tmpdir) wrote them into the *wrong*
+# tree: the consumer read an empty insights file, claimed nothing, and every
+# worker idled while the hammer kept producing answers (答完即丢).
+STATS_PATH = _path_env(
+    "RPM_STATS_PATH", os.path.join(ROOT, ".runtime", "rpm-stats.json")
+)
+INSIGHTS_PATH = _path_env(
+    "RPM_INSIGHTS_PATH", os.path.join(ROOT, ".runtime", "rpm-insights.json")
+)
+RESPONSES_PATH = _path_env(
+    "RPM_RESPONSES_PATH", os.path.join(ROOT, "state", "rpm", "responses.jsonl")
+)
+FOCUS_PATH = _path_env("RPM_FOCUS_PATH", os.path.join(ROOT, ".runtime", "dsh-focus.md"))
+PAUSED_FILE = _path_env("RPM_PAUSED_FILE", os.path.join(ROOT, ".runtime", "RPM_PAUSED"))
+>>>>>>> wha1/we1
 PAUSED_POLL_SEC = 5.0
 # Reviewed work queue: one JSONL row per *unique* usable answer.  It is the
 # only consumer of RPM output -- taskboard.py picks rows up and rpm-consumer.py
 # hands them to exactly one dsh worker.  An answer that never lands here is
 # "答完即丢" by definition.
+<<<<<<< HEAD
 ADVISORIES_PATH = os.environ.get(
+=======
+ADVISORIES_PATH = _path_env(
+>>>>>>> wha1/we1
     "RPM_ADVISORIES_PATH", os.path.join(ROOT, "state", "rpm", "advisories.jsonl")
 )
 ADVISORIES_MAX_BYTES = max(
@@ -129,11 +165,14 @@ REASONING_EFFORT = os.environ.get("RPM_REASONING_EFFORT", "none").strip()
 # Bounded-run verification knobs.  0 means unlimited.
 MAX_REQUESTS = max(0, _env_int("RPM_MAX_REQUESTS", 0))
 DURATION_SEC = max(0.0, _env_float("RPM_DURATION_SEC", 0.0))
+<<<<<<< HEAD
 # How many times one prompt may be asked when the answer is unusable (empty
 # content / discarded finish / transport error) before the worker moves on.
 # 1 = the old behaviour (drop it); each extra try is a normal scheduled
 # request, so it is bounded by TARGET_RPM like any other.
 REASK_PER_PROMPT = max(1, _env_int("RPM_REASK_PER_PROMPT", 2))
+=======
+>>>>>>> wha1/we1
 
 REQUEST_TIMEOUT = max(1.0, _env_float("RPM_REQUEST_TIMEOUT_SEC", 90.0))
 MAX_ATTEMPTS = 4
@@ -259,12 +298,219 @@ PLAY_TEMPLATES = [
 PLAY_BASES = ["3,3", "4,2", "2,5", "5,4"]
 PLAY_CROPS = ["主粮", "辅料", "种子", "饲料"]
 
+<<<<<<< HEAD
 _builtin_pool: list[dict] | None = None
 
 
 def build_builtin_pool() -> list[dict]:
     """Static prompts + repo-file code prompts + play rotation variants."""
     pool: list[dict] = [dict(item) for item in PROMPTS]
+=======
+# ---------------------------------------------------------------------------
+# Prompt-space expansion
+# ---------------------------------------------------------------------------
+# A static pool is a *hard ceiling* on useful work: each prompt dedupes by
+# (prompt_id, content) and stops accepting new answers after
+# MAX_UNIQUE_PER_PROMPT.  40 static prompts x 64 == 2,560 unique answers, so at
+# RPM_TARGET=100000 the hammer spent >90% of its budget on answers that were
+# immediately discarded as duplicates/cap (measured: 4,784 cap + 1,027 dup of
+# 8,365).  These axes multiply every prompt into many distinct, still-grounded
+# variants so a high RPM target keeps producing *new* actionable advice.
+#
+# The context is deliberately concrete (real repo files, real game nouns) so
+# variants stay answerable without shipping file bodies: a "read X" prompt with
+# no file content only yields a generic guess (the model says so explicitly).
+REPO_AREAS = [
+    ("crates/mingyue-core/src/brain.rs", "调度与业务线"),
+    ("crates/mingyue-core/src/llm.rs", "LLM 客户端"),
+    ("crates/mingyue-core/src/engine.rs", "引擎主循环"),
+    ("crates/mingyue-core/src/context.rs", "上下文拼装"),
+    ("crates/mingyue-core/src/routines.rs", "零 token 例行"),
+    ("crates/mingyue-core/src/tools.rs", "工具与系统提示"),
+    ("crates/mingyue-core/src/world_cache.rs", "世界缓存"),
+    ("crates/mingyue-core/src/policy.rs", "策略与守卫"),
+    ("crates/mingyue-core/src/team.rs", "团队协作"),
+    ("crates/mingyue-core/src/roster.rs", "居民名册"),
+    ("crates/mingyue-core/src/magpie.rs", "Magpie 插件"),
+    ("crates/mingyue-core/src/mcp.rs", "MCP 夺舍"),
+    ("crates/mingyue-core/src/settings.rs", "热配置"),
+    ("crates/mingyue-core/src/app.rs", "HTTP 应用层"),
+    ("crates/mingyue-core/src/exams.rs", "考试求解"),
+    ("crates/wt-protocol/src/verbs.rs", "74 动词"),
+    ("crates/wt-protocol/src/roads.rs", "道路与补贴"),
+    ("crates/wt-qbank/src/solvers_logic.rs", "题库求解"),
+    ("crates/wt-wo/src/lib.rs", "工单执行"),
+    ("crates/mingyue-server/src/main.rs", "服务端入口"),
+    ("scripts/continuous/supervisor.sh", "进程守护"),
+    ("scripts/continuous/rpm-hammer.py", "RPM 压测器"),
+    ("scripts/continuous/rpm-consumer.py", "洞察消费"),
+    ("scripts/continuous/write-status.py", "状态看板"),
+    ("scripts/continuous/dsh-worker-loop.sh", "dsh 工循环"),
+    ("scripts/continuous/taskboard.py", "任务板"),
+    ("mingyue/dashboard/app/ui/views/fleet.js", "舰队视图"),
+    ("mingyue/dashboard/app/ui/shell.js", "前端外壳"),
+]
+
+# Each angle names a different kind of concrete improvement, so the variants
+# do not collapse into paraphrases of one another.
+CODE_ANGLES = [
+    "减少无效 HTTP 往返",
+    "减少无效 token 消耗",
+    "最可能出错的边界条件",
+    "缺失的测试点",
+    "并发/锁竞争风险",
+    "错误处理与重试",
+    "启动与恢复路径",
+    "内存或文件句柄泄漏",
+    "超时与背压",
+    "可观测性（日志/指标）缺口",
+]
+
+LANES = ["中枢", "农长", "仓管", "掌柜", "厨长", "采购", "外交", "情报", "总账"]
+ITEM_KINDS = ["主粮", "辅料", "种子", "饲料", "熟食", "建材", "燃料"]
+SITUATIONS = [
+    "库存见底",
+    "现金吃紧",
+    "订单激增",
+    "行情暴跌",
+    "道路中断",
+    "居民疲劳过高",
+    "仓容告急",
+    "对手抢单",
+    "税期临近",
+    "设备耐久告急",
+]
+METRICS = [
+    "每轮工单被拒率",
+    "LLM 每轮 token 数",
+    "例行任务成功率",
+    "集市成交转化率",
+    "居民饱食度",
+    "现金红线余量",
+    "抢锁等待时间",
+    "HTTP 重试占比",
+]
+
+_builtin_pool: list[dict] | None = None
+
+# Grounding: "读 X" with no file body can only be guessed at (the model says so
+# explicitly: "请提供原文").  Ship a bounded excerpt so the answer cites real
+# code.  Excerpts are cached per process and read once, never written back.
+EXCERPT_LINES = max(0, _env_int("RPM_PROMPT_EXCERPT_LINES", 24))
+_excerpt_cache: dict[str, str] = {}
+
+
+def resolve_repo_path(path: str) -> str:
+    """Resolve a repo-relative path against ROOT, never against the CWD.
+
+    The hammer is started from several places (supervisor, .runtime copy,
+    manual run); a CWD-relative open() would silently find no file and drop
+    every grounded prompt back to a guess.
+    """
+    if os.path.isabs(path):
+        return path
+    return os.path.join(ROOT, path)
+
+
+def file_excerpt(path: str, start_line: int) -> str:
+    """Return up to EXCERPT_LINES lines of ``path`` from ``start_line``.
+
+    Returns "" when the file is missing, unreadable, or excerpts are disabled,
+    in which case the prompt falls back to the non-grounded wording.
+    """
+    if EXCERPT_LINES <= 0:
+        return ""
+    try:
+        with open(resolve_repo_path(path), encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return ""
+    if not lines:
+        return ""
+    start = start_line % len(lines)
+    chunk = lines[start : start + EXCERPT_LINES]
+    if len(chunk) < EXCERPT_LINES and start > 0:
+        chunk = chunk + lines[: EXCERPT_LINES - len(chunk)]
+    body = "".join(chunk).rstrip()
+    if not body:
+        return ""
+    return f"{path}:{start + 1}-\n{body}"
+
+
+def _excerpt_starts(path: str, count: int) -> list[int]:
+    """Evenly spaced line offsets so each variant sees a different slice."""
+    if EXCERPT_LINES <= 0:
+        return [0] * count
+    key = f"{path}\0{count}"
+    cached = _excerpt_cache.get(key)
+    if cached is not None:
+        try:
+            return [int(x) for x in cached.split(",")]
+        except ValueError:
+            pass
+    try:
+        with open(resolve_repo_path(path), encoding="utf-8", errors="replace") as handle:
+            total = sum(1 for _ in handle)
+    except OSError:
+        total = 0
+    step = max(1, (total or 1) // max(1, count))
+    starts = [(i * step) % (total or 1) for i in range(count)]
+    _excerpt_cache[key] = ",".join(str(s) for s in starts)
+    return starts
+
+
+def build_builtin_pool() -> list[dict]:
+    """Static prompts + expanded code/play axes.
+
+    Every entry stays a short, self-contained question the model can answer
+    from its own knowledge; the axes only make *which* question distinct.
+    """
+    pool: list[dict] = [dict(item) for item in PROMPTS]
+    # Code review angles x repo areas (28 x 10 = 280 distinct prompts).
+    for index, (path, area) in enumerate(REPO_AREAS):
+        starts = _excerpt_starts(path, len(CODE_ANGLES))
+        for j in range(len(CODE_ANGLES)):
+            angle = CODE_ANGLES[(index + j) % len(CODE_ANGLES)]
+            excerpt = file_excerpt(path, starts[j])
+            if excerpt:
+                prompt = (
+                    f"下面是 {area}（{path}）的片段：\n{excerpt}\n\n"
+                    f"针对「{angle}」，给1条最具体可落地的改进（指出函数/行），1句。"
+                )
+            else:
+                prompt = (
+                    f"{area}（{path}）在「{angle}」方面，给1条最具体可落地的改进，1句。"
+                )
+            pool.append({"tag": "code", "prompt": prompt})
+    # Game lanes x situations (9 x 10 = 90 distinct prompts).
+    for index, lane in enumerate(LANES):
+        for j in range(len(SITUATIONS)):
+            situation = SITUATIONS[(index + j) % len(SITUATIONS)]
+            pool.append(
+                {
+                    "tag": "lane",
+                    "prompt": f"「{lane}」业务线遇到「{situation}」，给2条优先动作，每条≤12字。",
+                }
+            )
+    # Item kinds x situations for farm/trade/purchase style questions.
+    for index, kind in enumerate(ITEM_KINDS):
+        for j in range(len(SITUATIONS)):
+            situation = SITUATIONS[(index * 3 + j) % len(SITUATIONS)]
+            pool.append(
+                {
+                    "tag": "farm",
+                    "prompt": f"「{kind}」在「{situation}」时，种/收/采的优先级各1句。",
+                }
+            )
+    # Metric improvement prompts (8 distinct prompts).
+    for index, metric in enumerate(METRICS):
+        pool.append(
+            {
+                "tag": "core",
+                "prompt": f"降低「{metric}」，给1条最直接的改动，1句。",
+            }
+        )
+>>>>>>> wha1/we1
     for index, path in enumerate(CODE_FILES):
         template = CODE_TEMPLATES[index % len(CODE_TEMPLATES)]
         pool.append({"tag": "code", "prompt": template.format(file=path)})
@@ -646,8 +892,11 @@ class Stats:
         self.http_5xx = 0
         # Pause episodes observed (one per pause->wait transition, not a spin).
         self.pause_episodes = 0
+<<<<<<< HEAD
         # Re-asks issued for a prompt whose previous answer was unusable.
         self.reasks = 0
+=======
+>>>>>>> wha1/we1
         self.lat: deque[float] = deque(maxlen=LAT_MAXLEN)
         self.attempt_window: deque[float] = deque(maxlen=MAX_WINDOW)
         self.usable_window: deque[float] = deque(maxlen=MAX_WINDOW)
@@ -764,10 +1013,13 @@ class Stats:
         with self.lock:
             self.retries += 1
 
+<<<<<<< HEAD
     def record_reask(self) -> None:
         with self.lock:
             self.reasks += 1
 
+=======
+>>>>>>> wha1/we1
     def snapshot(self) -> dict:
         now = time.monotonic()
         with self.lock:
@@ -832,7 +1084,10 @@ class Stats:
                 "finish_length_share": round(length_share, 4),
                 "reconnects": self.reconnects,
                 "retries": self.retries,
+<<<<<<< HEAD
                 "reasks": self.reasks,
+=======
+>>>>>>> wha1/we1
                 "http_429": self.http_429,
                 "http_5xx": self.http_5xx,
                 "pause_episodes": self.pause_episodes,
@@ -1340,7 +1595,10 @@ def build_stats_payload(
         "waste_share": round(discarded / denom, 4),
         "reconnects": snap["reconnects"],
         "retries": snap["retries"],
+<<<<<<< HEAD
         "reasks": snap["reasks"],
+=======
+>>>>>>> wha1/we1
         "http_429": snap["http_429"],
         "http_5xx": snap["http_5xx"],
         "pause_episodes": snap["pause_episodes"],
@@ -1388,6 +1646,7 @@ def write_stats(
 ) -> dict:
     stats = stats if stats is not None else STATS
     store = store if store is not None else INSIGHTS
+<<<<<<< HEAD
     # Callers that omit them (reporter/flush_all/selftest) must not hit the
     # AdvisoryQueue() default-arg bound at *def* time -- that name only exists
     # after the class, so build_stats_payload used to die with NameError and
@@ -1396,6 +1655,8 @@ def write_stats(
         responses = RESPONSES
     if advisories is None:
         advisories = ADVISORIES
+=======
+>>>>>>> wha1/we1
     payload = build_stats_payload(stats, store, responses, advisories)
     with _write_lock:
         atomic_write_json(path, payload)
@@ -1465,7 +1726,17 @@ def focus_paths() -> list[str]:
     return out
 
 
+<<<<<<< HEAD
 PLAYBOOK_PATH = os.environ.get("RPM_PLAYBOOK_PATH", "").strip()
+=======
+# Same default as supervisor.sh, so a standalone/`rpm-ctl smoke` run also
+# publishes the playbook the Rust brain reads (tools.rs::playbook_block).
+# Empty means "do not publish" and is opt-in only.
+PLAYBOOK_PATH = (
+    os.environ.get("RPM_PLAYBOOK_PATH", "").strip()
+    or os.path.join(ROOT, "state", "mingyue", "playbook.md")
+)
+>>>>>>> wha1/we1
 PLAYBOOK_MAX_LINES = max(3, _env_int("RPM_PLAYBOOK_MAX_LINES", 10))
 
 
@@ -1629,6 +1900,7 @@ def retry_after_seconds(headers: dict[str, str]) -> float | None:
 # ---------------------------------------------------------------------------
 
 
+<<<<<<< HEAD
 def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
     """Send one logical request with bounded transport/HTTP/reasoning retries.
 
@@ -1637,6 +1909,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
     (empty content, discarded finish, transport/HTTP error), and "stopped"
     when shutdown interrupted it.  worker() re-asks only "unusable" prompts.
 
+=======
+def perform(endpoint: Endpoint, prompt: str, tag: str) -> None:
+    """Send one logical request with bounded transport/HTTP/reasoning retries.
+
+>>>>>>> wha1/we1
     A usable answer is never thrown away: it is normalized into INSIGHTS and
     appended to the durable deduplicated RESPONSES store under a stable
     prompt_id (identical prompts dedupe instead of writing N rows).  The
@@ -1669,7 +1946,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         if stop.is_set():
+<<<<<<< HEAD
             return "stopped"
+=======
+            return
+>>>>>>> wha1/we1
         if not include_reasoning:
             STATS.record_fallback("attempt")
         STATS.record_attempt()
@@ -1686,7 +1967,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
             STATS.record_error(
                 "exception", f"{type(exc).__name__}: {exc}"
             )
+<<<<<<< HEAD
             return "unusable"
+=======
+            return
+>>>>>>> wha1/we1
 
         if will_close:
             # Server asked us to close; count it and reconnect on next attempt.
@@ -1703,19 +1988,31 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
                 delay += random.uniform(0.0, 0.25)
                 stop.wait(delay)
                 if stop.is_set():
+<<<<<<< HEAD
                     return "unusable"
+=======
+                    return
+>>>>>>> wha1/we1
                 continue
             STATS.record_error(
                 f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
             )
+<<<<<<< HEAD
             return "unusable"
+=======
+            return
+>>>>>>> wha1/we1
 
         if 200 <= status < 300:
             try:
                 parsed = parse_chat_response(data)
             except ResponseParseError as exc:
                 STATS.record_error("parse_err", f"HTTP {status}: {exc}")
+<<<<<<< HEAD
                 return "unusable"
+=======
+                return
+>>>>>>> wha1/we1
             latency = time.monotonic() - started
             content = parsed["content"] or parsed["text"]
             if parsed["usable"]:
@@ -1733,7 +2030,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
                 if DEDUPE_MODE == "off":
                     # Only reachable with RPM_ALLOW_DISCARD=1.
                     STATS.record_response_outcome("finish")
+<<<<<<< HEAD
                     return "unusable"
+=======
+                    return
+>>>>>>> wha1/we1
                 outcome = RESPONSES.record(
                     prompt_id,
                     prompt,
@@ -1743,7 +2044,10 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
                     int(latency * 1000),
                 )
                 STATS.record_response_outcome(outcome)
+<<<<<<< HEAD
                 result = outcome
+=======
+>>>>>>> wha1/we1
                 # Feed the reviewed work queue too: taskboard.py reads
                 # advisories.jsonl, so a persisted answer reaches a dsh worker
                 # even after responses.jsonl rotates past it.
@@ -1757,7 +2061,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
                         parsed["usage"],
                     )
                     STATS.record_advisory(ok)
+<<<<<<< HEAD
                 return result
+=======
+                return
+>>>>>>> wha1/we1
 
             # Empty content.  When reasoning_effort was omitted the model
             # "thinks" into max_tokens and returns finish_reason=length with
@@ -1779,7 +2087,11 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
             if not include_reasoning:
                 STATS.record_fallback("empty")
             STATS.record_response_outcome("empty")
+<<<<<<< HEAD
             return "unusable"
+=======
+            return
+>>>>>>> wha1/we1
 
         if status in (400, 422) and b"reasoning" in data.lower():
             if not reasoning_retried and not stop.is_set():
@@ -1796,10 +2108,16 @@ def perform(endpoint: Endpoint, prompt: str, tag: str) -> str:
         STATS.record_error(
             f"http_{status}", f"HTTP {status}: {body_snippet(data)}"
         )
+<<<<<<< HEAD
         return "unusable"
 
     STATS.record_error("retry_exhausted", "retry budget exhausted")
     return "unusable"
+=======
+        return
+
+    STATS.record_error("retry_exhausted", "retry budget exhausted")
+>>>>>>> wha1/we1
 
 
 # ---------------------------------------------------------------------------
@@ -1853,6 +2171,7 @@ def worker(endpoint: Endpoint) -> None:
             break
         try:
             item = next_prompt()
+<<<<<<< HEAD
             tries = 1
             while True:
                 outcome = perform(endpoint, item["prompt"], item["tag"])
@@ -1872,6 +2191,9 @@ def worker(endpoint: Endpoint) -> None:
                     break
                 STATS.record_reask()
                 tries += 1
+=======
+            perform(endpoint, item["prompt"], item["tag"])
+>>>>>>> wha1/we1
         except Exception as exc:  # noqa: BLE001 - a worker must not die
             STATS.record_error(
                 "worker_exception", f"{type(exc).__name__}: {exc}"
@@ -1884,13 +2206,26 @@ def worker(endpoint: Endpoint) -> None:
 
 
 def reporter(stats_path: str, insights_path: str) -> None:
+<<<<<<< HEAD
     last_insights = time.monotonic()
+=======
+    """Periodically publish stats + insights + focus.
+
+    Each writer is isolated: a failing insights write must NOT stop the focus
+    publish (the dsh workers read the focus files, so skipping them makes every
+    worker idle -> 空转), and no exception may escape and kill this thread,
+    because the reporter is the only publisher of everything downstream.
+    """
+    next_insights = time.monotonic() + INSIGHTS_INTERVAL
+    fail_streak = 0
+>>>>>>> wha1/we1
     try:
         while not stop.wait(REPORT_INTERVAL):
             try:
                 write_stats(stats_path)
             except Exception as exc:  # noqa: BLE001
                 log_rare(f"stats write failed: {exc}")
+<<<<<<< HEAD
             now = time.monotonic()
             if now - last_insights >= INSIGHTS_INTERVAL:
                 try:
@@ -1905,6 +2240,39 @@ def reporter(stats_path: str, insights_path: str) -> None:
     finally:
         flush_all(stats_path, insights_path)
         publish_focus()
+=======
+            if time.monotonic() >= next_insights:
+                # Bounded exponential backoff (cap 60s) on failure: neither a
+                # 2s retry storm nor a permanently frozen schedule.
+                try:
+                    write_insights(insights_path)
+                    fail_streak = 0
+                    next_insights = time.monotonic() + INSIGHTS_INTERVAL
+                except Exception as exc:  # noqa: BLE001
+                    fail_streak += 1
+                    backoff = min(60.0, INSIGHTS_INTERVAL * (2 ** min(fail_streak, 6)))
+                    next_insights = time.monotonic() + backoff
+                    log_rare(
+                        f"insights write failed ({fail_streak}x, retry in "
+                        f"{backoff:.0f}s): {exc}"
+                    )
+                # Focus is published regardless of the insights outcome: the
+                # dsh workers read the focus files, so skipping this publish
+                # makes every worker idle (空转).
+                try:
+                    publish_focus()
+                except Exception as exc:  # noqa: BLE001
+                    log_rare(f"focus publish failed: {exc}")
+    finally:
+        try:
+            flush_all(stats_path, insights_path)
+        except Exception as exc:  # noqa: BLE001
+            log_rare(f"flush failed: {exc}")
+        try:
+            publish_focus()
+        except Exception as exc:  # noqa: BLE001
+            log_rare(f"final focus publish failed: {exc}")
+>>>>>>> wha1/we1
 
 
 # ---------------------------------------------------------------------------
@@ -2092,7 +2460,28 @@ def selftest() -> int:
         assert any("crates/" in i["prompt"] for i in PROMPT_POOL)
         picked = next_prompt()
         assert set(picked) == {"tag", "prompt", "prompt_id"}, picked
+<<<<<<< HEAD
         print(f"PASS prompt pool ({len(PROMPT_POOL)} prompts, stable ids)")
+=======
+        # Capacity guard: the usable answer space is
+        # len(unique prompt ids) * MAX_UNIQUE_PER_PROMPT.  A small static pool
+        # made a high RPM target burn >90% of its budget on cap/duplicate
+        # answers (the "答完即丢" cliff), so keep it well above the pool size
+        # any realistic target needs and assert it never silently regresses.
+        capacity = len(ids) * MAX_UNIQUE_PER_PROMPT
+        assert capacity >= 20000, f"prompt capacity {capacity} too small"
+        # Grounded code prompts: a "read <file>" question must carry the file
+        # body, otherwise the model can only guess (and says so).
+        code_grounded = [
+            i for i in PROMPT_POOL if i["tag"] == "code" and "下面是" in i["prompt"]
+        ]
+        assert code_grounded, "no grounded code prompts"
+        assert len({i["prompt"] for i in code_grounded}) == len(code_grounded)
+        print(
+            f"PASS prompt pool ({len(PROMPT_POOL)} prompts, stable ids, "
+            f"capacity={capacity}, grounded_code={len(code_grounded)})"
+        )
+>>>>>>> wha1/we1
 
         # Dry-run payloads: no auth header, reasoning_effort none, max_tokens.
         rows = dry_run_payloads(PROMPT_POOL, limit=3)
@@ -2261,10 +2650,18 @@ def selftest() -> int:
             saved = (globals()["FOCUS_PATH"], globals()["RESPONSES"])
             saved_root = globals()["ROOT"]
             saved_env = os.environ.get("RPM_ADVISORY_DIR")
+<<<<<<< HEAD
+=======
+            saved_playbook = globals()["PLAYBOOK_PATH"]
+>>>>>>> wha1/we1
             try:
                 globals()["FOCUS_PATH"] = os.path.join(tmp, "dsh-focus.md")
                 globals()["RESPONSES"] = ResponseStore(responses_path)
                 os.environ["RPM_ADVISORY_DIR"] = os.path.join(tmp, "rpm")
+<<<<<<< HEAD
+=======
+                globals()["PLAYBOOK_PATH"] = os.path.join(tmp, "playbook.md")
+>>>>>>> wha1/we1
                 store.add("code", "q", "把 WorldCache 键改为 u64 哈希", "stop")
                 assert RESPONSES.record(
                     "code:abc", "q", "把 WorldCache 键改为 u64 哈希", "stop", {}, 1
@@ -2290,6 +2687,10 @@ def selftest() -> int:
                         assert "WorldCache" in handle.read(), path
             finally:
                 globals()["FOCUS_PATH"], globals()["RESPONSES"] = saved
+<<<<<<< HEAD
+=======
+                globals()["PLAYBOOK_PATH"] = saved_playbook
+>>>>>>> wha1/we1
                 globals()["ROOT"] = saved_root
                 if saved_env is None:
                     os.environ.pop("RPM_ADVISORY_DIR", None)
@@ -2297,6 +2698,94 @@ def selftest() -> int:
                     os.environ["RPM_ADVISORY_DIR"] = saved_env
         print("PASS end-to-end focus consumer")
 
+<<<<<<< HEAD
+=======
+        # Reporter isolation: a failing insights writer must not stop the
+        # focus publish (workers read focus -> a skipped publish means every
+        # worker idles) and must not kill the reporter thread.
+        with tempfile.TemporaryDirectory() as tmp:
+            focus_out = os.path.join(tmp, "dsh-focus.md")
+            saved_focus = globals()["FOCUS_PATH"]
+            saved_advisory = os.environ.get("RPM_ADVISORY_DIR")
+            saved_insights = globals()["write_insights"]
+            saved_interval = globals()["INSIGHTS_INTERVAL"]
+            saved_report = globals()["REPORT_INTERVAL"]
+            # publish_focus() also writes the playbook; keep the selftest off
+            # the live state/mingyue/playbook.md the brain reads.
+            saved_playbook = globals()["PLAYBOOK_PATH"]
+            store = InsightStore()
+            store.add("code", "q", "reporter 隔离：聚焦文件必须照常发布", "stop")
+            calls = {"focus": 0, "insights": 0}
+
+            def boom(*_a, **_k):
+                calls["insights"] += 1
+                raise OSError("simulated insights failure")
+
+            def counting_publish(s=None):
+                calls["focus"] += 1
+                publish_focus_real(s)
+
+            publish_focus_real = globals()["publish_focus"]
+            try:
+                globals()["FOCUS_PATH"] = focus_out
+                os.environ["RPM_ADVISORY_DIR"] = os.path.join(tmp, "rpm")
+                globals()["write_insights"] = boom
+                globals()["INSIGHTS_INTERVAL"] = 0.01
+                globals()["REPORT_INTERVAL"] = 0.01
+                globals()["publish_focus"] = counting_publish
+                globals()["PLAYBOOK_PATH"] = os.path.join(tmp, "playbook.md")
+                globals()["INSIGHTS"] = store
+                stop.clear()
+                th = threading.Thread(target=reporter, args=(
+                    os.path.join(tmp, "stats.json"), os.path.join(tmp, "ins.json")
+                ), daemon=True)
+                th.start()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline and calls["focus"] < 2:
+                    time.sleep(0.01)
+                stop.set()
+                th.join(timeout=3.0)
+                assert not th.is_alive(), "reporter thread died"
+                assert calls["insights"] >= 1, calls
+                assert calls["focus"] >= 2, f"focus publish skipped: {calls}"
+                with open(focus_out, encoding="utf-8") as handle:
+                    assert "reporter 隔离" in handle.read()
+                # Backoff guard: a persistent insights failure must NOT retry
+                # every REPORT_INTERVAL (the pre-fix code retried ~20x in
+                # 1.6s).  With INSIGHTS_INTERVAL=0.5s and a 1.6s window, a
+                # bounded exponential backoff allows only a handful of tries.
+                calls["insights"] = 0
+                calls["focus"] = 0
+                globals()["INSIGHTS_INTERVAL"] = 0.5
+                globals()["REPORT_INTERVAL"] = 0.05
+                stop.clear()
+                th = threading.Thread(target=reporter, args=(
+                    os.path.join(tmp, "stats2.json"), os.path.join(tmp, "ins2.json")
+                ), daemon=True)
+                th.start()
+                time.sleep(1.6)
+                stop.set()
+                th.join(timeout=3.0)
+                assert not th.is_alive(), "reporter thread died under failure"
+                assert calls["insights"] <= 6, (
+                    f"insights retry storm: {calls['insights']} attempts in 1.6s"
+                )
+                assert calls["focus"] >= calls["insights"] - 1, calls
+            finally:
+                stop.clear()
+                globals()["FOCUS_PATH"] = saved_focus
+                globals()["write_insights"] = saved_insights
+                globals()["INSIGHTS_INTERVAL"] = saved_interval
+                globals()["REPORT_INTERVAL"] = saved_report
+                globals()["PLAYBOOK_PATH"] = saved_playbook
+                globals()["publish_focus"] = publish_focus_real
+                if saved_advisory is None:
+                    os.environ.pop("RPM_ADVISORY_DIR", None)
+                else:
+                    os.environ["RPM_ADVISORY_DIR"] = saved_advisory
+        print("PASS reporter isolation (focus survives insights failure)")
+
+>>>>>>> wha1/we1
         # Advisories queue: the work queue taskboard.py consumes.  A unique
         # answer is appended once; a repeat is a duplicate, including after a
         # restart (the file is reloaded).
@@ -2349,6 +2838,7 @@ def selftest() -> int:
         ) is None
         print("PASS reasoning_effort=none guard")
 
+<<<<<<< HEAD
         # Unusable-answer re-ask: an empty 200 is "unusable" (the worker may
         # re-ask), a persisted answer is not, and perform() never retries the
         # re-ask itself (the loop stays bounded by RPM_REASK_PER_PROMPT).
@@ -2402,12 +2892,46 @@ def selftest() -> int:
             globals()["RESPONSES"] = real_responses
         print("PASS unusable-answer re-ask policy")
 
+=======
+>>>>>>> wha1/we1
         # Sanity clamps.
         assert 1.0 <= TARGET_RPM <= MAX_TARGET_RPM
         assert MAX_WINDOW >= MAX_TARGET_RPM
         assert SLOT_FLOOR_SEC > 0
         assert FALLBACK_MAX_TOKENS > MAX_TOKENS
         print("PASS scheduler clamps")
+<<<<<<< HEAD
+=======
+
+        # Path coherence: every default output path must follow WHALE_ROOT.
+        # A hardcoded STATS_PATH/INSIGHTS_PATH under the real tree made the
+        # consumer read an empty insights file under another root, so workers
+        # claimed nothing while the hammer kept producing answers.
+        import subprocess
+        probe = (
+            "import importlib.util,sys\n"
+            "spec=importlib.util.spec_from_file_location('h',sys.argv[1])\n"
+            "m=importlib.util.module_from_spec(spec);sys.modules['h']=m\n"
+            "spec.loader.exec_module(m)\n"
+            "print('|'.join([m.STATS_PATH,m.INSIGHTS_PATH,m.RESPONSES_PATH,"
+            "m.ADVISORIES_PATH,m.FOCUS_PATH,m.PLAYBOOK_PATH]))\n"
+        )
+        root = os.path.join(tempfile.gettempdir(), "rpm-root-probe")
+        out = subprocess.run(
+            [sys.executable, "-c", probe, os.path.abspath(__file__)],
+            env={**os.environ, "WHALE_ROOT": root, "RPM_STATS_PATH": "",
+                 "RPM_INSIGHTS_PATH": "", "RPM_RESPONSES_PATH": "",
+                 "RPM_ADVISORIES_PATH": "", "RPM_FOCUS_PATH": "",
+                 "RPM_PLAYBOOK_PATH": ""},
+            capture_output=True, text=True, timeout=60,
+        )
+        assert out.returncode == 0, out.stderr[-500:]
+        paths = out.stdout.strip().split("|")
+        assert len(paths) == 6, paths
+        for path in paths:
+            assert path.startswith(root + os.sep), (path, root)
+        print("PASS output paths follow WHALE_ROOT")
+>>>>>>> wha1/we1
         print("SELFTEST OK")
         return 0
     except Exception as exc:  # noqa: BLE001
@@ -2523,6 +3047,7 @@ def main(argv: list[str] | None = None) -> int:
         daemon=True,
         name="rpm-reporter",
     )
+<<<<<<< HEAD
     # Start the pool lazily: while RPM_PAUSED every worker() call spends a slot
     # and returns before waiting, so a paused run spun 220 threads per 0.2s and
     # booked a "pause episode" each time (rpm-stats.json.pause_episodes=220)
@@ -2533,14 +3058,21 @@ def main(argv: list[str] | None = None) -> int:
         for thread in threads:
             thread.start()
         started_pool = True
+=======
+    for thread in threads:
+        thread.start()
+>>>>>>> wha1/we1
     report_thread.start()
 
     try:
         while not stop.wait(0.2):
+<<<<<<< HEAD
             if not started_pool and not is_paused():
                 for thread in threads:
                     thread.start()
                 started_pool = True
+=======
+>>>>>>> wha1/we1
             if deadline is not None and time.monotonic() >= deadline:
                 stop.set()
                 break
