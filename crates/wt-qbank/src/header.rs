@@ -82,9 +82,14 @@ fn header_rx() -> &'static HeaderRegexes {
 /// AND trailing pure-number answer-format hints so header numbers (`30`, `1`, `2`, `45`, `3`)
 /// can NEVER contaminate downstream arithmetic solvers.
 pub fn strip_exam_header(prompt: &str) -> String {
+    // Bounded only; see the loop below for why it terminates on its own.
+    const MAX_HEADER_STRIP_PASSES: usize = 32;
     let mut s = strip_header_only(prompt);
     let rx = header_rx();
-    loop {
+    // Both patterns are anchored at `$` and only ever delete a suffix, so each
+    // pass strictly shortens `s` and the loop is bounded by the input length;
+    // the cap only guards against a future non-shrinking pattern change.
+    for _ in 0..MAX_HEADER_STRIP_PASSES {
         let prev = s.clone();
         s = rx.trailing_paren_hint.replace(&s, "").trim().to_string();
         s = rx.trailing_sentence_hint.replace(&s, "").trim().to_string();

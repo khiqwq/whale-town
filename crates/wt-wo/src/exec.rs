@@ -1410,21 +1410,33 @@ impl WoExecutor {
             .or_else(|| resp_obj.get("questions"))
             .cloned()
             .unwrap_or(Value::Null);
-        let q = json!({
+        let mut q = json!({
             "wo_id": wo_id,
             "acct": acct,
             "verb": step.verb,
             "at": now_iso_seconds(),
+            crate::exam_state::STATE_KEY: crate::exam_state::STATE_OPEN,
             "challenge_id": challenge_id,
             "prompt": prompt,
             "response": Value::Object(resp_obj),
         });
         let exam_path = self.config.paths.exam_path(wo_id);
-        if let Ok(text) = serde_json::to_string_pretty(&q) {
-            let _ = atomic_write_str(&exam_path, &text);
-            return Some(format_rel_path(&exam_path, &self.config.repo_root));
+        let Some(obj) = q.as_object_mut() else {
+            return None;
+        };
+        // Record a self-describing digest so `recover_at_startup` can tell a
+        // complete snapshot from a truncated one (see `wt_wo::exam_state`).
+        crate::exam_state::stamp_hash(obj);
+        let Ok(text) = serde_json::to_string_pretty(&q) else {
+            return None;
+        };
+        // Keep the previous stable copy before overwriting: it is the rollback
+        // target when the new file is found corrupt at the next startup.
+        if exam_path.exists() {
+            let _ = fs::copy(&exam_path, crate::exam_state::prev_path(&exam_path));
         }
-        None
+        let _ = atomic_write_str(&exam_path, &text);
+        Some(format_rel_path(&exam_path, &self.config.repo_root))
     }
 
     fn load_attempts(&self, wo_id: &str) -> Vec<AttemptLogEntry> {
