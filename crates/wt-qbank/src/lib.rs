@@ -242,6 +242,24 @@ mod tests {
     }
 
     #[test]
+    fn test_strip_exam_header_mixed_trailing_hints_terminate() {
+        // Bracket hint peeled first exposes the sentence hint, so the two
+        // patterns alternate and only settle on the 3rd pass; both must go.
+        let mixed = "【技能考核 Lv.2】一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？只需回答最终阿拉伯整数（仅填阿拉伯整数）";
+        assert_eq!(
+            strip_exam_header(mixed),
+            "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？"
+        );
+        // Reverse order of the same two hints.
+        let reversed = "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？（请仅提交最终答案）只需回答最终阿拉伯整数。";
+        assert_eq!(
+            strip_exam_header(reversed),
+            "一只蜗牛在深 23 米的井底，白天向上爬 5 米，晚上滑下 2 米。第几天爬出井口？"
+        );
+        assert_eq!(solve_snail(mixed).as_deref(), Some("7"));
+    }
+
+    #[test]
     fn test_1_solve_lcm_standard_and_staggered() {
         let p1 = "甲班车每隔 4 小时发车一次，乙班车每隔 6 小时发车一次，丙班车每隔 10 小时发车一次。若三车在第 2 小时同时发车，下一次同时发车是第几小时？";
         assert_eq!(solve_lcm(p1).as_deref(), Some("62"));
