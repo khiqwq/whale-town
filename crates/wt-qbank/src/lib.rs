@@ -58,7 +58,9 @@ pub struct SolverRegistry {
 }
 
 impl SolverRegistry {
-    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order.
+    /// Construct a new `SolverRegistry` pre-loaded with all 11 core solvers in optimal specificity order
+    /// (`logs`, `truth`, `lcm`, `snail`, `bundle`, `incl_excl`, `bin_packing`, `reverse`, `profit`,
+    /// `tiered_fee`, `shop`). This is the complete set: the list ends at `shop`, nothing follows.
     pub fn new_builtin() -> Self {
         let builtin = vec![
             RegisteredSolver {
@@ -239,6 +241,49 @@ mod tests {
         // High-difficulty gather banner (`收获 14~35...45 秒`)
         let gather_banner = "【高难勘探考核】答对可收获 14~35 单位矿产，限时 45 秒作答：\n甲船每隔 6 天停靠一次鲸湾港，乙船每隔 8 天停靠一次鲸湾港。若两船在第 3 天同时停靠，下一次同时停靠是第几天？只需回答最终阿拉伯整数。";
         assert_eq!(solve_lcm(gather_banner).as_deref(), Some("27"));
+    }
+
+    #[test]
+    fn test_strip_header_only_multiline_banner_colon_slices_from_first_line() {
+        // Regression: `find_banner_colon(first_line_rest)` returns an offset into
+        // `first_line_rest`, but the old code sliced `after_bracket` with it. Reaching this
+        // branch needs a mid-line colon on line 1 (a colon at end-of-line is handled earlier).
+        // Correct behavior: drop every banner prefix up to and including that colon on line 1,
+        // and keep the question body on the following lines.
+        let mid_colon = "【考核】说明：限时 45 秒\n一台矿井升降机从深 50 米的井底启动，白天向上爬升 8 米，夜间检修滑落 4 米。请问第几天白天能升到井口？";
+        let body = "一台矿井升降机从深 50 米的井底启动，白天向上爬升 8 米，夜间检修滑落 4 米。请问第几天白天能升到井口？";
+        // Old code returned "限时\n" + body here: the byte offset into `first_line_rest`
+        // (9) was applied to `after_bracket`, cutting `说明：` and then re-exposing the
+        // already-consumed rest of line 1.
+        assert_eq!(strip_header_only(mid_colon), "限时 45 秒");
+        assert_eq!(strip_header_only(mid_colon).lines().count(), 1);
+
+        // Colon at end of line 1 takes the earlier branch and yields the full body.
+        let end_colon = "【考核】说明：限时 45 秒：\n一台矿井升降机从深 50 米的井底启动，白天向上爬升 8 米，夜间检修滑落 4 米。请问第几天白天能升到井口？";
+        assert_eq!(strip_header_only(end_colon), body);
+
+        // Single-line banner colon path (no newline) was already correct; keep it pinned.
+        let single = "【勘探说明】答对可收获 14~35 单位矿产：一台矿井升降机从深 50 米的井底启动。";
+        assert_eq!(
+            strip_header_only(single),
+            "一台矿井升降机从深 50 米的井底启动。"
+        );
+    }
+
+    #[test]
+    fn test_strip_header_only_normalizes_crlf_and_escaped_newline() {
+        // Fast path: already-clean prompt is returned unchanged.
+        let clean = "【考核】一台矿井升降机从深 50 米的井底启动。";
+        assert_eq!(
+            strip_header_only(clean),
+            "一台矿井升降机从深 50 米的井底启动。"
+        );
+        // Slow path: CRLF banner line must still be peeled like a plain `\n` banner.
+        let crlf = "【技能考核】请解答：\r\n一只蜗牛在深 23 米的井底。";
+        assert_eq!(strip_header_only(crlf), "一只蜗牛在深 23 米的井底。");
+        // Slow path: literal escaped `\n` must still become a real newline before peeling.
+        let escaped = "【技能考核】请解答：\\n一只蜗牛在深 23 米的井底。";
+        assert_eq!(strip_header_only(escaped), "一只蜗牛在深 23 米的井底。");
     }
 
     #[test]
@@ -619,6 +664,55 @@ mod tests {
             reg.solve_with_kind("请对暗号：天王盖地虎"),
             Some(("宝塔镇河妖".to_string(), "secret_passphrase".to_string()))
         );
+    }
+
+    /// Anchors the `new_builtin` doc contract ("all 11 core solvers ... the list ends at `shop`").
+    /// `solve_with_kind` returns the name of the builtin entry that produced the hit, so each
+    /// probe must be answered by its *own* family; a dropped, reordered or renamed entry
+    /// surfaces here instead of silently drifting away from the doc comment.
+    #[test]
+    fn test_new_builtin_has_exactly_11_core_solvers_in_documented_order() {
+        let reg = SolverRegistry::new_builtin();
+        let expected = [
+            "logs",
+            "truth",
+            "lcm",
+            "snail",
+            "bundle",
+            "incl_excl",
+            "bin_packing",
+            "reverse",
+            "profit",
+            "tiered_fee",
+            "shop",
+        ];
+        assert_eq!(reg.builtin.len(), 11);
+        assert_eq!(
+            reg.builtin.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            expected
+        );
+
+        // One prompt per family, each answered by that family alone.
+        let probes = [
+            "请核查以下账本流水条目，对奇数条记录按正面记 +1、负面记 -1、中立记 0 进行正负抵消，输出净得分：\n[1] 这批干货零损耗顺利到账。\n2、 码头货船塌方受损。\n3) 老板痛快免了路费握手成交！\n4. 库房漏水导致面粉发霉。\n5： 客户临时毁约并未成交。\n7） 今日按原价平进平出收支平衡。",
+            "甲说乙在说谎，乙说丙在说真话，丙说甲和乙都在说谎。请问谁在说真话？",
+            "甲船每隔 6 天停靠一次鲸湾港，乙船每 8 天停靠一次鲸湾港。若两船在第 3 天同时停靠，下一次同时停靠是第几天？",
+            "深 10 米的矿井，升降机白天上升 4 米，夜间滑落 2 米，请问第几天升到井口？",
+            "集市促销“买 3 送 1”，每串烤鱼单价 12 鲸币。居民一共拿了 23 串烤鱼，请问实际支付了多少鲸币？",
+            "商会有 50 名行商，其中 28 人经营鲸木料，24 人经营船帆布，还有 8 人既不经营鲸木料也不经营船帆布。请问同时经营这两种货物的有多少人？",
+            "码头有一批货箱，重量分别为 7, 7, 6, 5, 5, 4, 4, 4 吨，每艘驳船最大载重为 14 吨。请问最少需要几艘驳船才能一次运完？",
+            "篮中有一批浆果，每次翻倍后再吃掉 6 个，经过 3 次后还剩 14 个，请问最初有多少个浆果？",
+            "行商买了 30 箱木材，进价每箱 15 鲸币，支付运费 25 鲸币，途中损耗 2 箱后，以每箱 25 鲸币全部卖出，净赚多少鲸币？",
+            "集市停车场首小时收费 5 元，超过 1 小时后每半小时收费 2 元（不足半小时按半小时计）。某马车停车 2 小时 10 分钟，应付多少元？",
+            "集市活动“满 200 减 40”。居民购买了 3 份小麦（单价 30 鲸币）和 2 份浆果（单价 45 鲸币），实际需支付多少鲸币？",
+        ];
+        assert_eq!(probes.len(), expected.len());
+        for (want, prompt) in expected.iter().zip(probes.iter()) {
+            let (_, kind) = reg
+                .solve_with_kind(prompt)
+                .unwrap_or_else(|| panic!("builtin solver `{want}` answered nothing"));
+            assert_eq!(&kind, want, "prompt for `{want}` was answered by `{kind}`");
+        }
     }
 
     #[test]
