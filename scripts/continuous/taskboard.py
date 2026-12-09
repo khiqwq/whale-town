@@ -114,6 +114,18 @@ def content_key(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
 
 
+def insight_key(text: str) -> str:
+    """Byte-for-byte ``rpm-consumer.py``'s insight_key (sha1 of the text).
+
+    advisories.jsonl rows carry no ``key`` field, so the row used to fall back
+    to the 16-hex ``content_key`` while ``--commit`` stores the 40-hex sha1 in
+    consumed.json: the committed row never matched and stayed pending until
+    the 7d TTL, re-injected into every prompt (答完即丢).
+    """
+    return hashlib.sha1(re.sub(r"\s+", " ", str(text or "")).strip().encode(
+        "utf-8", "replace")).hexdigest()
+
+
 def _warn(msg: str) -> None:
     print(f"taskboard: WARN {msg}", file=sys.stderr)
 
@@ -290,6 +302,11 @@ def main(argv: list[str]) -> int:
         item_id = content_key(text)
         if item_id in known:
             continue
+        # Derive the consumer key from the FULL text, before the TITLE_MAX
+        # truncation below: rpm-consumer.py hashes the complete row text, so a
+        # key taken from the truncated title never matched its ``--commit`` and
+        # the row stayed pending until the TTL (答完即丢).
+        row_key = str(row.get("key") or insight_key(text))
         # Titles are capped at TITLE_MAX, not 200: 24 long consults in one file
         # bloat every dsh prompt.  TITLE_MAX == 200 is byte-for-byte the old
         # behaviour; a smaller value truncates on a word boundary.
@@ -305,7 +322,8 @@ def main(argv: list[str]) -> int:
                 # The insight key, not the id: rpm-consumer.py --commit matches
                 # `KEYS:` against this value, so a content-hash id never marked
                 # the insight consumed and it stayed pending until the 7d TTL.
-                "key": str(row.get("key") or item_id),
+                # advisories rows have no "key", so derive the consumer's sha1.
+                "key": row_key,
                 "tag": str(row.get("tag") or row.get("prompt_id") or "rpm")[:24],
                 "title": text,
                 "status": "pending",
@@ -354,7 +372,14 @@ def main(argv: list[str]) -> int:
             if item_id in consumed or str(row.get("key") or "") in consumed:
                 # max() keeps a ts from a future-dated row instead of moving
                 # completion backwards in time.
-                done[item_id] = max(int(row.get("ts") or 0), now)
+                # Also mark the consumer's sha1 key: ``id`` is this module's
+                # 16-hex content hash, so recording only ``id`` left the row's
+                # real key out of ``done`` and any re-scan re-queued it
+                # (答完即丢: the same advisory re-injected into every prompt).
+                stamp = max(int(row.get("ts") or 0), now)
+                done[item_id] = stamp
+                if str(row.get("key") or ""):
+                    done[str(row["key"])] = stamp
                 completed += 1
             else:
                 still_pending.append(row)

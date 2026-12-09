@@ -590,10 +590,14 @@ def select(wid: str, now: float) -> list[dict[str, Any]]:
     picked: list[dict[str, Any]] = []
     # Walk this worker's disjoint slice in order; fall back to the next slot
     # only when the slice is exhausted, so workers stay on different items.
+    # The stride is ``range(len(items))``, not ``offset + stride*total``: the
+    # old loop stopped at the first ``start >= len(items)``, so with a short
+    # queue (advisories are newest-first and most rows are already spent) the
+    # workers with offset >= len(items) got NOTHING while their own items sat
+    # claimable -- 5 of 8 workers idle, and a worker's own --add-entries
+    # consult (which lands at index 0) was invisible to a3..e1.
     for stride in range(0, max(1, len(items))):
-        start = offset + stride * total
-        if start >= len(items):
-            break
+        start = (offset + stride * total) % max(1, len(items))
         item = items[start]
         entry = consumed.get(item["key"])
         if not is_workable(item, entry, now):

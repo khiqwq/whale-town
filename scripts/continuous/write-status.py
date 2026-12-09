@@ -135,7 +135,9 @@ def insights_unique():
                 seen.add(norm)
     if not seen and isinstance(data, dict):
         u = data.get('unique')
-        if isinstance(u, int):
+        # bool is an int subclass: "unique": true must not report 1 insight
+        # (same guard as the branch above).
+        if isinstance(u, int) and not isinstance(u, bool):
             return u
     return len(seen)
 
