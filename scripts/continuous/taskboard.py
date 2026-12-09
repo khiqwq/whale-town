@@ -114,6 +114,18 @@ def content_key(text: str) -> str:
     return hashlib.sha256(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()[:16]
 
 
+def insight_key(text: str) -> str:
+    """Byte-for-byte ``rpm-consumer.py``'s insight_key (sha1 of the text).
+
+    advisories.jsonl rows carry no ``key`` field, so the row used to fall back
+    to the 16-hex ``content_key`` while ``--commit`` stores the 40-hex sha1 in
+    consumed.json: the committed row never matched and stayed pending until
+    the 7d TTL, re-injected into every prompt (答完即丢).
+    """
+    return hashlib.sha1(re.sub(r"\s+", " ", str(text or "")).strip().encode(
+        "utf-8", "replace")).hexdigest()
+
+
 def _warn(msg: str) -> None:
     print(f"taskboard: WARN {msg}", file=sys.stderr)
 
@@ -305,7 +317,8 @@ def main(argv: list[str]) -> int:
                 # The insight key, not the id: rpm-consumer.py --commit matches
                 # `KEYS:` against this value, so a content-hash id never marked
                 # the insight consumed and it stayed pending until the 7d TTL.
-                "key": str(row.get("key") or item_id),
+                # advisories rows have no "key", so derive the consumer's sha1.
+                "key": str(row.get("key") or insight_key(text)),
                 "tag": str(row.get("tag") or row.get("prompt_id") or "rpm")[:24],
                 "title": text,
                 "status": "pending",
