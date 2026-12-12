@@ -264,7 +264,13 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
         return Vec::new();
     }
     if size > tail_bytes {
-        if file.seek(SeekFrom::Start(size - tail_bytes)).is_err() {
+        if let Err(err) = file.seek(SeekFrom::Start(size - tail_bytes)) {
+            // Not silent: no tracing subscriber is installed in this workspace, so `eprintln!` is the
+            // only sink that reaches the operator when a tail read is dropped.
+            eprintln!(
+                "mingyue: read_tail_jsonl seek failed for {path:?} (start={}, max_lines={max_lines}): {err}",
+                size - tail_bytes
+            );
             return Vec::new();
         }
     }
@@ -275,7 +281,11 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
         let _ = reader.read_until(b'\n', &mut discard);
     }
     let mut buf = Vec::new();
-    if reader.read_to_end(&mut buf).is_err() {
+    if let Err(err) = reader.read_to_end(&mut buf) {
+        eprintln!(
+            "mingyue: read_tail_jsonl read failed for {path:?} (start={}, max_lines={max_lines}): {err}",
+            size.saturating_sub(tail_bytes)
+        );
         return Vec::new();
     }
     let text = String::from_utf8_lossy(&buf);
