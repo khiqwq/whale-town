@@ -197,8 +197,16 @@ impl Policy {
     }
 
     pub fn describe(&self, accounts_today: usize, agents_now: usize) -> String {
-        let acc = if self.get_bool("auto_accounts") {
-            let per_day = self.get_i64("accounts_per_day");
+        // 一次读锁取快照，避免并发 update 时读到撕裂的配置（bool 与 int 不一致）。
+        let snap = self.data.read().clone();
+        let snap_bool = |k: &str| snap.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let snap_i64 = |k: &str| {
+            snap.get(k)
+                .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+                .unwrap_or(0)
+        };
+        let acc = if snap_bool("auto_accounts") {
+            let per_day = snap_i64("accounts_per_day");
             let cap_txt = if per_day > 0 {
                 format!(
                     "（今天还能开 {} 个",
@@ -209,14 +217,14 @@ impl Policy {
             };
             format!(
                 "可以自己开新号，不用等老板批准{cap_txt}，两次注册至少隔 {} 分钟，游戏限流时自动等）",
-                self.get_i64("account_gap_min")
+                snap_i64("account_gap_min")
             )
         } else {
             "开新号要老板在看板上点「批准」（propose_new_account 只是提申请）".to_string()
         };
 
-        let ag = if self.get_bool("hub_agents") {
-            let max_ag = self.get_i64("max_agents");
+        let ag = if snap_bool("hub_agents") {
+            let max_ag = snap_i64("max_agents");
             if max_ag > 0 {
                 format!("可以自己建 agent（create_agent），有大脑的 agent 最多 {max_ag} 个，现在 {agents_now} 个")
             } else {
@@ -226,42 +234,55 @@ impl Policy {
             "不能自己建 agent（要老板在看板上建）".to_string()
         };
 
-        let sl = if self.get_bool("auto_sleep") {
+        let sl = if snap_bool("auto_sleep") {
             format!(
                 "闲置 {} 分钟的醒号会被自动休眠（要它醒着待命，就用 set_intent 写清在等什么，例行程序看到新打算就不会催睡）",
-                self.get_i64("idle_sleep_min")
+                snap_i64("idle_sleep_min")
             )
         } else {
             "不会自动休眠闲置的号：用完记得 sleep".to_string()
         };
 
-        let res_vec: Vec<String> = self.reserved_grids().into_iter().collect();
+        let res_vec: Vec<String> = snap
+            .get("reserved_grids")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
         let res = if res_vec.is_empty() {
             "无".to_string()
         } else {
             res_vec.join("、")
         };
 
-        let land = if self.get_bool("land_sales") {
+        let land = if snap_bool("land_sales") {
             format!("可以卖给外人（保留地 {res} 不卖）：先谈好价让买家把钱转给地主，钱到了再用 transfer_grid（写 price）过户")
         } else {
             format!("不许卖给外人（要卖就请老板打开「允许卖地」）；我方号之间可以过户（保留地 {res} 除外）")
         };
 
-        let eco = if self.get_bool("autarky") {
+        let eco = if snap_bool("autarky") {
             format!(
                 "【自给自足+公益福利+盈余作物变现模式】原料、口粮、种子、载具道具全部自采自种自造（禁止购买/吃进外人挂单）；\
                  保持作物产出永远大于消耗，并将大于消耗的盈余作物通过 NPC 行商（bid/fulfill）或挂单亭卖单（SELL_GOODS list）/吃求购单（BUY_GOODS fill）卖出变现；\
                  鼓励跑 NPC 行商、低价公益挂野果与基础装备、开放公用工坊/厨房、推进公益地标（LANDMARK）与公开信号中继塔（RELAY_BEACON）网络及公益修路；\
                  【常备熟食预制红线】严禁等有人饿了才现做！厨线与自动补厨须保持全团常备多品熟食充足，外勤岗随身常备口粮，仓库优先保障厨盐与主粮；\
                  严守资金保底红线 {} 币",
-                self.get_i64("min_reserve_coins")
+                snap_i64("min_reserve_coins")
             )
         } else {
             "正常开放市场交易".to_string()
         };
 
-        let wh_cfg = self.warehouse_products();
+        let mut wh_cfg: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        if let Some(obj) = snap.get("warehouse_products").and_then(Value::as_object) {
+            for (k, v) in obj {
+                let kt = k.trim();
+                let vt = v.as_str().map(str::trim).unwrap_or("").to_ascii_uppercase();
+                if !kt.is_empty() && !vt.is_empty() {
+                    wh_cfg.insert(kt.to_string(), vt);
+                }
+            }
+        }
         let wh_desc = if wh_cfg.is_empty() {
             "无".to_string()
         } else {
@@ -271,7 +292,7 @@ impl Policy {
                 .collect::<Vec<_>>()
                 .join("、")
         };
-        let rub_rule = if self.get_bool("rubber_sell_only_when_full") {
+        let rub_rule = if snap_bool("rubber_sell_only_when_full") {
             "只有橡胶专仓存满（200/200）才允许出售 RUBBER，未满仓前严禁出售"
         } else {
             "橡胶可自由出售"

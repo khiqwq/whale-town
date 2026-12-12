@@ -611,18 +611,31 @@ impl Accounts {
             if is_auto && (self.mode_fn)() != "live" {
                 let already_held = item.get("held").and_then(Value::as_bool) == Some(true);
                 if !already_held {
-                    {
+                    // `item` is a snapshot taken before this lock; re-check under the lock so a
+                    // concurrently cancelled/registered item is not marked held.
+                    let marked = {
                         let mut g = self.inner.lock();
+                        let mut marked = false;
                         if let Some(it) = g
                             .items
                             .iter_mut()
                             .find(|x| x.get("id").and_then(Value::as_str) == Some(&item_id))
                         {
-                            it["held"] = json!(true);
+                            if it.get("status").and_then(Value::as_str) == Some("queued")
+                                && it.get("auto").and_then(Value::as_bool) == Some(true)
+                            {
+                                it["held"] = json!(true);
+                                marked = true;
+                            }
                         }
-                        self.save_locked(&g);
+                        if marked {
+                            self.save_locked(&g);
+                        }
+                        marked
+                    };
+                    if marked {
+                        self.log_item(&item_id, "现在是观察模式，不改游戏：切到实盘后再注册");
                     }
-                    self.log_item(&item_id, "现在是观察模式，不改游戏：切到实盘后再注册");
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {},
