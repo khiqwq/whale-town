@@ -64,6 +64,47 @@ fi
 # Missing file is a no-op, not an error.
 _whale_parse_env_file "$tmp/does-not-exist" || { echo "FAIL missing file returned nonzero" >&2; fail=1; }
 
+# --- _whale_repair_credentials ----------------------------------------------
+# Each case runs in a subshell so the exported credentials do not leak into the
+# next one (or into this test's own environment).  Uses throwaway runtime dirs.
+unset CODEFLOW_API_KEY OPENAI_API_KEY DEEPSEEK_API_KEY CODEFLOW_BASE_URL CODEFLOW_MODEL
+
+# 1. Missing env file: no-op, nothing exported, no error.
+rt_missing="$tmp/rt-missing"
+mkdir -p "$rt_missing"
+( _whale_repair_credentials "$rt_missing"; [[ -z "${CODEFLOW_API_KEY-}" ]] ) \
+  || { echo "FAIL missing env file: CODEFLOW_API_KEY set" >&2; fail=1; }
+
+# 2. Empty values are skipped; the first non-empty key becomes CODEFLOW_API_KEY
+#    and the other keys are exported too.
+rt_multi="$tmp/rt-multi"
+mkdir -p "$rt_multi"
+cat >"$rt_multi/env" <<'EOF'
+# keys below, in order
+CODEFLOW_API_KEY=
+DEEPSEEK_API_KEY=sk-deepseek
+OPENAI_API_KEY=sk-openai
+CODEFLOW_BASE_URL=https://example.test/v1
+EOF
+(
+  _whale_repair_credentials "$rt_multi" 2>/dev/null
+  [[ "${CODEFLOW_API_KEY-}" == "sk-deepseek" ]] || { echo "FAIL first-non-empty: got [${CODEFLOW_API_KEY-}]" >&2; exit 1; }
+  [[ "${DEEPSEEK_API_KEY-}" == "sk-deepseek" ]] || { echo "FAIL DEEPSEEK_API_KEY not exported" >&2; exit 1; }
+  [[ "${OPENAI_API_KEY-}" == "sk-openai" ]] || { echo "FAIL OPENAI_API_KEY not exported" >&2; exit 1; }
+  [[ "${CODEFLOW_BASE_URL-}" == "https://example.test/v1" ]] || { echo "FAIL CODEFLOW_BASE_URL not exported" >&2; exit 1; }
+) || fail=1
+
+# 3. A key already present in the caller's environment is never overwritten,
+#    and with CODEFLOW_API_KEY set the caller's value is kept.
+(
+  export OPENAI_API_KEY=caller-value CODEFLOW_API_KEY=caller-key
+  _whale_repair_credentials "$rt_multi" 2>/dev/null
+  [[ "$OPENAI_API_KEY" == "caller-value" ]] || { echo "FAIL caller OPENAI_API_KEY overwritten: [$OPENAI_API_KEY]" >&2; exit 1; }
+  [[ "$CODEFLOW_API_KEY" == "caller-key" ]] || { echo "FAIL caller CODEFLOW_API_KEY overwritten: [$CODEFLOW_API_KEY]" >&2; exit 1; }
+  # Unset keys are still filled in from the file.
+  [[ "${DEEPSEEK_API_KEY-}" == "sk-deepseek" ]] || { echo "FAIL DEEPSEEK_API_KEY not exported alongside caller value" >&2; exit 1; }
+) || fail=1
+
 if (( fail )); then
   echo "test-env-lib: FAILED" >&2
   exit 1

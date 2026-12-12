@@ -139,6 +139,18 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         })
         .unwrap_or_default();
 
+    // Resolve the on-disk dashboard directory once, before the app starts, so a request-time
+    // path never re-probes the filesystem (see `MingyueServer::start`).
+    let disk_dash = opts.repo_root.join("mingyue").join("dashboard");
+    let alt_dash = data_root.join("mingyue").join("dashboard");
+    let static_dir = if is_dir_cached(&disk_dash) {
+        Some(disk_dash)
+    } else if is_dir_cached(&alt_dash) {
+        Some(alt_dash)
+    } else {
+        None
+    };
+
     let app_opts = AppOptions {
         repo_root: data_root.clone(),
         data_dir: opts.data_dir.clone(),
@@ -160,15 +172,6 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
 
     let app = MingyueApp::start(app_opts).await?;
 
-    let disk_dash = opts.repo_root.join("mingyue").join("dashboard");
-    let alt_dash = data_root.join("mingyue").join("dashboard");
-    let static_dir = if disk_dash.is_dir() {
-        Some(disk_dash)
-    } else if alt_dash.is_dir() {
-        Some(alt_dash)
-    } else {
-        None
-    };
     let srv_cfg = ServerConfig {
         host,
         port,
@@ -208,4 +211,9 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
     }
     server.shutdown().await;
     Ok(())
+}
+
+/// One-shot `metadata` probe: `true` only for an existing directory.
+fn is_dir_cached(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
