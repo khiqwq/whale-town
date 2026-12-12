@@ -5,7 +5,7 @@
 
 use futures::future::join_all;
 use mingyue_core::{
-    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, Resident, ToolScope,
+    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, Resident, ToolRegistry, ToolScope,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -1033,4 +1033,200 @@ async fn playbook_injection_is_deduped_per_lane() {
     // Already shown via the prompt path: nothing left for this lane.
     let third = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "hub", 10);
     assert_eq!(third, "", "{third}");
+}
+
+// Warm-snapshot restore must stay whitelist-only and keep its per-field coercion:
+// it runs on every restart, so a dropped or mis-typed key silently resets a resident.
+#[test]
+fn apply_warm_snapshot_restores_whitelisted_fields_only() {
+    use mingyue_core::roster::WARM_SNAPSHOT_FIELDS;
+    let sn = json!({
+        "rid": "r-1",
+        "nickname": "小鲸",
+        "block": "3,3",
+        "status": "error",
+        "coins": 12,
+        "tc": 3,
+        "hunger": 40.5,
+        "weight": 5,
+        "max_weight": 50,
+        "inv": {"APPLE": 2},
+        "goods": {"w1": {"APPLE": 1}},
+        "skills": ["agri_planting"],
+        "grids": [{"x": 1}],
+        "seeds": ["CORN"],
+        "plots": [{"p": 1}],
+        "items": [{"i": 1}],
+        "equipped": [{"e": 1}],
+        "trip_counts": {"farm": 4},
+        "recent_meals": ["CORN_CAKE"],
+        "trade_unlocked": true,
+        "gather_count": 7,
+        "active_quests": [{"q": 1}],
+        "reclaim_sites": [{"r": 1}],
+        "auto_pay_tax": false,
+        "merchant_ban_sec": 90,
+        // Wrong types for whitelisted keys: ignored, defaults kept.
+        "coins_typo": 1,
+        "nickname_bad": 5,
+        // Non-whitelisted key must never leak into the resident.
+        "error": "stale boom",
+        "updated_at": 123.0,
+        "detail_at": 99.0,
+    });
+    let mut r = Resident::new("aaaa_test", "intel");
+    r.detail_at = 99.0;
+    r.apply_warm_snapshot(sn.as_object().unwrap());
+    assert_eq!(r.rid.as_deref(), Some("r-1"));
+    assert_eq!(r.nickname, "小鲸");
+    assert_eq!(r.block.as_deref(), Some("3,3"));
+    assert_eq!(r.status, "unknown", "'error' must be normalized to unknown");
+    assert_eq!(r.coins, Some(12));
+    assert_eq!(r.tc, Some(3));
+    assert_eq!(r.hunger, Some(40.5));
+    assert_eq!(r.weight, Some(5));
+    assert_eq!(r.max_weight, Some(50));
+    assert_eq!(r.inv.get("APPLE"), Some(&2));
+    assert_eq!(r.goods.get("w1").and_then(|m| m.get("APPLE")), Some(&1));
+    assert_eq!(r.skills, vec!["agri_planting".to_string()]);
+    assert_eq!(r.grids.len(), 1);
+    assert_eq!(r.seeds.len(), 1);
+    assert_eq!(r.plots.len(), 1);
+    assert_eq!(r.items.len(), 1);
+    assert_eq!(r.equipped.len(), 1);
+    assert_eq!(r.trip_counts.get("farm"), Some(&4));
+    assert_eq!(r.recent_meals, vec!["CORN_CAKE".to_string()]);
+    assert_eq!(r.trade_unlocked, Some(true));
+    assert_eq!(r.gather_count, Some(7));
+    assert_eq!(r.active_quests.len(), 1);
+    assert_eq!(r.reclaim_sites.len(), 1);
+    assert_eq!(r.auto_pay_tax, Some(false));
+    assert_eq!(r.merchant_ban_sec, 90);
+    assert_eq!(r.detail_at, 0.0, "warm restore must force a detail refresh");
+    // Keys outside the whitelist are untouched by the snapshot.
+    assert_eq!(r.error, None);
+    assert_eq!(r.updated_at, 0.0);
+
+    // Every mapped key is applied at most once, and only through the table.
+    let mut keys: Vec<&str> = WARM_SNAPSHOT_FIELDS.iter().map(|(k, _)| *k).collect();
+    let n = keys.len();
+    keys.sort_unstable();
+    keys.dedup();
+    assert_eq!(keys.len(), n, "duplicate key in WARM_SNAPSHOT_FIELDS");
+}
+
+// Tool-argument validation must come back as a structured `ok: false` error, and
+// an MCP `tools/call` with such arguments must be flagged `isError` — otherwise
+// a lane sees a "successful" empty result and retries the same bad call forever.
+#[tokio::test]
+async fn tool_argument_validation_failure_returns_error_code() {
+    let tmp = TempCoreDir::new("tool-arg-errors");
+    let state_dir = tmp.path.join("state");
+    let app = MingyueApp::start(AppOptions {
+        repo_root: tmp.path.clone(),
+        data_dir: None,
+        config_file: Some(tmp.path.join("mingyue.json")),
+        secrets_file: Some(tmp.path.join("mingyue.secrets.json")),
+        state_dir: Some(state_dir.clone()),
+        cred_dir: Some(state_dir.join("credentials")),
+        mcp_token_file: Some(state_dir.join("mcp.json")),
+        demo: true,
+        demo_speed: 2.0,
+        mode_override: Some("observe".to_string()),
+        no_llm: true,
+        advertised_mcp_url: "http://127.0.0.1:0/mcp".to_string(),
+    })
+    .await
+    .unwrap();
+    app.ctx.engine.set_paused(true);
+
+    // 1) Direct tool call: `kind=skill` without `skill_id` is rejected before any
+    //    network traffic, with a non-empty error string.
+    let registry = ToolRegistry::new_with_builtins();
+    let out = registry
+        .call(
+            &app.ctx,
+            "farm",
+            "auto_exam",
+            json!({"acct": "aaaa_test", "kind": "skill"}),
+            "farm",
+        )
+        .await;
+    assert_eq!(out["ok"], json!(false), "{out}");
+    assert_eq!(out["error"], json!("技能考试要给 skill_id"), "{out}");
+
+    // 2) An unknown exam kind is rejected too (no execution path is reached).
+    let out = registry
+        .call(
+            &app.ctx,
+            "farm",
+            "auto_exam",
+            json!({"acct": "aaaa_test", "kind": "nonsense"}),
+            "farm",
+        )
+        .await;
+    assert_eq!(out["ok"], json!(false), "{out}");
+    assert!(
+        out["error"].as_str().is_some_and(|e| e.contains("无效的考试类型")),
+        "{out}"
+    );
+
+    // 3) The same bad call through MCP `tools/call` must be an error result, not
+    //    a silent success.
+    let mcp = mingyue_core::McpServer::new(
+        app.ctx.clone(),
+        Arc::new(registry),
+        "http://127.0.0.1:0/mcp",
+        state_dir.join("mcp.json"),
+    );
+    let tok = mcp.token();
+    let outcome = mcp
+        .handle_post(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+            }),
+            Some(&tok),
+            false,
+        )
+        .await;
+    let sid = outcome.session_id.expect("initialize must open a session");
+    // The lane must be possessed first, otherwise `tools/call` is rejected with a
+    // lease error before argument validation ever runs.
+    let possess = mcp
+        .handle_post(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "possess", "arguments": {"agent": "farm"}}
+            }),
+            Some(&sid),
+            false,
+        )
+        .await;
+    let possess = possess.body.expect("possess must answer");
+    assert_eq!(possess["result"]["isError"], json!(false), "{possess}");
+
+    let outcome = mcp
+        .handle_post(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "auto_exam", "arguments": {"agent": "farm", "acct": "aaaa_test", "kind": "skill"}}
+            }),
+            Some(&sid),
+            false,
+        )
+        .await;
+    let body = outcome.body.expect("tools/call must answer");
+    assert_eq!(body["result"]["isError"], json!(true), "{body}");
+    assert_eq!(
+        body["result"]["structuredContent"]["error"],
+        json!("技能考试要给 skill_id"),
+        "{body}"
+    );
 }

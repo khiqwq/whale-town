@@ -124,6 +124,62 @@ pub struct Resident {
     pub stay_awake_until: f64,
 }
 
+// 暖快照白名单字段的内部标记（非输入值，仅用于 `WARM_SNAPSHOT_FIELDS` 分派）。
+pub const WARM_RID: &str = "rid";
+pub const WARM_NICKNAME: &str = "nickname";
+pub const WARM_BLOCK: &str = "block";
+pub const WARM_STATUS: &str = "status";
+pub const WARM_COINS: &str = "coins";
+pub const WARM_TC: &str = "tc";
+pub const WARM_HUNGER: &str = "hunger";
+pub const WARM_WEIGHT: &str = "weight";
+pub const WARM_MAX_WEIGHT: &str = "max_weight";
+pub const WARM_INV: &str = "inv";
+pub const WARM_GOODS: &str = "goods";
+pub const WARM_SKILLS: &str = "skills";
+pub const WARM_GRIDS: &str = "grids";
+pub const WARM_SEEDS: &str = "seeds";
+pub const WARM_PLOTS: &str = "plots";
+pub const WARM_ITEMS: &str = "items";
+pub const WARM_EQUIPPED: &str = "equipped";
+pub const WARM_TRIP_COUNTS: &str = "trip_counts";
+pub const WARM_RECENT_MEALS: &str = "recent_meals";
+pub const WARM_TRADE_UNLOCKED: &str = "trade_unlocked";
+pub const WARM_GATHER_COUNT: &str = "gather_count";
+pub const WARM_ACTIVE_QUESTS: &str = "active_quests";
+pub const WARM_RECLAIM_SITES: &str = "reclaim_sites";
+pub const WARM_AUTO_PAY_TAX: &str = "auto_pay_tax";
+pub const WARM_MERCHANT_BAN_SEC: &str = "merchant_ban_sec";
+
+/// `(JSON 键, 分派标记)`；只有列出的键会被 `apply_warm_snapshot` 读取，顺序即应用顺序。
+pub const WARM_SNAPSHOT_FIELDS: &[(&str, &str)] = &[
+    (WARM_RID, WARM_RID),
+    (WARM_NICKNAME, WARM_NICKNAME),
+    (WARM_BLOCK, WARM_BLOCK),
+    (WARM_STATUS, WARM_STATUS),
+    (WARM_COINS, WARM_COINS),
+    (WARM_TC, WARM_TC),
+    (WARM_HUNGER, WARM_HUNGER),
+    (WARM_WEIGHT, WARM_WEIGHT),
+    (WARM_MAX_WEIGHT, WARM_MAX_WEIGHT),
+    (WARM_INV, WARM_INV),
+    (WARM_GOODS, WARM_GOODS),
+    (WARM_SKILLS, WARM_SKILLS),
+    (WARM_GRIDS, WARM_GRIDS),
+    (WARM_SEEDS, WARM_SEEDS),
+    (WARM_PLOTS, WARM_PLOTS),
+    (WARM_ITEMS, WARM_ITEMS),
+    (WARM_EQUIPPED, WARM_EQUIPPED),
+    (WARM_TRIP_COUNTS, WARM_TRIP_COUNTS),
+    (WARM_RECENT_MEALS, WARM_RECENT_MEALS),
+    (WARM_TRADE_UNLOCKED, WARM_TRADE_UNLOCKED),
+    (WARM_GATHER_COUNT, WARM_GATHER_COUNT),
+    (WARM_ACTIVE_QUESTS, WARM_ACTIVE_QUESTS),
+    (WARM_RECLAIM_SITES, WARM_RECLAIM_SITES),
+    (WARM_AUTO_PAY_TAX, WARM_AUTO_PAY_TAX),
+    (WARM_MERCHANT_BAN_SEC, WARM_MERCHANT_BAN_SEC),
+];
+
 impl Resident {
     pub fn new(slug: impl Into<String>, lane: impl Into<String>) -> Self {
         let s = slug.into();
@@ -337,91 +393,144 @@ impl Resident {
         d
     }
 
+    /// 从 `roster_snapshots.json` 的暖快照恢复字段；只解析白名单键（见 `WARM_SNAPSHOT_FIELDS`），
+    /// 未知键一律忽略，缺失键保留 `Resident::new` 的默认值。
     pub fn apply_warm_snapshot(&mut self, sn: &Map<String, Value>) {
-        if let Some(v) = sn.get("rid").and_then(Value::as_str) {
-            self.rid = Some(v.to_string());
-        }
-        if let Some(v) = sn.get("nickname").and_then(Value::as_str) {
-            self.nickname = v.to_string();
-        }
-        if let Some(v) = sn.get("block").and_then(Value::as_str) {
-            self.block = Some(v.to_string());
-        }
-        if let Some(v) = sn.get("status").and_then(Value::as_str) {
-            self.status = if v == "error" {
-                "unknown".to_string()
-            } else {
-                v.to_string()
-            };
-        }
-        if let Some(v) = sn.get("coins").and_then(Value::as_i64) {
-            self.coins = Some(v);
-        }
-        if let Some(v) = sn.get("tc").and_then(Value::as_i64) {
-            self.tc = Some(v);
-        }
-        if let Some(v) = sn.get("hunger").and_then(Value::as_f64) {
-            self.hunger = Some(v);
-        }
-        if let Some(v) = sn.get("weight").and_then(Value::as_i64) {
-            self.weight = Some(v);
-        }
-        if let Some(v) = sn.get("max_weight").and_then(Value::as_i64) {
-            self.max_weight = Some(v);
-        }
-        if let Some(inv) = sn.get("inv").and_then(|x| serde_json::from_value(x.clone()).ok()) {
-            self.inv = inv;
-        }
-        if let Some(goods) = sn.get("goods").and_then(|x| serde_json::from_value(x.clone()).ok()) {
-            self.goods = goods;
-        }
-        if let Some(skills) = sn.get("skills").and_then(|x| serde_json::from_value(x.clone()).ok()) {
-            self.skills = skills;
-        }
-        if let Some(arr) = sn.get("grids").and_then(Value::as_array) {
-            self.grids = arr.clone();
-        }
-        if let Some(arr) = sn.get("seeds").and_then(Value::as_array) {
-            self.seeds = arr.clone();
-        }
-        if let Some(arr) = sn.get("plots").and_then(Value::as_array) {
-            self.plots = arr.clone();
-        }
-        if let Some(arr) = sn.get("items").and_then(Value::as_array) {
-            self.items = arr.clone();
-        }
-        if let Some(arr) = sn.get("equipped").and_then(Value::as_array) {
-            self.equipped = arr.clone();
-        }
-        if let Some(tc) = sn
-            .get("trip_counts")
-            .and_then(|x| serde_json::from_value(x.clone()).ok())
-        {
-            self.trip_counts = tc;
-        }
-        if let Some(rm) = sn
-            .get("recent_meals")
-            .and_then(|x| serde_json::from_value(x.clone()).ok())
-        {
-            self.recent_meals = rm;
-        }
-        if let Some(b) = sn.get("trade_unlocked").and_then(Value::as_bool) {
-            self.trade_unlocked = Some(b);
-        }
-        if let Some(gc) = sn.get("gather_count").and_then(Value::as_i64) {
-            self.gather_count = Some(gc);
-        }
-        if let Some(arr) = sn.get("active_quests").and_then(Value::as_array) {
-            self.active_quests = arr.clone();
-        }
-        if let Some(arr) = sn.get("reclaim_sites").and_then(Value::as_array) {
-            self.reclaim_sites = arr.clone();
-        }
-        if let Some(b) = sn.get("auto_pay_tax").and_then(Value::as_bool) {
-            self.auto_pay_tax = Some(b);
-        }
-        if let Some(sec) = sn.get("merchant_ban_sec").and_then(Value::as_i64) {
-            self.merchant_ban_sec = sec;
+        for &(key, field) in WARM_SNAPSHOT_FIELDS {
+            // `field` 是内部常量映射，不会来自输入。
+            let Some(v) = sn.get(key) else { continue };
+            match field {
+                WARM_RID => {
+                    if let Some(s) = v.as_str() {
+                        self.rid = Some(s.to_string());
+                    }
+                }
+                WARM_NICKNAME => {
+                    if let Some(s) = v.as_str() {
+                        self.nickname = s.to_string();
+                    }
+                }
+                WARM_BLOCK => {
+                    if let Some(s) = v.as_str() {
+                        self.block = Some(s.to_string());
+                    }
+                }
+                WARM_STATUS => {
+                    if let Some(s) = v.as_str() {
+                        self.status = if s == "error" {
+                            "unknown".to_string()
+                        } else {
+                            s.to_string()
+                        };
+                    }
+                }
+                WARM_COINS => {
+                    if let Some(n) = v.as_i64() {
+                        self.coins = Some(n);
+                    }
+                }
+                WARM_TC => {
+                    if let Some(n) = v.as_i64() {
+                        self.tc = Some(n);
+                    }
+                }
+                WARM_HUNGER => {
+                    if let Some(n) = v.as_f64() {
+                        self.hunger = Some(n);
+                    }
+                }
+                WARM_WEIGHT => {
+                    if let Some(n) = v.as_i64() {
+                        self.weight = Some(n);
+                    }
+                }
+                WARM_MAX_WEIGHT => {
+                    if let Some(n) = v.as_i64() {
+                        self.max_weight = Some(n);
+                    }
+                }
+                WARM_INV => {
+                    if let Ok(x) = serde_json::from_value(v.clone()) {
+                        self.inv = x;
+                    }
+                }
+                WARM_GOODS => {
+                    if let Ok(x) = serde_json::from_value(v.clone()) {
+                        self.goods = x;
+                    }
+                }
+                WARM_SKILLS => {
+                    if let Ok(x) = serde_json::from_value(v.clone()) {
+                        self.skills = x;
+                    }
+                }
+                WARM_GRIDS => {
+                    if let Some(a) = v.as_array() {
+                        self.grids = a.clone();
+                    }
+                }
+                WARM_SEEDS => {
+                    if let Some(a) = v.as_array() {
+                        self.seeds = a.clone();
+                    }
+                }
+                WARM_PLOTS => {
+                    if let Some(a) = v.as_array() {
+                        self.plots = a.clone();
+                    }
+                }
+                WARM_ITEMS => {
+                    if let Some(a) = v.as_array() {
+                        self.items = a.clone();
+                    }
+                }
+                WARM_EQUIPPED => {
+                    if let Some(a) = v.as_array() {
+                        self.equipped = a.clone();
+                    }
+                }
+                WARM_TRIP_COUNTS => {
+                    if let Ok(x) = serde_json::from_value(v.clone()) {
+                        self.trip_counts = x;
+                    }
+                }
+                WARM_RECENT_MEALS => {
+                    if let Ok(x) = serde_json::from_value(v.clone()) {
+                        self.recent_meals = x;
+                    }
+                }
+                WARM_TRADE_UNLOCKED => {
+                    if let Some(b) = v.as_bool() {
+                        self.trade_unlocked = Some(b);
+                    }
+                }
+                WARM_GATHER_COUNT => {
+                    if let Some(n) = v.as_i64() {
+                        self.gather_count = Some(n);
+                    }
+                }
+                WARM_ACTIVE_QUESTS => {
+                    if let Some(a) = v.as_array() {
+                        self.active_quests = a.clone();
+                    }
+                }
+                WARM_RECLAIM_SITES => {
+                    if let Some(a) = v.as_array() {
+                        self.reclaim_sites = a.clone();
+                    }
+                }
+                WARM_AUTO_PAY_TAX => {
+                    if let Some(b) = v.as_bool() {
+                        self.auto_pay_tax = Some(b);
+                    }
+                }
+                WARM_MERCHANT_BAN_SEC => {
+                    if let Some(n) = v.as_i64() {
+                        self.merchant_ban_sec = n;
+                    }
+                }
+                _ => {}
+            }
         }
         self.detail_at = 0.0;
     }

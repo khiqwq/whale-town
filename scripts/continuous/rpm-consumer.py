@@ -384,7 +384,8 @@ def _append_jobs(rows: Iterable[dict[str, Any]]) -> int:
 
 def compact_if_needed(jobs: dict[str, dict[str, Any]]) -> None:
     try:
-        lines = sum(1 for _ in open(JOBS_PATH, encoding="utf-8", errors="replace"))
+        with open(JOBS_PATH, encoding="utf-8", errors="replace") as fh:
+            lines = sum(1 for _ in fh)
     except OSError:
         return
     if lines <= max(1000, 3 * len(jobs)):
