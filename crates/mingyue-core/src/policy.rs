@@ -6,8 +6,12 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use wt_wo::atomic_write_str;
+
+/// Count of `Policy::get` calls whose key was neither stored nor in the defaults (typos).
+static POLICY_MISS: AtomicU64 = AtomicU64::new(0);
 
 fn grid_find_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -122,9 +126,18 @@ impl Policy {
 
     pub fn get(&self, key: &str) -> Value {
         let g = self.data.read();
-        g.get(key)
-            .cloned()
-            .unwrap_or_else(|| default_policy_map().remove(key).unwrap_or(Value::Null))
+        match g.get(key) {
+            Some(v) => v.clone(),
+            None => {
+                let fallback = default_policy_map().remove(key).unwrap_or(Value::Null);
+                // Unknown key (typo or missing default): keep returning null, but make it visible.
+                if fallback.is_null() {
+                    let n = POLICY_MISS.fetch_add(1, Ordering::Relaxed) + 1;
+                    eprintln!("mingyue: policy get: unknown key {key:?} (policy_miss={n})");
+                }
+                fallback
+            }
+        }
     }
 
     pub fn get_bool(&self, key: &str) -> bool {
