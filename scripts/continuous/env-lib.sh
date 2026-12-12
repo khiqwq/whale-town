@@ -130,9 +130,11 @@ _whale_apply_defaults() {
     key="${pair%%=*}"
     val="${pair#*=}"
     if [[ -z "${!key:-}" ]]; then
-      printf -v "$key" '%s' "$val" 2>/dev/null || continue
+      # Report (key + reason only, never the value) instead of silently
+      # dropping the default.
+      printf -v "$key" '%s' "$val" || { echo "env-lib: could not set default $key: printf -v failed" >&2; continue; }
     fi
-    export "$key" 2>/dev/null || true
+    export "$key" || echo "env-lib: could not export default $key: export failed" >&2
   done <<<"$_WHALE_ENV_DEFAULTS"
   _whale_clamp_min DSH_RUN_TIMEOUT_SEC 60
 }
