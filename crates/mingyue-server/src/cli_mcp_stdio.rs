@@ -16,6 +16,10 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 
+/// Upper bound for one stdout line write. If the host stops draining our pipe, the line is
+/// dropped (with a structured stderr log) instead of wedging the bridge forever.
+const STDOUT_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct BridgeState {
     mcp_file: PathBuf,
     url_override: Option<String>,
@@ -24,7 +28,7 @@ struct BridgeState {
     session_id: RwLock<Option<String>>,
     cached_init_params: RwLock<Value>,
     rehandshaking: AsyncMutex<()>,
-    stdout_lock: parking_lot::Mutex<()>,
+    stdout_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl BridgeState {
@@ -72,25 +76,55 @@ impl BridgeState {
         Ok((url, tok))
     }
 
-    fn write_stdout_line(&self, val: &Value) {
+    async fn write_stdout_line(self: &Arc<Self>, val: &Value) {
         let t0 = std::time::Instant::now();
-        if let Ok(line) = serde_json::to_string(val) {
-            let _g = self.stdout_lock.lock();
-            let mut out = io::stdout().lock();
-            let _ = writeln!(out, "{line}");
-            let _ = out.flush();
-        }
+        let drop_reason = self.write_stdout_line_blocking(val);
         // Observability only: structured stderr log, never touches the stdout JSON-RPC protocol.
-        eprintln!(
-            "{}",
-            json!({
-                "bridge": "mcp-stdio",
-                "dir": "out",
-                "method": val.get("method").and_then(Value::as_str),
-                "id": val.get("id"),
-                "us": t0.elapsed().as_micros() as u64,
-            })
-        );
+        let mut rec = json!({
+            "bridge": "mcp-stdio",
+            "dir": "out",
+            "method": val.get("method").and_then(Value::as_str),
+            "id": val.get("id"),
+            "us": t0.elapsed().as_micros() as u64,
+        });
+        if let Some(r) = drop_reason {
+            rec["dropped"] = json!(r);
+        }
+        eprintln!("{rec}");
+    }
+
+    /// Synchronous, guard-scoped write. The blocking `std::io` write runs on a dedicated thread
+    /// holding the cross-thread stdout lock, so no lock guard ever crosses an `await` and the
+    /// `tokio::spawn`ed callers stay `Send`. A host that stops draining stdout cannot wedge the
+    /// bridge past [`STDOUT_WRITE_TIMEOUT`]; the line is then dropped and the reason logged.
+    fn write_stdout_line_blocking(self: &Arc<Self>, val: &Value) -> Option<&'static str> {
+        let line = match serde_json::to_string(val) {
+            Ok(l) => l,
+            Err(_) => return Some("encode_error"),
+        };
+        let mut buf = line.into_bytes();
+        buf.push(b'\n');
+        let (tx, rx) = std::sync::mpsc::channel();
+        let this = Arc::clone(self);
+        let handle = std::thread::Builder::new()
+            .name("mcp-stdio-writer".into())
+            .spawn(move || {
+                let _g = this.stdout_lock.blocking_lock();
+                let mut out = io::stdout().lock();
+                let res = out
+                    .write_all(&buf)
+                    .and_then(|_| out.flush())
+                    .map_err(|e| if e.kind() == io::ErrorKind::BrokenPipe { "broken_pipe" } else { "io_error" });
+                let _ = tx.send(res);
+            });
+        if handle.is_err() {
+            return Some("spawn_error");
+        }
+        match rx.recv_timeout(STDOUT_WRITE_TIMEOUT) {
+            Ok(Ok(())) => None,
+            Ok(Err(reason)) => Some(reason),
+            Err(_) => Some("write_timeout"),
+        }
     }
 
     async fn post_once(
@@ -170,7 +204,7 @@ impl BridgeState {
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32000, "message": e }
-                    }));
+                    })).await;
                 }
                 return;
             }
@@ -202,7 +236,7 @@ impl BridgeState {
                     return;
                 }
                 if let Ok(parsed) = serde_json::from_str::<Value>(&raw_body) {
-                    self.write_stdout_line(&parsed);
+                    self.write_stdout_line(&parsed).await;
                 } else if let Some(id) = id_opt {
                     self.write_stdout_line(&json!({
                         "jsonrpc": "2.0",
@@ -211,7 +245,7 @@ impl BridgeState {
                             "code": -32603,
                             "message": format!("HTTP {status}: {}", raw_body.chars().take(300).collect::<String>())
                         }
-                    }));
+                    })).await;
                 }
             }
             Err(err) => {
@@ -220,7 +254,7 @@ impl BridgeState {
                         "jsonrpc": "2.0",
                         "id": id,
                         "error": { "code": -32000, "message": err }
-                    }));
+                    })).await;
                 }
             }
         }
@@ -250,7 +284,7 @@ pub async fn run_mcp_stdio(url_override: Option<String>, full_tools: bool) -> i3
             "clientInfo": { "name": "mingyue-mcp-stdio", "version": env!("CARGO_PKG_VERSION") }
         })),
         rehandshaking: AsyncMutex::new(()),
-        stdout_lock: parking_lot::Mutex::new(()),
+        stdout_lock: Arc::new(tokio::sync::Mutex::new(())),
     });
 
     let stdin = tokio::io::stdin();
@@ -263,11 +297,11 @@ pub async fn run_mcp_stdio(url_override: Option<String>, full_tools: bool) -> i3
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
-            state.write_stdout_line(&json!({
+            Arc::clone(&state).write_stdout_line(&json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": { "code": -32700, "message": "Parse error" }
-            }));
+            })).await;
             continue;
         };
 
