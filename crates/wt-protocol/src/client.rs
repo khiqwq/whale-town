@@ -608,12 +608,14 @@ impl fmt::Debug for WhaleClient {
 impl WhaleClient {
     /// Build a pooled `WhaleClient` with `gzip`, HTTP/1.1 & HTTP/2 keep-alive, `pool_max_idle_per_host(32)`,
     /// and `tcp_nodelay(true)`.
-    pub fn new(config: ClientConfig) -> Result<Self, reqwest::Error> {
+    pub fn new(config: ClientConfig) -> anyhow::Result<Self> {
         let mut default_headers = HeaderMap::new();
         default_headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-        if let Ok(ua) = HeaderValue::from_str(&config.user_agent) {
-            default_headers.insert(USER_AGENT, ua);
-        }
+        // An invalid UA is a config error: surface it now instead of silently
+        // sending requests with the default UA and retrying.
+        let ua = HeaderValue::from_str(&config.user_agent)
+            .map_err(|e| anyhow::anyhow!("invalid user_agent {:?}: {e}", config.user_agent))?;
+        default_headers.insert(USER_AGENT, ua);
 
         let http = Client::builder()
             .default_headers(default_headers)
