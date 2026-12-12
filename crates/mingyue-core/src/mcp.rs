@@ -593,11 +593,15 @@ impl McpServer {
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             return Err((-32602, "Missing tool name".to_string()));
         };
-        let args = params
-            .get("arguments")
-            .cloned()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        // 缺省/`null` 视为无参数；显式传入非对象（数组/字符串/数字）则按 JSON-RPC
+        // 规范返回 -32602，避免非法入参被静默吞成 `{}`。
+        let args = match params.get("arguments") {
+            None | Some(Value::Null) => json!({}),
+            Some(v) if v.is_object() => v.clone(),
+            Some(_) => {
+                return Err((-32602, "Invalid params: arguments must be an object".to_string()))
+            }
+        };
 
         let out = match name {
             "list_agents" => self.tool_list_agents(),
