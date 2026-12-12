@@ -245,7 +245,7 @@ PROMPTS = [
     },
     {
         "tag": "market",
-        "prompt": "集市侦察字段：listings,merchant_bids,road_subsidy 各一句。",
+        "prompt": "集市侦察字段：listings,merchants,road_subsidy 各一句。",
     },
     {
         "tag": "risk",
