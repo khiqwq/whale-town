@@ -456,7 +456,9 @@ impl Engine {
         let seq = self.counter.fetch_add(1, Ordering::Relaxed);
         let mmdd = Local::now().format("%m%d");
         let ts5 = (now_sec() as u64) % 100_000;
-        format!("WO-{mmdd}-{lane}-{ts5:05}{:02}", seq % 100)
+        // Use the full counter (not `seq % 100`) so IDs stay unique past 100 WO/s;
+        // the timestamp suffix alone only has 100k-second resolution.
+        format!("WO-{mmdd}-{lane}-{ts5:05}-{seq}")
     }
 
     /// Returns `(is_full, total_rubber, cap, warehouse_gid)`.
