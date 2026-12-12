@@ -1646,12 +1646,15 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
     let world = Arc::new(Mutex::new(MockTownState::new_default()));
     let base_url = spawn_mock_town(world.clone()).await;
 
-    let cfg = WoConfig::from_env()
+    // `run_timeout()` defaults to `client_config.timeout * 10`; pin the base timeout so an
+    // ambient `WT_TIMEOUT` can never trip the wall-clock bound and flip this test to `FAIL_TIMEOUT`.
+    let mut cfg = WoConfig::from_env()
         .with_repo_root(&tmp)
         .with_cred_dir(&cred_dir)
         .with_state_dir(&state_dir)
         .with_base_url(&base_url)
         .with_backoff_scale(0.01);
+    cfg.client_config.timeout = std::time::Duration::from_secs(30);
     let exec = WoExecutor::new(cfg.clone()).unwrap();
 
     // 1. `NOT_EXECUTOR` when `executor_authorized == Some(false)`
@@ -2289,6 +2292,86 @@ async fn test_executor_end_to_end_idempotency_retries_guards_sleep_and_check_fix
         check_receipt("WO-CLI-001", Some(&fleet_mismatch_file), &cfg).verdict,
         CheckVerdict::Suspect
     );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+// ============================================================================
+// check.rs: wall-clock timeout of `wo run` (`run_timeout()` + `FAIL_TIMEOUT` / exit 3)
+// ============================================================================
+
+#[tokio::test]
+async fn test_run_cli_run_reports_fail_timeout_when_execution_exceeds_wall_clock() {
+    let tmp = temp_test_dir("timeout");
+    let cred_dir = tmp.join("credentials");
+    write_test_creds(&cred_dir);
+
+    // Mock server that accepts connections but never answers: every `GET /me` hangs until the
+    // client's own per-request timeout fires, so `run_locked` takes far longer than 1s.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let wo_file = tmp.join("WO-TIMEOUT-001.json");
+    fs::write(
+        &wo_file,
+        serde_json::to_string_pretty(&make_order(
+            "WO-TIMEOUT-001",
+            "mfarm",
+            json!([{"gather": {}}]),
+            json!([r#"me.block == "6,4""#]),
+            json!(["delta(inv.ore) >= 0"]),
+            "超时测试 tape:timeout",
+            None,
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let cfg = WoConfig::from_env()
+        .with_repo_root(&tmp)
+        .with_cred_dir(&cred_dir)
+        .with_state_dir(&tmp.join("state"))
+        .with_base_url(&base_url);
+    // The bound must really be the 1s wall clock, not `client_config.timeout * 10`.
+    std::env::set_var("WO_RUN_TIMEOUT_SECS", "1");
+    assert_eq!(
+        cfg.run_timeout(),
+        Some(std::time::Duration::from_secs(1)),
+        "WO_RUN_TIMEOUT_SECS must override the client-derived default"
+    );
+
+    std::env::set_var("WTX_ACTOR", "mfarm");
+    let started = std::time::Instant::now();
+    let code = run_cli_run(&wo_file, false, &cfg).await;
+    let elapsed = started.elapsed();
+    std::env::remove_var("WTX_ACTOR");
+    std::env::remove_var("WO_RUN_TIMEOUT_SECS");
+
+    // Exit code 3 == wall-clock timeout; the call must return as soon as the bound fires
+    // instead of waiting for the 30s per-request HTTP timeout.
+    assert_eq!(code, 3, "timed-out `wo run` must exit with 3");
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "run_cli_run returned after {elapsed:?}, i.e. it did not honour the 1s bound"
+    );
+    // A timeout must not leave a receipt behind (the run never finished)...
+    assert!(!cfg.paths.receipt_path("WO-TIMEOUT-001", false).exists());
+    // ...and must not be recorded as a counted attempt (no `FAIL_TIMEOUT` in `.attempts.jsonl`),
+    // so a later retry is neither blocked by the changed-sha check nor escalated.
+    let attempts = cfg.paths.attempts_path("WO-TIMEOUT-001");
+    if attempts.exists() {
+        let log = fs::read_to_string(&attempts).unwrap();
+        assert!(
+            !log.contains("FAIL_TIMEOUT"),
+            "aborted run must not be logged as an attempt: {log}"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }
