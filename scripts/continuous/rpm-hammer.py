@@ -473,16 +473,31 @@ def _cached_lines(path: str) -> list[str] | None:
     return lines
 
 
+_root_real: str | None = None
+
+
 def resolve_repo_path(path: str) -> str:
     """Resolve a repo-relative path against ROOT, never against the CWD.
 
     The hammer is started from several places (supervisor, .runtime copy,
     manual run); a CWD-relative open() would silently find no file and drop
     every grounded prompt back to a guess.
+
+    The result is realpath'd and must stay under ROOT: a symlinked .runtime
+    copy or a ``..`` in a pool entry would otherwise read a different file
+    than the one the prompt names, without any error.
     """
-    if os.path.isabs(path):
-        return path
-    return os.path.join(ROOT, path)
+    global _root_real
+    if _root_real is None:
+        _root_real = os.path.realpath(ROOT)
+    root = _root_real
+    candidate = path if os.path.isabs(path) else os.path.join(root, path)
+    real = os.path.realpath(candidate)
+    if real != root and not real.startswith(root + os.sep):
+        raise ValueError(
+            "path escapes ROOT=%s: %r -> %s" % (root, path, real)
+        )
+    return real
 
 
 def file_excerpt(path: str, start_line: int) -> str:
