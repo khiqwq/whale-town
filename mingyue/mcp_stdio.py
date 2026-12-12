@@ -48,7 +48,10 @@ def conf():
     try:
         with io.open(p, encoding="utf-8-sig") as f:
             d = json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        # 读不到配置就回落到默认值；但要说一声，否则 "token 不对" 会被当成服务器问题排查。
+        # 只能写 stderr：stdout 是 MCP 的 JSON-RPC 通道，掺一行字就废了。
+        print(f"mingyue mcp-stdio: 读不了配置 {p}: {exc}", file=sys.stderr, flush=True)
         d = {}
     url = os.environ.get("MINGYUE_MCP_URL") or d.get("url") or "http://127.0.0.1:8787/mcp"
     if os.environ.get("MINGYUE_MCP_TOOLS") == "full" and "tools=full" not in url:
