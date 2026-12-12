@@ -218,13 +218,14 @@ impl Memory {
     }
 
     /// Finalize journal compression using either an LLM-generated summary or deterministic fallback truncation.
+    /// Returns the summary that was persisted (clipped to `SUMMARY_MAX`).
     pub fn finish_compression(
         &self,
         lane: &str,
         old_summary: &str,
         lines: &[String],
         llm_summary: Option<String>,
-    ) {
+    ) -> String {
         let merged = llm_summary
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
@@ -259,23 +260,21 @@ impl Memory {
                 .and_then(Value::as_i64)
                 .unwrap_or(0)
                 + 1;
-            entry.insert("summary".to_string(), Value::String(clipped_summary));
+            entry.insert("summary".to_string(), Value::String(clipped_summary.clone()));
             entry.insert("journal".to_string(), Value::Array(kept));
             entry.insert("compressions".to_string(), json!(comp));
             entry.clone()
         };
         self.save_entry(lane, &snap);
         self.dirty.bump_state();
+        clipped_summary
     }
 
     /// Convenience synchronous conclusion append (used on `possess` release).
-    pub fn add_conclusion_sync(&self, lane: &str, text: &str) -> bool {
-        if let Some((old_summary, lines)) = self.push_conclusion_check_compress(lane, text) {
-            self.finish_compression(lane, &old_summary, &lines, None);
-            true
-        } else {
-            false
-        }
+    /// Returns the post-compression summary when the journal was compressed, otherwise `None`.
+    pub fn add_conclusion_sync(&self, lane: &str, text: &str) -> Option<String> {
+        let (old_summary, lines) = self.push_conclusion_check_compress(lane, text)?;
+        Some(self.finish_compression(lane, &old_summary, &lines, None))
     }
 
     pub fn render(&self, lane: &str) -> String {
@@ -604,7 +603,8 @@ mod tests {
             .map(|i| format!("0101 00:0{i} line-{i}"))
             .collect();
         let llm = format!("  {}  ", "L".repeat(SUMMARY_MAX + 50));
-        mem.finish_compression("hub", "OLD-SUM", &lines, Some(llm));
+        let ret = mem.finish_compression("hub", "OLD-SUM", &lines, Some(llm));
+        assert_eq!(ret.chars().count(), SUMMARY_MAX, "finish_compression must return the persisted summary");
 
         let doc = mem.get("hub");
         let sum = doc.get("summary").and_then(Value::as_str).unwrap_or("");
@@ -647,13 +647,14 @@ mod tests {
         mem.clear("hub");
         let many: Vec<String> = (0..JOURNAL_MAX).map(|i| format!("{:0>80}", format!("e{i}"))).collect();
         let old = "o".repeat(SUMMARY_MAX);
-        mem.finish_compression("hub", &old, &many, None);
+        let ret = mem.finish_compression("hub", &old, &many, None);
         let sum = mem
             .get("hub")
             .get("summary")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
+        assert_eq!(ret, sum, "finish_compression must return the persisted summary");
         assert_eq!(sum.chars().count(), SUMMARY_MAX, "fallback must clip to SUMMARY_MAX");
         assert!(!sum.starts_with('o'), "old_summary head must be dropped, got: {sum}");
         assert!(sum.ends_with(&many[7]), "tail of merged summary must be kept, got: {sum}");
