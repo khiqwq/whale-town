@@ -933,7 +933,11 @@ fn handle_sse_stream(
         initial_buf.push_str("\n\n");
     }
     let mut max_sent = cursor;
-    for ev in srv.app.ctx.bus.after(cursor, 300, None, None) {
+    // Size the replay burst to the actual backlog so a client resuming from a stale
+    // cursor drains it in one frame instead of 300-event chunks. Clamped to >=1 since
+    // `after()` treats `limit` as "newest N", not "all".
+    let replay_limit = usize::try_from(cur_seq.saturating_sub(cursor)).unwrap_or(usize::MAX);
+    for ev in srv.app.ctx.bus.after(cursor, replay_limit, None, None) {
         let seq = ev.get("seq").and_then(Value::as_u64).unwrap_or(0);
         if seq > max_sent {
             max_sent = seq;
