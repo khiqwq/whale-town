@@ -96,6 +96,7 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
     let dash = cfg.get("dashboard").and_then(Value::as_object);
     let host = opts
         .host
+        .clone()
         .or_else(|| {
             dash.and_then(|d| d.get("host"))
                 .and_then(Value::as_str)
@@ -151,24 +152,7 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         None
     };
 
-    let app_opts = AppOptions {
-        repo_root: data_root.clone(),
-        data_dir: opts.data_dir.clone(),
-        config_file: None,
-        secrets_file: None,
-        state_dir: None,
-        cred_dir: None,
-        mcp_token_file: None,
-        demo: opts.demo,
-        demo_speed: opts.demo_speed,
-        mode_override: if opts.live {
-            Some("live".to_string())
-        } else {
-            None
-        },
-        no_llm: opts.no_llm,
-        advertised_mcp_url: format!("http://{host}:{port}/mcp"),
-    };
+    let app_opts = build_app_options(&opts, &data_root, &host, port);
 
     let app = MingyueApp::start(app_opts).await?;
 
@@ -213,7 +197,59 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
     Ok(())
 }
 
+/// Build the `AppOptions` passed to `MingyueApp::start`; `--live` pins the mode override.
+fn build_app_options(
+    opts: &ServeLaunchOptions,
+    data_root: &std::path::Path,
+    host: &str,
+    port: u16,
+) -> AppOptions {
+    AppOptions {
+        repo_root: data_root.to_path_buf(),
+        data_dir: opts.data_dir.clone(),
+        config_file: None,
+        secrets_file: None,
+        state_dir: None,
+        cred_dir: None,
+        mcp_token_file: None,
+        demo: opts.demo,
+        demo_speed: opts.demo_speed,
+        mode_override: if opts.live {
+            Some("live".to_string())
+        } else {
+            None
+        },
+        no_llm: opts.no_llm,
+        advertised_mcp_url: format!("http://{host}:{port}/mcp"),
+    }
+}
+
 /// One-shot `metadata` probe: `true` only for an existing directory.
 fn is_dir_cached(path: &std::path::Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_options_mode_override_follows_live_flag() {
+        let root = std::path::Path::new("/tmp/mingyue-root");
+
+        let live = ServeLaunchOptions {
+            live: true,
+            ..ServeLaunchOptions::default()
+        };
+        let live_opts = build_app_options(&live, root, "127.0.0.1", 8787);
+        assert_eq!(live_opts.mode_override.as_deref(), Some("live"));
+        assert_eq!(live_opts.advertised_mcp_url, "http://127.0.0.1:8787/mcp");
+
+        let demo = ServeLaunchOptions {
+            live: false,
+            ..ServeLaunchOptions::default()
+        };
+        let demo_opts = build_app_options(&demo, root, "127.0.0.1", 8787);
+        assert!(demo_opts.mode_override.is_none());
+    }
 }
