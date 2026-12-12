@@ -239,7 +239,7 @@ impl Possession {
 
         // Register Bus listener for 0.1ms instant wakeup on `wait(agent)`
         let weak_self = Arc::downgrade(&slf);
-        bus.add_listener(Arc::new(move |ev: &Value| {
+        let registered = bus.add_listener(Arc::new(move |ev: &Value| {
             if !is_news_event(ev) {
                 return;
             }
@@ -250,6 +250,7 @@ impl Possession {
                 p.notify_lane(lane);
             }
         }));
+        debug_assert!(registered, "bus listener registration refused (lock busy)");
 
         slf
     }

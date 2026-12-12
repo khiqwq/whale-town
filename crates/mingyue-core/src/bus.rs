@@ -88,8 +88,17 @@ impl Bus {
         self.seq.load(Ordering::Acquire)
     }
 
-    pub fn add_listener(&self, listener: BusListener) {
-        self.listeners.write().push(listener);
+    /// Register a listener. Non-blocking: if another thread currently holds the listeners
+    /// lock (e.g. a listener callback is still running inside `emit`), registration is
+    /// refused with `false` instead of stalling the caller.
+    pub fn add_listener(&self, listener: BusListener) -> bool {
+        match self.listeners.try_write() {
+            Some(mut g) => {
+                g.push(listener);
+                true
+            }
+            None => false,
+        }
     }
 
     fn rotate_path_if_needed(path: &Path, fh: &mut Option<File>) {
