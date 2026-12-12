@@ -112,11 +112,16 @@ ALLOW_DISCARD = _env_flag("RPM_ALLOW_DISCARD", False)
 RESPONSES_MAX_BYTES = max(
     1_000_000, _env_int("RPM_RESPONSES_MAX_BYTES", 32 * 1024 * 1024)
 )
+_raw_keep = _env_int("RPM_RESPONSES_KEEP_BYTES", 24 * 1024 * 1024)
+# keep >= max means every rotation rewrites nearly the whole file yet frees
+# nothing, so the file grows without bound and the disk thrashes.  Refuse to
+# start instead of silently clamping the operator's value away.
+RESPONSES_KEEP_INVALID = _raw_keep >= RESPONSES_MAX_BYTES
 RESPONSES_KEEP_BYTES = max(
     256_000,
     min(
         RESPONSES_MAX_BYTES - 1,
-        _env_int("RPM_RESPONSES_KEEP_BYTES", 24 * 1024 * 1024),
+        _raw_keep,
     ),
 )
 MAX_UNIQUE_PER_PROMPT = max(1, _env_int("RPM_MAX_UNIQUE_PER_PROMPT", 64))
@@ -2813,6 +2818,16 @@ def refresh_pool_file() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    # Checked before --selftest/--dry-run too: keep >= max makes rotation
+    # rewrite the whole file and free nothing, so refuse to start at all.
+    if RESPONSES_KEEP_INVALID:
+        print(
+            "rpm-hammer: RPM_RESPONSES_KEEP_BYTES "
+            f"({RESPONSES_KEEP_BYTES}) must be smaller than "
+            f"RPM_RESPONSES_MAX_BYTES ({RESPONSES_MAX_BYTES})",
+            file=sys.stderr,
+        )
+        return 2
     if "--selftest" in args:
         return selftest()
     if "--dry-run" in args:

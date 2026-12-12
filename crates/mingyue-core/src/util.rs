@@ -325,13 +325,19 @@ pub fn now_ms_f64() -> f64 {
     (now_sec() * 1000.0).round() / 1000.0
 }
 
+/// 非法/缺失时间戳（调用方常用 `unwrap_or(0.0)` 兜底）不再静默显示为「现在」，
+/// 统一落到 UTC 纪元 0（显示为 1970 或本机对应时刻），让坏数据一眼可见。
 fn local_dt(epoch_sec: f64) -> chrono::DateTime<Local> {
-    let secs = epoch_sec.floor() as i64;
-    let nsecs = ((epoch_sec - epoch_sec.floor()) * 1_000_000_000.0) as u32;
-    Local
-        .timestamp_opt(secs, nsecs.min(999_999_999))
-        .single()
-        .unwrap_or_else(Local::now)
+    fn at(epoch_sec: f64) -> Option<chrono::DateTime<Local>> {
+        if !epoch_sec.is_finite() {
+            return None;
+        }
+        let floor = epoch_sec.floor();
+        let secs = floor as i64;
+        let nsecs = ((epoch_sec - floor) * 1_000_000_000.0) as u32;
+        Local.timestamp_opt(secs, nsecs.min(999_999_999)).single()
+    }
+    at(epoch_sec).or_else(|| at(0.0)).unwrap_or_else(Local::now)
 }
 
 pub fn fmt_hhmm(epoch_sec: f64) -> String {
