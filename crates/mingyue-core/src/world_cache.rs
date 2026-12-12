@@ -13,6 +13,7 @@ use wt_wo::atomic_write_str;
 
 pub struct WorldCache {
     blocks_file: PathBuf,
+    seen_notices_file: PathBuf,
     last_blocks_save: Mutex<f64>,
     pub blocks: RwLock<BTreeMap<String, Value>>,
     pub market: RwLock<BTreeMap<String, Value>>,
@@ -40,15 +41,22 @@ impl WorldCache {
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
 
+        // Preload seen official-notice IDs so a restart does not re-push old notices.
+        let seen_notices_file = state_dir.join("seen_notices.json");
+        let seen_notices: HashSet<String> = read_json_file(&seen_notices_file)
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+
         Self {
             blocks_file,
+            seen_notices_file,
             last_blocks_save: Mutex::new(0.0),
             blocks: RwLock::new(blocks),
             market: RwLock::new(BTreeMap::new()),
             active_sellers_by_block: RwLock::new(HashMap::new()),
             merchant_items: RwLock::new(HashMap::new()),
             notices: RwLock::new(Vec::new()),
-            seen_notices: RwLock::new(HashSet::new()),
+            seen_notices: RwLock::new(seen_notices),
             forum_posts: RwLock::new(Vec::new()),
             forum_state: RwLock::new("未开始".to_string()),
             seen_posts: RwLock::new(None),
@@ -60,6 +68,19 @@ impl WorldCache {
             next_sweep: Mutex::new(HashMap::new()),
             sweep_notify: Notify::new(),
             dirty,
+        }
+    }
+
+    /// Persist the seen official-notice ID set (bounded, newest-kept).
+    pub fn save_seen_notices(&self) {
+        const CAP: usize = 2000;
+        let mut ids: Vec<String> = self.seen_notices.read().iter().cloned().collect();
+        if ids.len() > CAP {
+            ids.sort();
+            ids.drain(..ids.len() - CAP);
+        }
+        if let Ok(txt) = serde_json::to_string(&ids) {
+            let _ = atomic_write_str(&self.seen_notices_file, &txt);
         }
     }
 

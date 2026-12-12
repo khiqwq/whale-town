@@ -552,6 +552,7 @@ impl HubContext {
         };
 
         let items = extract_list(&resp, &["items", "notices"]);
+        let mut added_seen = false;
         for n in items {
             let Some(no) = n.as_object() else { continue };
             let nid = no
@@ -566,8 +567,8 @@ impl HubContext {
                         .map(|i| i.to_string())
                 })
                 .unwrap_or_default();
-            if !nid.is_empty() && !self.world.seen_notices.write().insert(nid) {
-                continue;
+            if !nid.is_empty() {
+                added_seen |= self.world.seen_notices.write().insert(nid);
             }
             self.world.notices.write().push(n.clone());
             let ver = no.get("version").and_then(Value::as_str).unwrap_or("").to_string();
@@ -593,7 +594,10 @@ impl HubContext {
                 .fire_all("notice", &format!("官方通知：{title}"), 10.0);
         }
         if !latest_id.is_empty() {
-            self.world.seen_notices.write().insert(latest_id);
+            added_seen |= self.world.seen_notices.write().insert(latest_id);
+        }
+        if added_seen {
+            self.world.save_seen_notices();
         }
     }
 
