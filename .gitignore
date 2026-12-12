@@ -31,6 +31,7 @@ tmp/
 # Build & Packaging Outputs (Rust / Windows EXE / Android APK)
 /target/
 /target-*/
+/.build.lock
 /dist/
 /release/
 *.apk
