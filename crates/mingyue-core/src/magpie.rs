@@ -80,11 +80,17 @@ pub fn plugins_file() -> PathBuf {
         .join("plugins.json")
 }
 
+/// Cached `PATH` lookup for the `magpie` binary (empty `PATH` / not-found results are cached too).
+fn magpie_on_path() -> Option<&'static PathBuf> {
+    static BIN: OnceLock<Option<PathBuf>> = OnceLock::new();
+    BIN.get_or_init(|| which_bin("magpie")).as_ref()
+}
+
 pub fn magpie_bin() -> Option<PathBuf> {
     if let Some(v) = std::env::var_os("MINGYUE_MAGPIE_BIN").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(v));
     }
-    which_bin("magpie")
+    magpie_on_path().cloned()
 }
 
 fn norm_path(p: &Path) -> String {

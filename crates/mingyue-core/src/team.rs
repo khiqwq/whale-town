@@ -1121,7 +1121,11 @@ impl GoalParser {
         let mut items = vec![self.parse_not()?];
         while matches!(self.peek(), Some(Tok::Ident(s)) if s == "and") {
             self.next();
-            items.push(self.parse_not()?);
+            let at = self.pos;
+            let item = self
+                .parse_not()
+                .map_err(|e| format!("{e}（位置 {at}，已解析 {} 项）", items.len()))?;
+            items.push(item);
         }
         Ok(if items.len() == 1 {
             items.remove(0)
