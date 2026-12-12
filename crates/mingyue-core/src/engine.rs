@@ -943,6 +943,13 @@ impl Engine {
         }
 
         if self.policy.get_bool("rubber_sell_only_when_full") {
+            // Same source as `rubber_warehouse_full()`: the goods code comes from the one-product-per-warehouse config.
+            let rubber_code = self
+                .policy
+                .warehouse_products()
+                .into_values()
+                .find(|v| v.eq_ignore_ascii_case("RUBBER"))
+                .unwrap_or_else(|| "RUBBER".to_string());
             let (is_full, r_qty, r_cap, r_gid) = self.rubber_warehouse_full();
             if !is_full {
                 let withdrew_rubber = steps.iter().any(|it| {
@@ -984,7 +991,7 @@ impl Engine {
                                 .and_then(Value::as_str)
                                 .unwrap_or("")
                                 .to_ascii_uppercase();
-                            if side.starts_with("SELL") && gname == "RUBBER" {
+                            if side.starts_with("SELL") && gname == rubber_code {
                                 out.push(msg.clone());
                             }
                         }
