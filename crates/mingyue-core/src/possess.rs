@@ -306,6 +306,33 @@ impl Possession {
         self.inner.read().holders.contains_key(lane)
     }
 
+    /// Record a wake for `lane` without ever blocking: `false` when the lock is busy.
+    pub fn try_wake(&self, lane: &str, reason: &str) -> bool {
+        let woke = {
+            let mut g = match self.inner.try_write() {
+                Some(g) => g,
+                None => return false,
+            };
+            if let Some(h) = g.holders.get_mut(lane) {
+                if h.wakes.len() >= 200 {
+                    h.wakes.pop_front();
+                }
+                h.wakes.push_back(WakeEntry {
+                    at: now_sec(),
+                    reason: reason.to_string(),
+                });
+                true
+            } else {
+                false
+            }
+        };
+        if woke {
+            self.notify_lane(lane);
+            self.dirty.bump_state();
+        }
+        true
+    }
+
     pub fn check(&self, lane: &str, session: &str) -> Option<String> {
         if !self.roster.has_lane(lane) {
             return Some(format!(

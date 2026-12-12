@@ -745,6 +745,16 @@ impl Roster {
         self.inner.write()
     }
 
+    /// Non-blocking read; `None` when a writer holds the lock (used by HTTP-facing paths).
+    pub fn try_read(&self) -> Option<parking_lot::RwLockReadGuard<'_, RosterInner>> {
+        self.inner.try_read()
+    }
+
+    /// Non-blocking write; `None` when the lock is busy (used by HTTP-facing paths).
+    pub fn try_write(&self) -> Option<parking_lot::RwLockWriteGuard<'_, RosterInner>> {
+        self.inner.try_write()
+    }
+
     pub fn has_lane(&self, lid: &str) -> bool {
         self.inner.read().lanes.contains_key(lid)
     }

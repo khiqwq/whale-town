@@ -945,9 +945,15 @@ impl MingyueApp {
                 if !self.ctx.roster.has_lane(lane) {
                     return json!({"ok": false, "error": format!("找不到或不允许：{lane}")});
                 }
-                self.brains
-                    .poke(lane, "老板在看板上点了「立即思考」", 0.5);
-                json!({"ok": true})
+                // Non-blocking: never stall the request thread on a contended scheduler lock.
+                if self
+                    .brains
+                    .try_poke(lane, "老板在看板上点了「立即思考」", 0.5)
+                {
+                    json!({"ok": true})
+                } else {
+                    json!({"ok": false, "error": "调度器忙，请稍后再点一次"})
+                }
             }
             "set_mode" => {
                 let mode = obj.get("mode").and_then(Value::as_str).unwrap_or("");

@@ -153,3 +153,9 @@ mv -f "$status_tmp" "$RUNTIME/status.json" || {
   exit 1
 }
 echo "[stop-all] done"
+# Structured line for the unified log dir (supervisor.sh rotates *.log): the
+# interactive `bash stop-all.sh` output and the supervisor's `|| true` call
+# otherwise leave no trace of a completed stop.
+mkdir -p "$RUNTIME/logs" 2>/dev/null || true
+printf '%s [stop-all] health=stopped root=%s\n' "$(date -Is)" "$ROOT" \
+  >>"$RUNTIME/logs/stop-all.log" 2>/dev/null || true
