@@ -524,11 +524,13 @@ struct RegexBank {
 fn regexes() -> &'static RegexBank {
     static BANK: OnceLock<RegexBank> = OnceLock::new();
     BANK.get_or_init(|| RegexBank {
-        species: Regex::new(r"^spd_[0-9a-f]{6,}$").unwrap(),
-        plot: Regex::new(r"^plt_[0-9a-f]{6,}$").unwrap(),
-        listing: Regex::new(r"^lst_[0-9a-f]{6,}$").unwrap(),
-        order: Regex::new(r"^mrc_[0-9a-f]{6,}$").unwrap(),
-        item: Regex::new(r"^itm_[0-9a-f]{6,}$").unwrap(),
+        // Unbounded `{6,}` quantifiers on the id shapes are capped at 64 to bound work
+        // on oversized input; the `MAX_REGEX_INPUT_LEN` guard in `check_regex_str` enforces it.
+        species: Regex::new(r"^spd_[0-9a-f]{6,64}$").unwrap(),
+        plot: Regex::new(r"^plt_[0-9a-f]{6,64}$").unwrap(),
+        listing: Regex::new(r"^lst_[0-9a-f]{6,64}$").unwrap(),
+        order: Regex::new(r"^mrc_[0-9a-f]{6,64}$").unwrap(),
+        item: Regex::new(r"^itm_[0-9a-f]{6,64}$").unwrap(),
         outfit: Regex::new(r"^out_[A-Za-z0-9_\-]{4,64}$").unwrap(),
         subuser: Regex::new(r"^[A-Za-z0-9_\-]{4,64}$").unwrap(),
         code: Regex::new(r"^[A-Z][A-Z0-9_]{1,40}$").unwrap(),
@@ -539,6 +541,11 @@ fn regexes() -> &'static RegexBank {
         slug_like: Regex::new(r"^[A-Za-z0-9_\-]{1,32}$").unwrap(),
     })
 }
+
+/// Upper bound on the string length fed to any `ParamType` regex. The longest accepted
+/// shape is 64 chars (`out_`/`subuser`/`id`), so anything longer is rejected up front
+/// instead of running the matcher on unbounded input.
+const MAX_REGEX_INPUT_LEN: usize = 64;
 
 const EXPEDITION_CONSUMABLES: [&str; 4] = ["VOYAGE_KIT", "WHALE_LURE", "GOLDEN_LURE", "SALT_MINT"];
 
@@ -903,7 +910,7 @@ fn check_regex_str(
     errors: &mut Vec<String>,
 ) -> Value {
     if let Some(s) = val.as_str() {
-        if re.is_match(s) {
+        if s.len() <= MAX_REGEX_INPUT_LEN && re.is_match(s) {
             return json!(s);
         }
     }
