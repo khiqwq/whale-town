@@ -135,6 +135,9 @@ while true; do
   # reject could never tell a clean run from a crashed one.
   rc_file="$RUNTIME/logs/.rc-$WID"
   : >"$rc_file"
+  # Size of the log before this run, so the block below can grep only its own stderr.
+  boot_log_start=0
+  [[ -f "$LOG" ]] && boot_log_start="$(stat -c %s "$LOG" 2>/dev/null || echo 0)"
   {
     echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR keys=$claim_keys ===="
     cd "$WORKDIR"
@@ -149,11 +152,8 @@ while true; do
     # the claim, and every other worker on that same dsh build fails the same way: the
     # queue never drains. Retry once with the shipped headless profile and only its
     # universally supported flags.
-    if [[ -f "$LOG" && "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 0 ]]; then
-      boot_log_start=$(( $(stat -c %s "$LOG") ))
-    else
-      boot_log_start=0
-    fi
+    # The log size must be taken in the parent shell: inside this block `$LOG` is
+    # already redirected, so `stat` would report the fd offset, not the file size.
     if (( dsh_rc != 0 && dsh_rc != 124 )); then
       sleep 1
       boot_err="$(tail -c +$((boot_log_start + 1)) "$LOG" 2>/dev/null || true)"
