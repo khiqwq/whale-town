@@ -14,6 +14,37 @@ fn grid_find_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Z]:\d,\d:\d{1,2},\d{1,2}").expect("valid grid regex"))
 }
 
+/// Strict whole-string check for a grid id (`"X:0,0:1,1"`), used to drop dirty entries on load.
+/// Unlike `grid_find_re` (a substring search for the free-text settings field) this must match
+/// the entire value.
+fn is_grid_id(s: &str) -> bool {
+    fn nums(part: &str) -> bool {
+        let mut it = part.split(',');
+        match (it.next(), it.next(), it.next()) {
+            (Some(a), Some(b), None) => {
+                !a.is_empty()
+                    && !b.is_empty()
+                    && a.len() <= 3
+                    && b.len() <= 3
+                    && a.bytes().all(|c| c.is_ascii_digit())
+                    && b.bytes().all(|c| c.is_ascii_digit())
+            }
+            _ => false,
+        }
+    }
+    let mut it = s.split(':');
+    match (it.next(), it.next(), it.next(), it.next()) {
+        (Some(w), Some(b), Some(l), None) => {
+            let mut wb = w.bytes();
+            matches!(wb.next(), Some(c) if c.is_ascii_uppercase())
+                && wb.next().is_none()
+                && nums(b)
+                && nums(l)
+        }
+        _ => false,
+    }
+}
+
 /// 默认策略表的只读缓存；`default_policy_map()` 每次调用返回其克隆。
 fn default_policy_cache() -> &'static Map<String, Value> {
     static CACHE: OnceLock<Map<String, Value>> = OnceLock::new();
@@ -68,7 +99,21 @@ impl Policy {
         let mut data = defaults.clone();
         if let Some(saved) = read_json_file(&file).and_then(|v| v.as_object().cloned()) {
             for (k, v) in saved {
-                if defaults.contains_key(&k) {
+                if k == "reserved_grids" {
+                    // Never carry dirty entries from disk: a non-array, a non-string element, an
+                    // empty/blank string or a malformed grid id would poison every `contains` check
+                    // (`engine.rs` land-sale guard, `routines.rs`, `tools.rs`) after a restart.
+                    let Some(arr) = v.as_array() else { continue };
+                    let clean: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .filter(|s| is_grid_id(s))
+                        .map(|s| Value::String(s.to_string()))
+                        .collect();
+                    data.insert(k, Value::Array(clean));
+                } else if defaults.contains_key(&k) {
                     data.insert(k, v);
                 } else if k == "updated_at" {
                     // Only accept an integer timestamp; a corrupted value must not be carried over.
@@ -230,7 +275,7 @@ impl Policy {
             let cap_txt = if per_day > 0 {
                 format!(
                     "（今天还能开 {} 个",
-                    (per_day - accounts_today as i64).max(0)
+                    per_day.saturating_sub(accounts_today as i64).max(0)
                 )
             } else {
                 "（数量不限".to_string()
@@ -341,6 +386,23 @@ mod tests {
         let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
         assert_eq!(p.get("updated_at").as_i64(), Some(1700000000));
         assert_eq!(p.get_i64("max_agents"), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_filters_dirty_reserved_grids() {
+        let dir = write_policy(
+            r#"{"reserved_grids": ["A:0,0:1,1", "", "  ", "garbage", "A:0,0", "a:0,0:1,1", 42, null, " A:2,3:4,5 "]}"#,
+        );
+        let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
+        let got: Vec<String> = p.reserved_grids().into_iter().collect();
+        assert_eq!(got, vec!["A:0,0:1,1".to_string(), "A:2,3:4,5".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A non-array value falls back to the empty default instead of being carried over.
+        let dir = write_policy(r#"{"reserved_grids": "A:0,0:1,1"}"#);
+        let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
+        assert!(p.reserved_grids().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
