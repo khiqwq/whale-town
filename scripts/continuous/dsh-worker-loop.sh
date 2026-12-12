@@ -144,6 +144,29 @@ while true; do
     dsh_args+=(--add-dir "$ROOT" --add-dir "$WORKDIR")
     dsh_rc=0
     timeout "$RUN_TIMEOUT" dsh "${dsh_args[@]}" "${TASK_BASE}${section_body}$(append_hints)" || dsh_rc=$?
+    # A boot that dies right after arg parsing (e.g. the app's option parser rejecting
+    # --approval-policy / --permission-mode, code 1, no model turn) would otherwise reject
+    # the claim, and every other worker on that same dsh build fails the same way: the
+    # queue never drains. Retry once with the shipped headless profile and only its
+    # universally supported flags.
+    if [[ -f "$LOG" && "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 0 ]]; then
+      boot_log_start=$(( $(stat -c %s "$LOG") ))
+    else
+      boot_log_start=0
+    fi
+    if (( dsh_rc != 0 && dsh_rc != 124 )); then
+      sleep 1
+      boot_err="$(tail -c +$((boot_log_start + 1)) "$LOG" 2>/dev/null || true)"
+      if grep -qiE 'unknown option|unrecognized option|invalid option|approval-policy' <<<"$boot_err"; then
+        echo "$(date -Is) worker=$WID dsh rejected its options (rc=$dsh_rc); retrying once with PROFILE=headless" >>"$LOG"
+        PROFILE="${DSH_FALLBACK_PROFILE:-headless}"
+        headless_args=(--profile "$PROFILE" --add-dir "$ROOT" --add-dir "$WORKDIR")
+        if [[ -f "$PATCH_YML" ]]; then headless_args+=(--patch "$PATCH_YML"); fi
+        dsh_rc=0
+        timeout "$RUN_TIMEOUT" dsh "${headless_args[@]}" "${TASK_BASE}${section_body}$(append_hints)" || dsh_rc=$?
+        echo "dsh_fallback_exit:$dsh_rc"
+      fi
+    fi
     echo "dsh_exit:$dsh_rc"
     echo "$dsh_rc" >"$rc_file"
   } >>"$LOG" 2>&1 || true
