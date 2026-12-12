@@ -217,6 +217,42 @@ fn test_top_level_whitelist_rejects_unknown_fields() {
         .any(|e| e.contains("未知顶层字段") && e.contains("unexpected_key")));
 }
 
+#[test]
+fn test_lint_with_registry_rejects_unknown_verb_step() {
+    let store = sample_cred_store();
+    let opts = LintOptions::default();
+    let registry = wt_protocol::global_registry();
+
+    let raw = make_order(
+        "WO-T-unknown-verb",
+        "mfarm",
+        json!([{"no_such_verb_xyz": {}}]),
+        json!([]),
+        json!(["delta(inv.ore) >= 0"]),
+        "未知动词 lint 拒绝 tape:1",
+        None,
+    );
+    let typed: WorkOrder = serde_json::from_value(raw.clone()).unwrap();
+
+    let rep = lint_with_registry(&raw, None, &store, &opts, registry);
+    let joined = rep.errors.join(" | ");
+    assert!(
+        joined.contains("未知动词") && joined.contains("no_such_verb_xyz"),
+        "unknown verb must be a lint error, got: {joined:?}"
+    );
+    assert!(
+        rep.errors.iter().any(|e| e.contains("第 1 项")),
+        "error must name the offending step, got: {joined:?}"
+    );
+    // The unknown step must not be materialized as an executable step.
+    assert!(rep.steps.iter().all(|s| s.verb != "no_such_verb_xyz"));
+    assert!(!rep.is_ok(), "report with unknown verb must not be ok");
+
+    // Typed `WorkOrder` path must agree.
+    let rep_typed = lint_with_registry(&typed.to_value(), None, &store, &opts, registry);
+    assert!(rep_typed.errors.join(" | ").contains("no_such_verb_xyz"));
+}
+
 // ============================================================================
 // 2. Unit Tests: `expr.rs` AST Parser & All `Snapshot` Namespaces
 // ============================================================================
