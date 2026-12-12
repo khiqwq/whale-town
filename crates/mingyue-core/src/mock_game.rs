@@ -1240,11 +1240,12 @@ async fn h_cook(
 }
 
 async fn h_gather(State(w): State<Arc<MockWorld>>, headers: HeaderMap) -> Response {
-    let mut g = w.state.write();
-    let rid = match auth_rid(&g, &headers) {
+    // 先持读锁校验身份，无效请求不占用写锁。
+    let rid = match auth_rid(&w.state.read(), &headers) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    let mut g = w.state.write();
     let Some(r) = g.residents.get_mut(&rid) else {
         return api_err(404, "NOT_FOUND", "not found");
     };
