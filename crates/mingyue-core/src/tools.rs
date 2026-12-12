@@ -637,7 +637,7 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
         let other_lanes = rg
             .res
             .values()
-            .filter(|r| r.lane != lane)
+            .filter(|r| r.lane != lane && r.status != "unknown")
             .map(|r| {
                 let lnm = rg
                     .lanes
