@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from collections import Counter, OrderedDict, deque
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -382,12 +383,19 @@ def build_builtin_pool(now: float | None = None) -> list[dict]:
         pool.append(
             {"tag": "code", "prompt": template.format(file=path), "crate": crate}
         )
+    # `number` is the 0-based position; the templates number their rounds from
+    # 1, so every play prompt was asking about "第0单/第0仓/第0餐".  Format with
+    # the 1-based round and assert it, so a regression fails here, not on the wire.
     for number, (tag, template) in enumerate(PLAY_TEMPLATES):
+        round_no = number + 1
         base = PLAY_BASES[number % len(PLAY_BASES)]
         crop = PLAY_CROPS[number % len(PLAY_CROPS)]
-        pool.append(
-            {"tag": tag, "prompt": template.format(n=number + 1, b=base, c=crop)}
-        )
+        prompt = template.format(n=round_no, b=base, c=crop)
+        # Only templates that use {n} carry a round number; for those the
+        # rendered text must match a 1-based round, never 第0.
+        if "{n}" in template:
+            assert f"第{round_no}" in prompt and "第0" not in prompt, prompt
+        pool.append({"tag": tag, "prompt": prompt})
     return pool
 
 
@@ -573,10 +581,18 @@ def build_payload(
 
 _STRIP_PUNCT = "".join(
     sorted(
-        set(
-            string.punctuation
-            + "，。！？；：、（）【】《》“”‘’…—·「」『』〈〉"
-        )
+        {
+            c
+            for c in unicodedata.normalize(
+                "NFC",
+                string.punctuation
+                + "，。！？；：、（）【】《》“”‘’…—·「」『』〈〉"
+                + "\u3000\u200b\ufeff\u2060\u200c\u200d\u00a0",
+            )
+            # 仅保留标点/符号/空白（含不可见格式字符），滤掉字母数字等
+            if unicodedata.category(c)[0] in ("P", "S", "Z", "C")
+            and c not in "\n\r\t"
+        }
     )
 )
 
