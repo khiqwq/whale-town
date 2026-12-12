@@ -167,7 +167,11 @@ impl HubContext {
         if !cleaned.is_empty() {
             *self.town_url.write() = cleaned.clone();
             self.client.set_base_url(cleaned);
-            *self.spectator_overview_cache.write() = None;
+            // try_write: never block the caller behind an in-flight overview fetch.
+            // Callers hold no async across these locks, so a failed try is negligible.
+            if let Some(mut g) = self.spectator_overview_cache.try_write() {
+                *g = None;
+            }
             self.dirty.bump_state();
         }
     }
