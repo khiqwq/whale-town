@@ -757,3 +757,43 @@ fn test_dedup_listings_first_wins_and_keeps_idless() {
     assert_eq!(out[2]["src"], json!("anon"));
     assert_eq!(out[3]["src"], json!("anon2"));
 }
+
+/// Startup mode resolution must honour `AppOptions::mode_override` (`Some("live")` -> live,
+/// `None` -> fall through to `mode.json` / `demo` / `cfg.mode`). `MingyueApp` does not retain
+/// `mode_override` itself, so assert the observable effect on `engine.mode()`.
+#[tokio::test]
+async fn test_app_options_mode_override_controls_initial_engine_mode() {
+    async fn boot(tag: &str, mode_override: Option<&str>) -> (TempCoreDir, Arc<MingyueApp>) {
+        let tmp = TempCoreDir::new(tag);
+        let state_dir = tmp.path.join("state");
+        let app = MingyueApp::start(AppOptions {
+            repo_root: tmp.path.clone(),
+            data_dir: None,
+            config_file: Some(tmp.path.join("mingyue.json")),
+            secrets_file: Some(tmp.path.join("mingyue.secrets.json")),
+            state_dir: Some(state_dir.clone()),
+            cred_dir: Some(state_dir.join("credentials")),
+            mcp_token_file: Some(state_dir.join("mcp.json")),
+            demo: false,
+            demo_speed: 1.0,
+            mode_override: mode_override.map(str::to_string),
+            no_llm: true,
+            advertised_mcp_url: "http://127.0.0.1:0/mcp".to_string(),
+        })
+        .await
+        .expect("start MingyueApp");
+        (tmp, app)
+    }
+
+    // `Some("live")` -> engine starts live.
+    let (_tmp_live, live) = boot("mode_override_live", Some("live")).await;
+    assert_eq!(live.ctx.engine.mode(), "live");
+    assert_eq!(live.state()["mode"], json!("live"));
+    live.shutdown();
+
+    // `None` -> no override; a fresh non-demo install falls back to `observe`, NOT `live`.
+    let (_tmp_none, plain) = boot("mode_override_none", None).await;
+    assert_eq!(plain.ctx.engine.mode(), "observe");
+    assert_eq!(plain.state()["mode"], json!("observe"));
+    plain.shutdown();
+}
