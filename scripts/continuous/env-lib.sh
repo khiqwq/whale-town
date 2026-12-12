@@ -171,15 +171,20 @@ whale_load_env() {
   # Only the exact lowercase "none" is accepted by CodeFlow: "NONE"/"off"/
   # " none"/"" come back as {"error":{"code":"upstream_error"}} (wasted call)
   # and an omitted field makes the model think (wasted tokens).  One rule.
+  # One log line per load (debug level unless the value had to be forced), and
+  # a force counter for status/metrics: RPM_REASONING_FORCED=<n>.
+  # Cheap pre-call guard: a direct CodeFlow caller may test this before sending.
+  whale_reasoning_ok() { [[ "${RPM_REASONING_EFFORT:-none}" == "none" ]]; }
+  _whale_reasoning_forced=${_whale_reasoning_forced:-0}
   if [[ "${RPM_REASONING_EFFORT:-}" != "none" ]]; then
     if [[ -n "${RPM_REASONING_EFFORT:-}" && "${RPM_REASONING_EFFORT}" != "none" ]]; then
       echo "env-lib: forcing RPM_REASONING_EFFORT=none (was '${RPM_REASONING_EFFORT}'; any other value wastes the request)" >&2
+      _whale_reasoning_forced=$(( _whale_reasoning_forced + 1 ))
     fi
     RPM_REASONING_EFFORT=none
   fi
-  export RPM_REASONING_EFFORT
-  # Cheap pre-call guard: a direct CodeFlow caller may test this before sending.
-  whale_reasoning_ok() { [[ "${RPM_REASONING_EFFORT:-none}" == "none" ]]; }
+  export RPM_REASONING_EFFORT _whale_reasoning_forced
+  echo "env-lib: reasoning effort=${RPM_REASONING_EFFORT} ok=$(whale_reasoning_ok && echo 1 || echo 0) forced=${_whale_reasoning_forced}" >&2
 
   case "${DSH_TELEMETRY_MODE:-DISABLED}" in
     OFF|off|0|"") DSH_TELEMETRY_MODE=DISABLED ;;

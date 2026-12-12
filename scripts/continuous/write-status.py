@@ -127,6 +127,10 @@ hammer = None
 gitp = None
 dsh_n = 0
 dsh_stale = 0
+# Per-worker detail for the stale counter: the count alone cannot tell *which*
+# worker stopped writing or *why* (no log file vs. an old one).
+dsh_stale_threshold_sec = 20 * 60
+dsh_stale_workers = []
 if W.exists():
     for f in W.glob('*.pid'):
         try:
@@ -142,8 +146,21 @@ if W.exists():
             dsh_n += 1
             logp = dsh_log_for(pid, name)
             age = file_age(logp) if logp else None
-            if age is None or age > 20 * 60:
+            if age is None or age > dsh_stale_threshold_sec:
                 dsh_stale += 1
+                try:
+                    logp_rel = str(logp.relative_to(R.parent)) if logp else None
+                except ValueError:
+                    logp_rel = str(logp)
+                dsh_stale_workers.append({
+                    'name': name,
+                    'pid': pid,
+                    'logp': logp_rel,
+                    'age_sec': age,
+                    'threshold_sec': dsh_stale_threshold_sec,
+                    # age_sec None means no log file could be resolved at all.
+                    'reason': 'no_log' if age is None else 'age_exceeded',
+                })
         elif name == 'rpm-hammer':
             if pid_matches(pid, 'rpm-hammer.py'):
                 hammer = pid
@@ -318,6 +335,8 @@ out = {
     'mingyue_pid': ming if pid_matches(ming, 'target/release/mingyue') else None,
     'dsh_workers_alive': dsh_n,
     'dsh_workers_stale': dsh_stale,
+    'dsh_workers_stale_threshold_sec': dsh_stale_threshold_sec,
+    'dsh_workers_stale_detail': dsh_stale_workers,
     'rpm_hammer_pid': hammer,
     'git_sync_pid': gitp,
     'git_sync_alive': bool(gitp),

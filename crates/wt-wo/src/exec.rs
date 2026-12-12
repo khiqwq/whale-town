@@ -940,6 +940,7 @@ impl WoExecutor {
             }),
         );
 
+        let started = std::time::Instant::now();
         let idem_key = format!("{wo_id}/{}", step.n);
         let outcome = self
             .client
@@ -1020,6 +1021,23 @@ impl WoExecutor {
                 "tries": rec.tries,
                 "response": if rec.ok { rec.response.clone() } else { None },
             }),
+        );
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        tracing::info!(
+            target: "wt_wo::step",
+            wo_id = wo_id,
+            acct = %cred.slug,
+            step_index = rec.n,
+            verb = %rec.verb,
+            method = %rec.method,
+            ok = rec.ok,
+            verdict = if rec.ok { "ok" } else { "failed" },
+            status = rec.status.unwrap_or(0),
+            tries = rec.tries,
+            elapsed_ms,
+            error_code = rec.error_code.as_deref().unwrap_or(""),
+            "wo step executed"
         );
 
         rec
