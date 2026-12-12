@@ -748,7 +748,11 @@ impl Accounts {
         }
 
         // Fallback to LLM with annotated hanzi counts
-        let llm = (self.llm_for)(lane).or_else(|| (self.llm_for)("hub"))?;
+        let llm = if lane.is_empty() || !self.roster.has_lane(lane) {
+            (self.llm_for)("hub")?
+        } else {
+            (self.llm_for)(lane).or_else(|| (self.llm_for)("hub"))?
+        };
         if !llm.is_configured() {
             return None;
         }

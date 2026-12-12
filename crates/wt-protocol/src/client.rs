@@ -811,6 +811,34 @@ impl WhaleClient {
                         }
                     };
 
+                    // Hard cap on the *actual* body: `Content-Length` is advisory and chunked
+                    // responses omit it, so re-check the buffered size before parsing.
+                    if raw_bytes.len() as u64 > MAX_RESPONSE_BODY_BYTES {
+                        self.breaker.record_upstream_failure();
+                        let parsed = ParsedApiError {
+                            status,
+                            code: "RESPONSE_TOO_LARGE".to_string(),
+                            message: format!(
+                                "响应体实际长度 {} 超过上限 {MAX_RESPONSE_BODY_BYTES}，已拒绝解析",
+                                raw_bytes.len()
+                            ),
+                            retry_after_sec: None,
+                            class: ErrorClass::Transient,
+                        };
+                        return RawHttpOutcome {
+                            ok: false,
+                            status,
+                            tries,
+                            body: json!({
+                                "error": {
+                                    "code": parsed.code,
+                                    "message": parsed.message,
+                                }
+                            }),
+                            error: Some(parsed),
+                        };
+                    }
+
                     let raw_text = String::from_utf8_lossy(&raw_bytes);
                     let safe_text = redact_token(&raw_text, secret);
                     let json_val = parse_json_or_text(&safe_text, status);
