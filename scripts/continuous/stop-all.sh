@@ -73,10 +73,20 @@ reap_orphan_dsh() {
       [[ "$exe" == "$ROOT"/* || "$argv" == *"$ROOT/.runtime/dsh-worker-loop.sh"* \
          || "$argv" == *"$ROOT/scripts/continuous/dsh-worker-loop.sh"* ]] || continue
     fi
-    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+    # comm (field 2) may contain spaces/parens, so take ppid from the text after
+    # the last ')': there field $2 is the original ppid.
+    ppid=$(awk '{sub(/.*\) /, ""); print $2}' "/proc/$pid/stat" 2>/dev/null || true)
     # Never kill a child of a still-live loop (handled by kill_pidfile).
     if [[ -n "$ppid" && "$ppid" != "1" ]] && kill -0 "$ppid" 2>/dev/null; then continue; fi
-    kill_tree "$pid"
+    # ppid may have been reused by an unrelated process between stat and kill -0.
+    # Guard the kill with an flock held by our pid; a respawned dsh worker loop
+    # takes the same lock, so while we hold it no new loop can be its child.
+    exec 9>"$RUNTIME/stop-all.lock" && flock -w 1 9 || true
+    if kill -0 "$pid" 2>/dev/null; then
+      kill_tree "$pid"
+    fi
+    exec 9>&-
+    : >"$RUNTIME/stop-all.lock" 2>/dev/null || true
   done
 }
 
