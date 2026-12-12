@@ -65,10 +65,27 @@ pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/dsh-worker-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/rpm-hammer.py" 2>/dev/null || true
 pkill -f "$RUNTIME/git-sync-loop.sh" 2>/dev/null || true
-pkill -f "$RUNTIME/tailscale-keepalive.sh" 2>/dev/null || true
-pkill -f "$ROOT/scripts/continuous/tailscale-keepalive.sh" 2>/dev/null || true
 # Catch relative invocations such as `sudo bash .runtime/tailscale-keepalive.sh`.
-pkill -f 'tailscale-keepalive\.sh' 2>/dev/null || true
+# pgrep/pkill -f matches our own command line too (and pkill would signal itself),
+# so collect candidates first, drop this shell and its ancestors, and reuse the
+# pidfile path that already does TERM -> wait -> KILL.
+sweep_pattern() {
+  local pat="$1" p
+  for p in $(pgrep -f -- "$pat" 2>/dev/null || true); do
+    [[ "$p" == "$$" || "$p" == "$BASHPID" ]] && continue
+    [[ "$p" == "$PPID" ]] && continue
+    [[ -r "/proc/$p/cmdline" ]] || continue
+    tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | grep -q -- "$pat" || continue
+    kill_tree "$p"
+    local i
+    for i in 1 2 3 4 5 6 7 8 9 10; do
+      kill -0 "$p" 2>/dev/null || break
+      sleep 0.2
+    done
+    kill -0 "$p" 2>/dev/null && kill -9 "$p" 2>/dev/null || true
+  done
+}
+sweep_pattern 'tailscale-keepalive\.sh'
 pkill -f 'target/release/mingyue' 2>/dev/null || true
 
 WHALE_ROOT="$ROOT" timeout 10 python3 - <<'PY' >"$RUNTIME/status.json" || true
