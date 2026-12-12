@@ -966,9 +966,13 @@ fn render_warehouses_summary(ctx: &HubContext, lane: Option<&str>) -> String {
     }
 }
 
-fn format_market_listing(x: &Value, show_unit: bool) -> String {
+fn format_market_listing(x: &Value, show_unit: bool) -> Result<String, String> {
     let id = x.get("id").and_then(Value::as_str).unwrap_or("");
-    let item = x.get("item").and_then(Value::as_str).unwrap_or("?");
+    let item = x
+        .get("item")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("挂单 {id} 缺 item"))?;
     let q = x
         .get("quality")
         .and_then(Value::as_str)
@@ -980,7 +984,10 @@ fn format_market_listing(x: &Value, show_unit: bool) -> String {
         .and_then(Value::as_i64)
         .map(|n| n.to_string())
         .unwrap_or_else(|| "-".to_string());
-    let price = x.get("price").and_then(Value::as_i64).unwrap_or(0);
+    let price = x
+        .get("price")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("挂单 {id} 缺 price"))?;
     let unit_str = if show_unit {
         x.get("unit")
             .and_then(Value::as_f64)
@@ -989,7 +996,7 @@ fn format_market_listing(x: &Value, show_unit: bool) -> String {
     } else {
         String::new()
     };
-    format!("{id} {item}{q}×{qty} 共{price}币{unit_str}")
+    Ok(format!("{id} {item}{q}×{qty} 共{price}币{unit_str}"))
 }
 
 fn render_markets_summary(ctx: &HubContext) -> String {
@@ -1061,21 +1068,37 @@ fn render_markets_summary(ctx: &HubContext) -> String {
         let buys_txt = if buys.is_empty() {
             "无".to_string()
         } else {
-            buys.iter()
+            // 脏挂单（缺 item/price）不静默兜底成 "?"/0，单独计数提示
+            let (ok, bad): (Vec<String>, usize) = buys
+                .iter()
                 .take(6)
                 .map(|x| format_market_listing(x, false))
-                .collect::<Vec<_>>()
-                .join("；")
+                .partition_map(|r| match r {
+                    Ok(s) => Either::Left(s),
+                    Err(_) => Either::Right(1),
+                });
+            let mut t = ok.join("；");
+            if bad > 0 {
+                t.push_str(&format!("（另有 {bad} 条脏挂单缺 item/price，已忽略）"));
+            }
+            t
         };
         let sells_txt = if sells.is_empty() {
             "无".to_string()
         } else {
-            sells
+            let (ok, bad): (Vec<String>, usize) = sells
                 .iter()
                 .take(5)
                 .map(|x| format_market_listing(x, true))
-                .collect::<Vec<_>>()
-                .join("；")
+                .partition_map(|r| match r {
+                    Ok(s) => Either::Left(s),
+                    Err(_) => Either::Right(1),
+                });
+            let mut t = ok.join("；");
+            if bad > 0 {
+                t.push_str(&format!("（另有 {bad} 条脏挂单缺 item/price，已忽略）"));
+            }
+            t
         };
         let via = m.get("via").and_then(Value::as_str).unwrap_or("-");
         let mins = ((now - upd) / 60.0).max(0.0) as i64;
