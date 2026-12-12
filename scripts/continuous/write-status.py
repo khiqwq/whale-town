@@ -48,13 +48,17 @@ def file_age(path):
 
 
 def proc_age(pid):
+    # 先读 uptime 再读 stat，避免跨读取窗口把复用 PID 的 starttime 错配到更早的 uptime。
     try:
+        hz = os.sysconf('SC_CLK_TCK')
+        uptime = float(pathlib.Path('/proc/uptime').read_text().split()[0])
         data = pathlib.Path(f'/proc/{int(pid)}/stat').read_text()
         after = data.rsplit(')', 1)[1].strip().split()
         start_ticks = int(after[19])  # field 22: starttime
-        uptime = float(pathlib.Path('/proc/uptime').read_text().split()[0])
-        hz = os.sysconf('SC_CLK_TCK')
-        return max(0, int(uptime - start_ticks / hz))
+        age = uptime - start_ticks / hz
+        if age < 0:
+            raise ValueError('starttime newer than uptime')
+        return int(age)
     except Exception:
         return None
 
