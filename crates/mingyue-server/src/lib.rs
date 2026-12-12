@@ -57,11 +57,22 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         opts.repo_root.clone(),
         opts.data_dir.clone(),
     );
-    let cfg = load_config(
-        &data_root.join("mingyue.json"),
-        &data_root.join("mingyue.secrets.json"),
-    )
-    .unwrap_or_else(|_| json!({}));
+    let config_file = data_root.join("mingyue.json");
+    let secrets_file = data_root.join("mingyue.secrets.json");
+    // A bad config must not silently degrade into defaults: keep the same fallback so the
+    // dashboard still starts, but make the cause loud instead of swallowing it.
+    let cfg = match load_config(&config_file, &secrets_file) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            eprintln!(
+                "警告: 读取配置失败，已回退为默认配置: {} (config={}, secrets={})",
+                e,
+                config_file.display(),
+                secrets_file.display()
+            );
+            json!({})
+        }
+    };
 
     let dash = cfg.get("dashboard").and_then(Value::as_object);
     let host = opts
