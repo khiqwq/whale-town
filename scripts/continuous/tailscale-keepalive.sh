@@ -180,6 +180,14 @@ daemon_alive() {
 
 restart_daemon() {
   local bin
+  # The loop decides to restart from `tailscale status`, which can fail while
+  # tailscaled is perfectly alive (hung CLI call, transient socket error).  Only
+  # kill/relaunch when the daemon is actually gone; otherwise return the costless
+  # no-op so callers still apply their backoff.
+  if daemon_alive; then
+    log "tailscaled still alive (pid + socket); skipping restart"
+    return 0
+  fi
   bin=$(daemon_bin) || { log "tailscaled binary not found; cannot restart"; return 1; }
   if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
     log "no passwordless sudo; cannot restart tailscaled"

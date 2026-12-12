@@ -97,6 +97,7 @@ def read_board() -> dict:
 
 
 def write_board(board: dict) -> None:
+    started = time.monotonic()
     directory = os.path.dirname(os.path.abspath(BOARD))
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".tmp-taskboard-", dir=directory)
@@ -112,6 +113,24 @@ def write_board(board: dict) -> None:
         except OSError:
             pass
         raise
+    try:
+        size = os.stat(BOARD).st_size
+    except OSError:
+        size = -1
+    print(
+        json.dumps(
+            {
+                "event": "taskboard_write",
+                "ok": True,
+                "path": BOARD,
+                "bytes": size,
+                "ms": round((time.monotonic() - started) * 1000, 2),
+                "pending": len(board.get("pending") or []),
+            },
+            ensure_ascii=False,
+        ),
+        file=sys.stderr,
+    )
 
 
 # Bounded read window: at RPM_TARGET=100k the response log rotates at 32MB,
