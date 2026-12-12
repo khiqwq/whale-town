@@ -5,6 +5,7 @@
 use crate::header::{count_hanzi, parse_cn_or_int, strip_exam_header, strip_header_only};
 use regex::Regex;
 use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::sync::OnceLock;
 
 // ============================================================================
 // 7. solve_logs: Resident Ledger / Log Filtering & Positive-Negative Offset
@@ -992,9 +993,37 @@ fn eval_person_stmt(
     None
 }
 
+/// The five `solve_propositional_implication` patterns, compiled once per process instead of on
+/// every call (each call used to pay 5 `Regex::new` compiles on the lock-contended NFA builder).
+struct PropRegexes {
+    cand1: Regex,
+    cand2: Regex,
+    imp: Regex,
+    only_if: Regex,
+    iff: Regex,
+}
+
+fn prop_rx() -> &'static PropRegexes {
+    static RX: OnceLock<PropRegexes> = OnceLock::new();
+    RX.get_or_init(|| PropRegexes {
+        cand1: Regex::new(r"([A-F](?:、[A-F]){2,5})").unwrap(),
+        cand2: Regex::new(r"([甲乙丙丁戊](?:、[甲乙丙丁戊]){2,4})").unwrap(),
+        imp: Regex::new(
+            r"如果\s*(不)?\s*(?:选|被选)?\s*([甲乙丙丁戊A-F])\s*(不是|是)?\s*(?:罪犯|入选)?[^，。；\n]{0,6}?[，,]\s*那么\s*(?:一定|必然|则)?\s*(不)?\s*(?:选|是)?\s*([甲乙丙丁戊A-F])\s*(不是)?",
+        )
+        .unwrap(),
+        only_if: Regex::new(
+            r"只有\s*([甲乙丙丁戊A-F])\s*(不是)?\s*(?:是)?罪犯[，,]\s*([甲乙丙丁戊A-F])\s*才是罪犯",
+        )
+        .unwrap(),
+        iff: Regex::new(r"选\s*([甲乙丙丁戊A-F])\s*当且仅当\s*选\s*([甲乙丙丁戊A-F])").unwrap(),
+    })
+}
+
 fn solve_propositional_implication(body: &str) -> Option<String> {
-    let cand_re1 = Regex::new(r"([A-F](?:、[A-F]){2,5})").unwrap();
-    let cand_re2 = Regex::new(r"([甲乙丙丁戊](?:、[甲乙丙丁戊]){2,4})").unwrap();
+    let rx = prop_rx();
+    let cand_re1 = &rx.cand1;
+    let cand_re2 = &rx.cand2;
 
     let names: Vec<String> = if let Some(c) = cand_re1.captures(body) {
         c.get(1)?
@@ -1025,10 +1054,7 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
     let mut fixed: HashMap<usize, bool> = HashMap::new();
 
     // ① 如果 (不)? (选)? A (不是|是)? ..., 那么 ... (不)? (选|是)? B (不是)?
-    let imp_re = Regex::new(
-        r"如果\s*(不)?\s*(?:选|被选)?\s*([甲乙丙丁戊A-F])\s*(不是|是)?\s*(?:罪犯|入选)?[^，。；\n]{0,6}?[，,]\s*那么\s*(?:一定|必然|则)?\s*(不)?\s*(?:选|是)?\s*([甲乙丙丁戊A-F])\s*(不是)?",
-    )
-    .unwrap();
+    let imp_re = &rx.imp;
     for c in imp_re.captures_iter(body) {
         let Some(a) = idx_of(c.get(2)?.as_str()) else { continue };
         let Some(b) = idx_of(c.get(5)?.as_str()) else { continue };
@@ -1038,10 +1064,7 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
     }
 
     // ② 只有 Q (不是)?是罪犯，P 才是罪犯  =>  P -> Q
-    let only_if_re = Regex::new(
-        r"只有\s*([甲乙丙丁戊A-F])\s*(不是)?\s*(?:是)?罪犯[，,]\s*([甲乙丙丁戊A-F])\s*才是罪犯",
-    )
-    .unwrap();
+    let only_if_re = &rx.only_if;
     for c in only_if_re.captures_iter(body) {
         let Some(q) = idx_of(c.get(1)?.as_str()) else { continue };
         let Some(p) = idx_of(c.get(3)?.as_str()) else { continue };
@@ -1050,8 +1073,7 @@ fn solve_propositional_implication(body: &str) -> Option<String> {
     }
 
     // ③ 选 A 当且仅当 选 B
-    let iff_re =
-        Regex::new(r"选\s*([甲乙丙丁戊A-F])\s*当且仅当\s*选\s*([甲乙丙丁戊A-F])").unwrap();
+    let iff_re = &rx.iff;
     for c in iff_re.captures_iter(body) {
         let Some(a) = idx_of(c.get(1)?.as_str()) else { continue };
         let Some(b) = idx_of(c.get(2)?.as_str()) else { continue };

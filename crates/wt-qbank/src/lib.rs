@@ -523,6 +523,21 @@ mod tests {
     }
 
     #[test]
+    fn test_8b_solve_truth_only_if_negation_polarity() {
+        // `只有 Q (不是)? 是罪犯，P 才是罪犯` => P -> (Q == !negated).
+        // The `(不是)?` group must flip the consequent: `只有甲不是罪犯，乙才是罪犯` means 乙 -> ¬甲.
+        // With 甲 pinned a criminal by `确证`, `只有甲不是罪犯` yields 乙 -> ¬甲, which forces 乙=false.
+        let neg = "嫌疑人甲、乙、丙三人。确证甲是罪犯。只有甲不是罪犯，乙才是罪犯。乙是不是罪犯？";
+        assert_eq!(solve_truth(neg).as_deref(), Some("否"));
+
+        // Same prompt but `只有甲是罪犯` gives 乙 -> 甲, which leaves 乙 unconstrained while 甲=true,
+        // so the solver cannot pin 乙 and must decline rather than guess. If the `(不是)?` group were
+        // dropped/ignored, the two variants would collapse to the same rule and this would answer 否.
+        let pos = "嫌疑人甲、乙、丙三人。确证甲是罪犯。只有甲是罪犯，乙才是罪犯。乙是不是罪犯？";
+        assert_eq!(solve_truth(pos), None);
+    }
+
+    #[test]
     fn test_9_solve_bin_packing_ffd_and_exact_branch_and_bound() {
         // Classic instance where greedy/FFD can be suboptimal on some orders, or tight packing:
         // Weights: [6, 6, 5, 5, 5, 4, 4, 4], cap = 15
