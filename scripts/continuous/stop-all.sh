@@ -101,7 +101,7 @@ print(json.dumps({
     "health": "stopped",
     "ts": int(time.time()),
     "note": "stop-all",
-    "root": os.environ.get("WHALE_ROOT", ""),
+    "root": os.environ.get("WHALE_ROOT", "") or os.getcwd(),
 }))
 PY
 echo "[stop-all] done"
