@@ -20,8 +20,10 @@ rotate_log() {
   size=$(stat -c %s "$LOG" 2>/dev/null || true)
   [[ "$size" =~ ^[0-9]+$ ]] || size=0
   if (( size > 2 * 1024 * 1024 )); then
-    if tail -c 1048576 "$LOG" >"$LOG.tmp.$$" 2>/dev/null; then
-      mv -f "$LOG.tmp.$$" "$LOG"
+    # Only swap in a non-empty tail; otherwise keep the original log.
+    if tail -c 1048576 "$LOG" >"$LOG.tmp.$$" 2>/dev/null && [[ -s "$LOG.tmp.$$" ]] \
+      && mv -f "$LOG.tmp.$$" "$LOG"; then
+      :
     else
       rm -f "$LOG.tmp.$$" 2>/dev/null || true
     fi
