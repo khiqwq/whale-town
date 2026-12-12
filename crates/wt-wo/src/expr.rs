@@ -700,6 +700,11 @@ impl<'a> Parser<'a> {
                 }
                 Some(Token::LBracket) => {
                     self.next();
+                    if self.peek() == Some(&Token::RBracket) {
+                        return Err(ExprError(
+                            "下标不能为空，例如 wh[\"A:6,4:0,0\"]".to_string(),
+                        ));
+                    }
                     let seg = match self.next().cloned() {
                         Some(Token::Str(s)) => PathSeg::Key(s),
                         Some(Token::Int(n)) => PathSeg::Index(n),
