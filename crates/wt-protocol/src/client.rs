@@ -504,6 +504,12 @@ pub enum OpClass {
 impl OpClass {
     /// Infer the tier from the HTTP method and request path.
     pub fn classify(method: &Method, path: &str) -> Self {
+        // Read-only verbs are always cheap, even on boot/recovery paths such as
+        // `/auth/reconnect/start`: a GET cannot trigger a long-running operation, so it
+        // must not consume the generous `long` timeout tier.
+        if *method == Method::GET || *method == Method::HEAD {
+            return OpClass::Read;
+        }
         // Match whole path segments (not raw substrings) so that e.g. `/restart` or
         // `/foobar_start` are not misclassified as long-running operations.
         let is_long = path
@@ -521,8 +527,6 @@ impl OpClass {
             });
         if is_long {
             OpClass::Long
-        } else if *method == Method::GET || *method == Method::HEAD {
-            OpClass::Read
         } else {
             OpClass::Write
         }
@@ -1594,6 +1598,12 @@ mod tests {
             "/skills/learn/start",
         ] {
             assert_eq!(OpClass::classify(&Method::POST, path), OpClass::Long, "{path}");
+        }
+        // Read-only verbs never take the Long tier, even on `start`-ish paths used by
+        // boot/recovery polling.
+        for path in ["/auth/reconnect/start", "/merchant/exam/start", "/status"] {
+            assert_eq!(OpClass::classify(&Method::GET, path), OpClass::Read, "{path}");
+            assert_eq!(OpClass::classify(&Method::HEAD, path), OpClass::Read, "{path}");
         }
         // Substring-only matches must NOT be classified as Long.
         // (`/gather/batch/submit` and `/skills/learn/submit` were already `Write` before.)
