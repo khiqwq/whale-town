@@ -227,6 +227,9 @@ impl RoadGraph {
     /// Find the minimum-toll route from `start` to `goal` using Dijkstra's algorithm,
     /// breaking ties by fewer hops, while strictly filtering out any road with `toll > max_toll`
     /// (preventing `VEHICLE_BLOCKED_BY_TOLL` / `MAX_TOLL_EXCEEDED`).
+    ///
+    /// Pure read-only query: takes `&self` and never mutates the graph, so a shared
+    /// `RoadGraph` is safe to call concurrently from multiple threads without a lock.
     pub fn find_shortest_path(
         &self,
         start: BlockCoord,
