@@ -371,6 +371,13 @@ mod tests {
     }
 
     #[test]
+    fn cache_stale_at_exact_max_age_boundary() {
+        // `read(fresh=false)` 的缓存分支（inbox.rs:56-65）走的就是这个判定：
+        // now - fetched_at == max_age 属于边界，应判过期（不命中缓存），而不是返回 cached:true。
+        assert!(!cache_is_fresh(1030.0, 1000.0, 30.0));
+    }
+
+    #[test]
     fn cache_stale_when_clock_rewound() {
         // 时钟回拨：fetched_at 落在未来，`now - fetched_at` 为负，旧逻辑会永远判定新鲜。
         assert!(!cache_is_fresh(1000.0, 1060.0, 30.0));

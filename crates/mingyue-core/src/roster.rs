@@ -833,11 +833,19 @@ impl Roster {
                 edit.insert((*k).to_string(), v.clone());
             }
         }
-        if let Some(pos) = g.lane_order.iter().position(|x| x == "park") {
-            g.lane_order.insert(pos, lid.clone());
-        } else {
-            g.lane_order.push(lid.clone());
+        let mut lane_order = Vec::with_capacity(g.lane_order.len() + 1);
+        let mut placed = false;
+        for x in g.lane_order.drain(..) {
+            if !placed && x == "park" {
+                lane_order.push(lid.clone());
+                placed = true;
+            }
+            lane_order.push(x);
         }
+        if !placed {
+            lane_order.push(lid.clone());
+        }
+        g.lane_order = lane_order;
         g.brain_state
             .insert(lid.clone(), Self::make_brain_state(&ln));
         g.lanes.insert(lid.clone(), ln);
