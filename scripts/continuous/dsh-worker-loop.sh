@@ -116,6 +116,11 @@ CONSUMER="$ROOT/scripts/continuous/rpm-consumer.py"
 # One loop per worker.  The lock fd is inherited by the child dsh, so a second
 # loop for the same WID cannot slip in while dsh still runs.
 LOCK_FILE="$RUNTIME/workers/dsh-worker-${WID}.lock"
+# Drop any inherited fd 9 and reopen the lock file: an inherited descriptor
+# holds the same open file description, so `flock -n 9` on it would "succeed"
+# without proving this is the only loop (verified: re-exec inheriting fd 9 is
+# BLOCKED, close-then-reopen ACQUIRED).
+exec 9>&-
 exec 9>"$LOCK_FILE"
 if ! flock -n 9; then
   echo "$(date -Is) worker $WID already running (lock held); exit" >>"$LOG"
@@ -420,7 +425,8 @@ json_field() {
 try: d=json.loads(sys.argv[1])
 except Exception: d={}
 v=d.get(sys.argv[2], "")
-print(v if isinstance(v,(str,int,float)) else json.dumps(v,ensure_ascii=False))' "$json" "$key" 2>/dev/null || true
+# Callers parse this by line: keep the value on a single line.
+print(" ".join((v if isinstance(v,str) else json.dumps(v,ensure_ascii=False)).split()))' "$json" "$key" 2>/dev/null || true
 }
 
 run_cost_line() {
