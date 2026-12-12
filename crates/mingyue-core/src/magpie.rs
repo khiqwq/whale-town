@@ -364,6 +364,21 @@ pub fn sync_magpie_settings(
     models: &[MagpieModelInfo],
     chosen: &[String],
 ) -> Value {
+    let explicit_file = std::env::var_os("MINGYUE_MAGPIE_SETTINGS_JS")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    sync_magpie_settings_with_target(repo_root, lanes, models, chosen, explicit_file)
+}
+
+/// Same as [`sync_magpie_settings`] but with the explicit target already resolved
+/// (test hook: avoids mutating process-wide env).
+pub(crate) fn sync_magpie_settings_with_target(
+    repo_root: &Path,
+    lanes: &[(String, String)],
+    models: &[MagpieModelInfo],
+    chosen: &[String],
+    explicit_file: Option<PathBuf>,
+) -> Value {
     let (settings, included, dropped) = settings_for(lanes, models, chosen);
     if let Some(bad) = check_settings(&settings) {
         return json!({
@@ -377,9 +392,6 @@ pub fn sync_magpie_settings(
     }
 
     let plugin_dir = repo_root.join("magpie-agent-mingyue");
-    let explicit_file = std::env::var_os("MINGYUE_MAGPIE_SETTINGS_JS")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
     let active = in_use(&plugin_dir);
 
     if !active && explicit_file.is_none() {
@@ -481,5 +493,57 @@ pub fn sync_magpie_settings(
             "dropped": dropped,
             "settings": settings.len()
         }),
+    }
+}
+
+#[cfg(test)]
+mod write_failure_tests {
+    use crate::config::MagpieModelInfo;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A temp root whose `magpie-agent-mingyue/settings.gen.js` is a directory,
+    /// so `atomic_write_str` cannot replace it with a file.
+    fn blocked_root(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "mingyue-magpie-write-fail-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let target = root.join("magpie-agent-mingyue").join("settings.gen.js");
+        fs::create_dir_all(&target).expect("create blocked target dir");
+        root
+    }
+
+    fn sample_models() -> Vec<MagpieModelInfo> {
+        serde_json::from_value(serde_json::json!([{ "id": "gpt-test", "name": "gpt-test" }]))
+            .expect("valid model info")
+    }
+
+    #[test]
+    fn unwritable_target_reports_not_written_and_path() {
+        let root = blocked_root("explicit");
+        let target = root.join("magpie-agent-mingyue").join("settings.gen.js");
+        // Point the sync at our blocked target without touching process env.
+        let lanes = vec![("lead".to_string(), "lead".to_string())];
+        let out = super::sync_magpie_settings_with_target(
+            &root,
+            &lanes,
+            &sample_models(),
+            &[],
+            Some(target.clone()),
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(out.get("written").and_then(serde_json::Value::as_bool), Some(false));
+        let failed = out
+            .get("failed")
+            .and_then(serde_json::Value::as_str)
+            .expect("failed must be a string");
+        assert!(
+            failed.contains(&target.display().to_string()),
+            "failed {failed:?} should name {}",
+            target.display()
+        );
     }
 }
