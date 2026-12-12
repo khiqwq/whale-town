@@ -94,6 +94,10 @@ pub struct ServerConfig {
     pub admins: Option<Vec<String>>,
     pub extra_hosts: Vec<String>,
     pub gzip_enabled: bool,
+    /// Per-request timeout enforced by a global middleware layer; `None` disables it.
+    pub request_timeout: Option<Duration>,
+    /// Max concurrently in-flight requests (`0`/`None` disables the cap).
+    pub max_inflight: Option<usize>,
 }
 
 impl Default for ServerConfig {
@@ -106,6 +110,8 @@ impl Default for ServerConfig {
             admins: None,
             extra_hosts: Vec::new(),
             gzip_enabled: true,
+            request_timeout: None,
+            max_inflight: None,
         }
     }
 }
@@ -234,6 +240,8 @@ struct ServerShared {
     extra_hosts: HashSet<String>,
     gzip_enabled: bool,
     embedded_map: HashMap<&'static str, &'static EmbeddedAsset>,
+    request_timeout: Option<Duration>,
+    inflight: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl ServerShared {
@@ -426,11 +434,20 @@ impl MingyueServer {
             extra_hosts,
             gzip_enabled: cfg.gzip_enabled,
             embedded_map,
+            request_timeout: cfg.request_timeout,
+            inflight: cfg
+                .max_inflight
+                .filter(|n| *n > 0)
+                .map(|n| Arc::new(tokio::sync::Semaphore::new(n))),
         });
 
         let router = Router::new()
             .route("/", any(dispatch_request))
             .route("/{*path}", any(dispatch_request))
+            .layer(axum::middleware::from_fn_with_state(
+                shared.clone(),
+                enforce_limits,
+            ))
             .with_state(shared);
 
         let (tx, rx) = oneshot::channel::<()>();
@@ -529,6 +546,42 @@ async fn bind_with_fallback(host: &str, port: u16, fallback: bool) -> Result<Tcp
 // ============================================================================
 // Unified Request Dispatcher (`GET`, `HEAD`, `POST`, `DELETE`)
 // ============================================================================
+
+/// Global per-request concurrency cap + timeout. The semaphore permit is held for the whole
+/// request lifetime; `try_acquire` fails fast with `503` instead of queueing unboundedly.
+async fn enforce_limits(
+    State(srv): State<Arc<ServerShared>>,
+    req: Request<Body>,
+    next: axum::middleware::Next,
+) -> Response {
+    let _permit = match srv.inflight.as_ref() {
+        None => None,
+        Some(sem) => match sem.clone().try_acquire_owned() {
+            Ok(p) => Some(p),
+            Err(_) => {
+                return send_json(
+                    &srv,
+                    req.method(),
+                    req.uri().path(),
+                    req.headers(),
+                    503,
+                    &json!({"error": "too many in-flight requests"}),
+                );
+            }
+        },
+    };
+    match srv.request_timeout {
+        None => next.run(req).await,
+        Some(limit) => match tokio::time::timeout(limit, next.run(req)).await {
+            Ok(resp) => resp,
+            Err(_) => Response::builder()
+                .status(StatusCode::GATEWAY_TIMEOUT)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"error":"request timeout"}"#))
+                .unwrap_or_else(|_| Response::new(Body::empty())),
+        },
+    }
+}
 
 async fn dispatch_request(
     State(srv): State<Arc<ServerShared>>,

@@ -28,6 +28,10 @@ pub struct ServeLaunchOptions {
     pub no_llm: bool,
     pub app_window: bool,
     pub quiet: bool,
+    /// Per-request timeout applied by a global middleware layer; `None` disables it.
+    pub request_timeout: Option<std::time::Duration>,
+    /// Max concurrently in-flight requests; `None` disables the cap.
+    pub max_inflight: Option<usize>,
 }
 
 impl Default for ServeLaunchOptions {
@@ -44,6 +48,8 @@ impl Default for ServeLaunchOptions {
             no_llm: false,
             app_window: false,
             quiet: false,
+            request_timeout: None,
+            max_inflight: None,
         }
     }
 }
@@ -148,6 +154,8 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         admins,
         extra_hosts,
         gzip_enabled,
+        request_timeout: opts.request_timeout,
+        max_inflight: opts.max_inflight,
     };
 
     let server = MingyueServer::start(app, srv_cfg).await.map_err(|e| {
