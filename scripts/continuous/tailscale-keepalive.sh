@@ -140,7 +140,11 @@ sys.exit(0 if str(tcp.get("TCPForward", "")).endswith(":8788") else 1)
 }
 
 ensure_serve() {
-  if ! mingyue_serve_present; then
+  local mg=missing dsh=missing
+  mingyue_serve_present && mg=present
+  dsh_serve_present && dsh=present
+  log "ensure_serve: mingyue 127.0.0.1:8787=$mg, dsh tcp 8788=$dsh"
+  if [[ "$mg" == "missing" ]]; then
     log "serve for 127.0.0.1:8787 (mingyue) missing; enabling"
     if run_priv timeout 20 tailscale serve --bg --https=443 http://127.0.0.1:8787 >>"$LOG" 2>&1; then
       log "mingyue https serve enabled"
@@ -153,7 +157,7 @@ ensure_serve() {
       log "mingyue http serve enable failed"
     fi
   fi
-  if ! dsh_serve_present; then
+  if [[ "$dsh" == "missing" ]]; then
     log "tcp serve 8788 -> 127.0.0.1:8788 (dsh web) missing; enabling"
     if run_priv timeout 20 tailscale serve --bg --tcp=8788 tcp://127.0.0.1:8788 >>"$LOG" 2>&1; then
       log "dsh web tcp serve enabled"
