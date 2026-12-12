@@ -184,6 +184,8 @@ kill_tree() {
     kill_tree "$child"
   done
   kill -TERM "$pid" 2>/dev/null || true
+  # Skip the grace loop when the pid already exited (kill -TERM failed / gone).
+  kill -0 "$pid" 2>/dev/null || return 0
   for i in 1 2 3 4 5 6 7 8 9 10; do
     kill -0 "$pid" 2>/dev/null || return 0
     sleep 0.2
