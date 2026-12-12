@@ -38,6 +38,7 @@ BOARD = os.environ.get("RPM_TASKBOARD_PATH", os.path.join(RUNTIME, "taskboard.js
 MAX_ITEMS = max(1, int(os.environ.get("RPM_TASKBOARD_MAX", "24")))
 TTL_SEC = max(60, int(os.environ.get("RPM_TASKBOARD_TTL_SEC", str(7 * 86400))))
 MIN_LEN = max(4, int(os.environ.get("RPM_TASKBOARD_MIN_LEN", "6")))
+LOCK_TIMEOUT_SEC = max(0.1, float(os.environ.get("RPM_LOCK_TIMEOUT_SEC", "10")))
 
 # Answers that only restate the question or contain no actionable verb are not
 # tasks; they stay in responses.jsonl/insights but never reach the queue.
@@ -60,8 +61,20 @@ class BoardLock:
     def __enter__(self) -> "BoardLock":
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self.fh = open(self.path, "a+")
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        return self
+        # Bounded acquisition: a stuck holder must not hang this script forever.
+        deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+        while True:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    self.fh.close()
+                    self.fh = None
+                    raise TimeoutError(
+                        f"could not acquire {self.path} within {LOCK_TIMEOUT_SEC}s"
+                    )
+                time.sleep(0.05)
 
     def __exit__(self, *exc) -> None:
         if self.fh is not None:
@@ -213,4 +226,8 @@ def _update(now: int) -> tuple[int, int]:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))
+    try:
+        raise SystemExit(main(sys.argv[1:]))
+    except TimeoutError as exc:  # lock held too long: fail loudly, not a hang
+        print(f"taskboard: {exc}", file=sys.stderr)
+        raise SystemExit(75)  # EX_TEMPFAIL: caller may retry
