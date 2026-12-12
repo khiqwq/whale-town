@@ -136,16 +136,25 @@ class McpClient:
 
 def _read_json_arg(inline: Optional[str], from_stdin: bool, from_file: Optional[str]) -> Dict[str, Any]:
     raw = ""
+    source = "inline"
     if from_file:
         raw = Path(from_file).read_text(encoding="utf-8-sig")
+        source = f"file {from_file}"
     elif from_stdin:
         raw = io_stdin_utf8()
+        source = "stdin"
     elif inline:
         raw = inline
     raw = raw.strip()
     if not raw:
         return {}
-    obj = json.loads(raw)
+    try:
+        obj = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        snippet = raw[:200] + ("..." if len(raw) > 200 else "")
+        raise ValueError(
+            f"工具参数不是合法 JSON（来源 {source}，第 {exc.lineno} 行第 {exc.colno} 列）：{exc.msg}；原文：{snippet}"
+        ) from exc
     if not isinstance(obj, dict):
         raise ValueError("工具参数必须是 JSON 对象 {...}")
     return obj
