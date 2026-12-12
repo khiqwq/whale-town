@@ -555,8 +555,13 @@ except Exception: print("")' 2>/dev/null || true)
   DIRTY_BEFORE=0
   HEAD_BEFORE=""
   if [[ "$MODE" == "edit" ]]; then
-    DIRTY_BEFORE=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
-    HEAD_BEFORE=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
+    # Take the same snapshot lock the "said applied" check takes, so the two
+    # probes can never interleave with a concurrent writer's index refresh.
+    {
+      if command -v flock >/dev/null 2>&1; then flock -w 5 9 || true; fi
+      DIRTY_BEFORE=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+      HEAD_BEFORE=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
+    } 9>"$RUNTIME/workers/dirty-snapshot.lock"
   fi
 
   EVENTS=$(mktemp "$RUNTIME/workers/dsh-events-${WID}.XXXXXX" 2>/dev/null) || EVENTS=$(mktemp)
@@ -639,8 +644,11 @@ PY
   # In edit mode a claimed "applied" is cross-checked: no worktree change, no
   # applied (downgraded to no-work by the consumer as well).
   if [[ "$MODE" == "edit" && "$VERDICT" == "applied" ]]; then
-    DIRTY_AFTER=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
-    HEAD_AFTER=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
+    {
+      if command -v flock >/dev/null 2>&1; then flock -w 5 9 || true; fi
+      DIRTY_AFTER=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+      HEAD_AFTER=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
+    } 9>"$RUNTIME/workers/dirty-snapshot.lock"
     if [[ -z "$HEAD_BEFORE" || "$HEAD_AFTER" != "$HEAD_BEFORE" ]]; then
       : # not a git worktree, or the run committed: the edit exists
     elif (( ${DIRTY_AFTER:-0} <= ${DIRTY_BEFORE:-0} )); then
