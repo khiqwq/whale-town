@@ -251,7 +251,8 @@ start_tailscale_keepalive() {
 # build mingyue if missing
 if [[ ! -x "$ROOT/target/release/mingyue" ]]; then
   echo "[start-all] building mingyue release..."
-  cargo build --release -p mingyue-server --bin mingyue >>"$RUNTIME/logs/build-mingyue.log" 2>&1 || true
+  cargo build --release -p mingyue-server --bin mingyue >>"$RUNTIME/logs/build-mingyue.log" 2>&1 \
+    || { echo "[start-all] mingyue build failed (see $RUNTIME/logs/build-mingyue.log); refusing start" >&2; exit 1; }
 fi
 
 start_tailscale_keepalive || true

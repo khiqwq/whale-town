@@ -33,6 +33,16 @@ pub fn mask_secret(raw: &str) -> String {
     format!("{head}••••{tail}")
 }
 
+/// 按文件名排序目录项，保证 `retired` 凭据列表输出顺序确定。
+fn sorted_dir_entries(dir: &std::path::Path) -> Vec<fs::DirEntry> {
+    let mut entries: Vec<_> = match fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().collect(),
+        Err(_) => return Vec::new(),
+    };
+    entries.sort_by_key(|e| e.file_name());
+    entries
+}
+
 fn normalize_v1_url(raw: &str) -> String {
     let u = raw.trim().trim_end_matches('/');
     if u.is_empty() {
@@ -119,10 +129,8 @@ impl MingyueApp {
 
         let mut retired_creds = Vec::new();
         let retired_dir = cred_dir.join("retired");
-        if let Ok(rd) = fs::read_dir(&retired_dir) {
-            let mut entries: Vec<_> = rd.flatten().collect();
-            entries.sort_by_key(|e| e.file_name());
-            for e in entries {
+        {
+            for e in sorted_dir_entries(&retired_dir) {
                 let p = e.path();
                 if p.extension().and_then(|s| s.to_str()) != Some("json") {
                     continue;
@@ -1046,5 +1054,36 @@ impl MingyueApp {
             None,
         );
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sorted_dir_entries;
+
+    #[test]
+    fn sorted_dir_entries_is_deterministic_for_unsorted_names() {
+        let base = std::env::temp_dir().join(format!("moon_settings_sort_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let names = ["zeta.json", "alpha.json", "mike.json", "bravo.json", "yankee.json"];
+        for n in names {
+            std::fs::write(base.join(n), "{}").unwrap();
+        }
+        let got: Vec<String> = sorted_dir_entries(&base)
+            .into_iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut want: Vec<String> = names.iter().map(|s| s.to_string()).collect();
+        want.sort();
+        assert_eq!(got, want);
+        // 重复读取结果稳定
+        let again: Vec<String> = sorted_dir_entries(&base)
+            .into_iter()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(got, again);
+        assert!(sorted_dir_entries(&base.join("does-not-exist")).is_empty());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
