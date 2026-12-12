@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import json, os, re, time, pathlib
+import json, os, re, sys, time, pathlib
 from datetime import datetime, timedelta, timezone
 
 ROOT = pathlib.Path(os.environ.get('WHALE_ROOT') or '/workspace/whale-town')
@@ -197,6 +197,10 @@ if length_share is None:
     stop_share = first_num(rpm_stats, ('finish_stop_share',))
     if stop_share is not None:
         length_share = max(0.0, 1.0 - stop_share)
+    # stdout is the JSON payload (callers redirect it to /dev/null); note the
+    # inferred waste share on stderr so a missing rpm_stats key is visible.
+    print('write-status: rpm_stats lacks finish_length_share, '
+          'inferring waste share from finish_stop_share', file=sys.stderr)
 
 usable_value = used
 if usable_value is None:
