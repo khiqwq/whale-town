@@ -200,24 +200,35 @@ whale_load_env() {
 # Export credentials from the env file for whichever consumer needs them.
 # Usage: _whale_repair_credentials <runtime dir>
 _whale_repair_credentials() {
-  local rt="$1" line key val first=""
+  local rt="$1" line key val first="" valid=0
   local file="$rt/env"
   [[ -r "$file" ]] || return 0
   while IFS= read -r line || [[ -n "$line" ]]; do
     line="${line#"${line%%[![:space:]]*}"}"
     case "$line" in ''|'#'*) continue ;; export\ *) line="${line#export }" ;; esac
+    [[ "$line" == *=* ]] || continue
     key="${line%%=*}"
     case "$key" in CODEFLOW_API_KEY|OPENAI_API_KEY|DEEPSEEK_API_KEY|CODEFLOW_BASE_URL|CODEFLOW_MODEL) ;; *) continue ;; esac
     val="${line#*=}"
     val="${val#"${val%%[![:space:]]*}"}"; val="${val%"${val##*[![:space:]]}"}"
     case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
     [[ -n "$val" ]] || continue
-    if [[ -z "${!key:-}" ]]; then printf -v "$key" '%s' "$val"; export "$key"; fi
+    # Control chars / quotes in a value would be mangled by the export below.
+    [[ "$val" != *[[:cntrl:]\"]* ]] || { printf 'env-lib: skipping %s: value contains control/quote chars\n' "$key" >&2; continue; }
+    if [[ -z "${!key:-}" ]]; then
+      printf -v "$key" '%s' "$val" || { printf 'env-lib: skipping %s: printf -v failed\n' "$key" >&2; continue; }
+      export "$key" || { printf 'env-lib: skipping %s: export failed\n' "$key" >&2; continue; }
+    fi
+    valid=$((valid + 1))
     [[ -z "$first" ]] && first="$val"
   done <"$file"
   if [[ -z "${CODEFLOW_API_KEY:-}" && -n "$first" ]]; then
     CODEFLOW_API_KEY="$first"; export CODEFLOW_API_KEY
   fi
+  if (( valid == 0 )); then
+    printf 'env-lib: no usable credential keys found in %s\n' "$file" >&2
+  fi
+  _WHALE_CRED_KEYS="$valid"
   if [[ -z "${CODEFLOW_BASE_URL:-}" ]]; then CODEFLOW_BASE_URL="https://codeflow.sh/v1"; export CODEFLOW_BASE_URL; fi
   if [[ -z "${CODEFLOW_MODEL:-}" ]]; then CODEFLOW_MODEL="deepseek-ai/DeepSeek-V4.1-Flash"; export CODEFLOW_MODEL; fi
   return 0
@@ -227,8 +238,15 @@ _whale_repair_credentials() {
 whale_has_credential() {
   [[ -n "${CODEFLOW_API_KEY:-}" ]] && return 0
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
-  [[ -r "$rt/env" ]] || return 1
-  grep -qE '^(export )?(CODEFLOW|OPENAI|DEEPSEEK)_API_KEY=[^[:space:]]' "$rt/env" 2>/dev/null
+  [[ -r "$rt/env" ]] || { printf 'whale_has_credential: no readable %s/env and CODEFLOW_API_KEY unset\n' "$rt" >&2; return 1; }
+  # Load in a subshell so the caller's environment is untouched, then ask the
+  # loader itself how many keys it actually accepted (grep alone would accept
+  # lines the loader rejects as malformed).
+  if ( _whale_repair_credentials "$rt" 2>/dev/null; [[ -n "${CODEFLOW_API_KEY:-}" ]] ); then
+    return 0
+  fi
+  printf 'whale_has_credential: no usable credential key in %s/env\n' "$rt" >&2
+  return 1
 }
 
 # Convenience: true when the hammer is paused (.runtime/RPM_PAUSED or env).
@@ -236,12 +254,21 @@ whale_has_credential() {
 # protected .runtime/env, so resuming must be possible without editing it.
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
-  [[ -e "$rt/RPM_RESUME" ]] && return 1
-  [[ -e "$rt/RPM_PAUSED" ]] && return 0
-  case "${RPM_PAUSED:-}" in
-    1|true|TRUE|yes|YES|on|ON) return 0 ;;
-  esac
-  return 1
+  local why
+  [[ -e "$rt/RPM_RESUME" ]] && why="resume-sentinel" && paused=0
+  [[ -z "${why:-}" && -e "$rt/RPM_PAUSED" ]] && why="pause-sentinel" && paused=1
+  if [[ -z "${why:-}" ]]; then
+    case "${RPM_PAUSED:-}" in
+      1|true|TRUE|yes|YES|on|ON) why="env:RPM_PAUSED=${RPM_PAUSED:-}"; paused=0 ;;
+      *) why="default"; paused=1 ;;
+    esac
+  fi
+  if [[ -n "${WHALE_RPM_DEBUG:-}" ]]; then
+    printf 'env-lib: rpm_paused rt=%s RPM_RESUME=%s RPM_PAUSED=%s env_RPM_PAUSED=%q -> paused=%s (%s)\n' \
+      "$rt" "$([[ -e "$rt/RPM_RESUME" ]] && echo 1 || echo 0)" \
+      "$([[ -e "$rt/RPM_PAUSED" ]] && echo 1 || echo 0)" "${RPM_PAUSED:-}" "$paused" "$why" >&2
+  fi
+  (( paused == 0 ))
 }
 
 if [[ "${1:-}" == "--check" ]]; then
