@@ -545,7 +545,10 @@ impl Brains {
     }
 
     pub fn spawn_scheduler(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
-        // 1. Hot-watch `magpie.json` every 3s via lightweight metadata `(mtime, len)`
+        // 1. Hot-watch `magpie.json` every 3s via lightweight metadata `(mtime, len)`.
+        //    The file is usually absent on a fresh install: avoid re-`stat`ing a missing
+        //    path every tick and back off to 10s (same `(None, _)` signature, so a later
+        //    creation still triggers a reload on the next tick).
         if !self.ctx.demo {
             // First pass runs immediately: `magpie_sig` is seeded from the on-disk file at
             // construction, so without this the 3s poller would treat the startup state as
@@ -555,9 +558,14 @@ impl Brains {
             let mut rx = shutdown.clone();
             tokio::spawn(async move {
                 loop {
+                    let interval = if slf.inner.read().magpie_sig.is_some() {
+                        Duration::from_secs(3)
+                    } else {
+                        Duration::from_secs(10)
+                    };
                     tokio::select! {
                         _ = rx.changed() => if *rx.borrow() { break; },
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        _ = tokio::time::sleep(interval) => {}
                     }
                     slf.check_magpie_hot_reload();
                 }
