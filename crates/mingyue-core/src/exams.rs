@@ -69,6 +69,8 @@ pub fn question_of(resp: Option<&Value>) -> ExtractedQuestion {
         .or_else(|| obj.get("exam_id"))
         .or_else(|| obj.get("id"))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
 
     let prompt_val = obj
