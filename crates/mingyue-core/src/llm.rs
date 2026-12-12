@@ -27,12 +27,14 @@ pub struct LlmUsage {
 }
 
 impl LlmUsage {
+    /// Saturating accumulation: a long-lived process retrying forever must not
+    /// wrap the counters around (u64 overflow would silently reset totals).
     pub fn add_assign(&mut self, other: &Self) {
-        self.prompt_tokens += other.prompt_tokens;
-        self.completion_tokens += other.completion_tokens;
-        self.calls += other.calls;
-        self.cache_hit += other.cache_hit;
-        self.cache_miss += other.cache_miss;
+        self.prompt_tokens = self.prompt_tokens.saturating_add(other.prompt_tokens);
+        self.completion_tokens = self.completion_tokens.saturating_add(other.completion_tokens);
+        self.calls = self.calls.saturating_add(other.calls);
+        self.cache_hit = self.cache_hit.saturating_add(other.cache_hit);
+        self.cache_miss = self.cache_miss.saturating_add(other.cache_miss);
     }
 
     pub fn to_json(&self) -> Value {
