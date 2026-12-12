@@ -445,6 +445,16 @@ fn test_ast_parser_and_all_namespaces_including_subusers_and_custom() {
         .unwrap_err()
         .to_string()
         .contains("前置断言里不能用"));
+    // Zero-arg delta()/before() must be rejected, not silently accepted.
+    for expr in ["delta() == 1", "before() == 1"] {
+        assert!(
+            CompiledAssertion::compile(expr, true)
+                .unwrap_err()
+                .to_string()
+                .contains("只接受一个路径参数"),
+            "expected empty-arg rejection for {expr}"
+        );
+    }
     assert!(CompiledAssertion::compile("10 < me.hunger < 500", false).is_err());
     assert!(CompiledAssertion::compile("unknown_ns.foo == 1", false).is_err());
     // Empty subscript gets its own message instead of the generic "only string/int" one.

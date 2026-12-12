@@ -56,6 +56,11 @@ pub fn is_news_event(ev: &Value) -> bool {
     is_news_event_for_lane(ev, "")
 }
 
+/// Text of the `control` event announcing that `client` took over `lane` (mirrors `take()`'s emit).
+fn possess_control_text(lane_name: &str, client: &str) -> String {
+    format!("🎭 外部 agent「{client}」接管了「{lane_name}」。它自己的大脑暂停，找它的事都转给接管方。")
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WakeEntry {
     pub at: f64,
@@ -189,6 +194,20 @@ impl Possession {
         }
 
         if !holders.is_empty() {
+            // A restart must not leave a lane looking possessed (zombie takeover) with no way for
+            // the MCP client to see it again: replay the `control` takeover message the live
+            // `take()` would have emitted, so it shows up in the bus/lane feed after recovery.
+            for (lane, h) in &holders {
+                bus.emit(
+                    "control",
+                    possess_control_text(&roster.lane_name(lane), &h.client)
+                        + "（进程重启后从 possess_leases.json 恢复）",
+                    Some(lane),
+                    Some(&format!("外部·{}", h.client)),
+                    None,
+                    Some(json!({"possess": true, "client": h.client, "restored": true})),
+                );
+            }
             let mut rg = roster.write();
             for (lane, h) in &holders {
                 if let Some(st) = rg.brain_state.get_mut(lane) {
@@ -473,7 +492,7 @@ impl Possession {
         };
         self.bus.emit(
             "control",
-            format!("🎭 外部 agent「{client}」接管了「{name}」{took_txt}{note_txt}。它自己的大脑暂停，找它的事都转给接管方。"),
+            possess_control_text(&name, client) + &format!("{took_txt}{note_txt}"),
             Some(lane),
             Some(&format!("外部·{client}")),
             None,
@@ -774,5 +793,49 @@ mod tests {
         assert!(possess.holder("lane-a").is_none());
         assert!(possess.holder("lane-b").is_none());
         assert!(possess.holder("lane-c").is_none());
+    }
+
+    /// A restart with a still-fresh lease restores it AND re-announces the takeover on the bus,
+    /// so the lane is never silently stuck in a zombie-possessed state.
+    #[test]
+    fn new_replays_control_message_for_restored_lease() {
+        let tmp = TempDir::new("restore-control");
+        let state_dir = tmp.0.as_path();
+        let now = now_sec();
+        let doc = json!({
+            "leases": {
+                "lane-ok": {
+                    "session": "s-ok", "client": "cc", "since": now, "last": now, "note": ""
+                }
+            }
+        });
+        std::fs::write(
+            state_dir.join("possess_leases.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let dirty = Arc::new(DirtyTracker::new());
+        let bus = Arc::new(Bus::new(None, 16));
+        let cfg = json!({ "lanes": [ { "id": "lane-ok" } ] });
+        let roster = Arc::new(Roster::new(cfg, &[], state_dir, dirty.clone()));
+        let policy = Arc::new(Policy::new(state_dir, dirty.clone()));
+
+        let possess = Possession::new(state_dir, bus.clone(), roster, policy, dirty, 45.0);
+        assert!(possess.holder("lane-ok").is_some());
+
+        let evs = bus.after(0, 50, Some("lane-ok"), None);
+        let ctl = evs
+            .iter()
+            .find(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("control")
+                    && e.pointer("/data/restored").and_then(Value::as_bool) == Some(true)
+            })
+            .expect("restored lease must replay a control message");
+        assert!(ctl
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .contains("接管了「lane-ok」"));
     }
 }
