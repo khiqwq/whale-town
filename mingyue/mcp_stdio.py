@@ -42,6 +42,24 @@ import urllib.request  # noqa: E402
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # 本机/内网地址：不走系统代理
 
 
+def _log(text: str) -> None:
+    """连通性日志只走 stderr：stdout 是 JSON-RPC 协议通道，绝不能污染。"""
+    try:
+        print(f"[mcp-stdio] {text}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _mask(url: str) -> str:
+    """URL 里可能带 token/secret 查询参数，日志里只留参数名。"""
+    base, sep, query = url.partition("?")
+    if not sep:
+        return url
+    keep = [p if "=" not in p or not any(k in p.lower() for k in ("token", "key", "secret", "auth"))
+            else p.split("=", 1)[0] + "=***" for p in query.split("&")]
+    return base + "?" + "&".join(keep)
+
+
 def conf():
     p = os.environ.get("MINGYUE_MCP_FILE") or os.path.join(os.path.expanduser("~"), ".config", "mingyue", "mcp.json")
     try:
@@ -52,7 +70,9 @@ def conf():
     url = os.environ.get("MINGYUE_MCP_URL") or d.get("url") or "http://127.0.0.1:8787/mcp"
     if os.environ.get("MINGYUE_MCP_TOOLS") == "full" and "tools=full" not in url:
         url += ("&" if "?" in url else "?") + "tools=full"           # 每个内部工具单列（默认只给 6 个，省上下文）
-    return url, os.environ.get("MINGYUE_MCP_TOKEN") or d.get("token") or ""
+    token = os.environ.get("MINGYUE_MCP_TOKEN") or d.get("token") or ""
+    _log(f"url={_mask(url)} tools={'full' if 'tools=full' in url else 'compact'} token={'set' if token else 'missing'}")
+    return url, token
 
 
 WRITE_LOCK = threading.Lock()
@@ -85,12 +105,19 @@ class Bridge:
         req = urllib.request.Request(url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"), headers=headers,
                                      method="POST")
         # 单请求超时必须 < main() 里的 t.join(timeout=65)，否则超时请求的结果会被丢弃
-        with OPENER.open(req, timeout=60) as r:
-            new_sid = r.headers.get("Mcp-Session-Id")
-            if new_sid:
-                with self.lock:
-                    self.session = new_sid
-            body = r.read()
+        try:
+            with OPENER.open(req, timeout=60) as r:
+                new_sid = r.headers.get("Mcp-Session-Id")
+                if new_sid:
+                    with self.lock:
+                        self.session = new_sid
+                body = r.read()
+        except urllib.error.HTTPError as exc:
+            _log(f"POST {_mask(url)} -> HTTP {exc.code} {exc.reason}")  # 4xx/5xx 尤其要看见状态码
+            raise
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            _log(f"POST {_mask(url)} failed: {type(exc).__name__}: {exc}")
+            raise
         return json.loads(body.decode("utf-8")) if body else None
 
     def rehandshake(self, stale_sid: str | None) -> None:
