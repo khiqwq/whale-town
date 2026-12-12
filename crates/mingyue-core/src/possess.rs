@@ -825,4 +825,46 @@ mod tests {
             .unwrap_or("")
             .contains("接管了「lane-ok」"));
     }
+
+    /// `remove_session` while a lease still holds that session must persist the drop through
+    /// `save_locked`: the removed sid disappears from `sessions` on disk while the lease stays.
+    #[test]
+    fn remove_session_with_holders_persists_to_disk() {
+        let tmp = TempDir::new("remove-session");
+        let state_dir = tmp.0.as_path();
+        let now = now_sec();
+        let doc = json!({
+            "leases": {
+                "lane-ok": {
+                    "session": "s-ok", "client": "cc", "since": now, "last": now, "note": ""
+                }
+            },
+            "sessions": {
+                "s-ok": { "id": "s-ok", "client": "cc", "created": now, "last": now },
+                "s-other": { "id": "s-other", "client": "cc", "created": now, "last": now }
+            }
+        });
+        let file = state_dir.join("possess_leases.json");
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let dirty = Arc::new(DirtyTracker::new());
+        let bus = Arc::new(Bus::new(None, 16));
+        let cfg = json!({ "lanes": [ { "id": "lane-ok" } ] });
+        let roster = Arc::new(Roster::new(cfg, &[], state_dir, dirty.clone()));
+        let policy = Arc::new(Policy::new(state_dir, dirty.clone()));
+        let possess = Possession::new(state_dir, bus, roster, policy, dirty, 45.0);
+        assert!(possess.holder("lane-ok").is_some(), "lease must be live");
+        assert!(possess.restored_sessions().contains_key("s-other"));
+
+        possess.remove_session("s-other");
+
+        assert!(!possess.restored_sessions().contains_key("s-other"));
+        let on_disk: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(on_disk.pointer("/sessions/s-other").is_none());
+        assert!(on_disk.pointer("/sessions/s-ok").is_some());
+        assert_eq!(
+            on_disk.pointer("/leases/lane-ok/session").and_then(Value::as_str),
+            Some("s-ok")
+        );
+    }
 }
