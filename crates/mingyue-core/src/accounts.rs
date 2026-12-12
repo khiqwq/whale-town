@@ -1156,3 +1156,101 @@ enum RegisterError {
     RateLimited { wait_sec: f64, msg: String },
     Fatal(String),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mingyue-accounts-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `registered_today` counts only `status=done` items whose `done_at` falls on
+    /// the local date of "now"; yesterday, missing `done_at` and non-done items are
+    /// excluded.
+    #[test]
+    fn registered_today_counts_only_done_today() {
+        use wt_protocol::{ClientConfig, CredentialStore, WhaleClient};
+
+        let tmp = TempDir::new("reg-today");
+        let state_dir = tmp.0.join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let dirty = Arc::new(DirtyTracker::new());
+        let bus = Arc::new(Bus::new(Some(state_dir.join("events.jsonl")), 64));
+        let roster = Arc::new(Roster::new(json!({"lanes": []}), &[], &state_dir, dirty.clone()));
+        let team = Arc::new(Team::new(
+            &state_dir,
+            bus.clone(),
+            roster.clone(),
+            dirty.clone(),
+        ));
+        let policy = Arc::new(Policy::new(&state_dir, dirty.clone()));
+        let cred_store = Arc::new(CredentialStore::new(state_dir.join("credentials")));
+        let client = WhaleClient::new(
+            ClientConfig::default()
+                .with_base_url("http://127.0.0.1:0")
+                .with_backoff_scale(0.05),
+        )
+        .unwrap();
+        let accounts = Accounts::new(
+            &state_dir,
+            state_dir.join("credentials"),
+            cred_store,
+            client,
+            bus,
+            roster,
+            team,
+            policy,
+            dirty,
+            Arc::new(|_: &str| None),
+            Arc::new(|| "auto".to_string()),
+            String::new(),
+            String::new(),
+            1,
+        );
+
+        let today = fmt_ymd_now();
+        let now = now_sec();
+        let yday = now - 86_400.0;
+        assert_ne!(fmt_ymd(yday), today, "fixture assumes yesterday != today");
+
+        {
+            let mut g = accounts.inner.lock();
+            g.items = vec![
+                json!({"id": "a1", "status": "done", "done_at": now}),
+                json!({"id": "a2", "status": "done", "done_at": yday}),
+                json!({"id": "a3", "status": "done"}),
+                json!({"id": "a4", "status": "queued", "done_at": now}),
+                json!({"id": "a5", "status": "running", "done_at": now}),
+            ];
+        }
+        assert_eq!(accounts.registered_today(), 1);
+
+        {
+            let mut g = accounts.inner.lock();
+            g.items.push(json!({"id": "a6", "status": "done", "done_at": now + 1.0}));
+        }
+        assert_eq!(accounts.registered_today(), 2);
+    }
+}
