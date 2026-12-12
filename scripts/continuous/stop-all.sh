@@ -135,14 +135,11 @@ if (( status_rc != 0 )); then
   echo "[stop-all] error: status.json write failed (rc=$status_rc)" >&2
   exit 1
 fi
-if ! python3 -c '
-import json, sys
-try:
-    d = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(1)
-sys.exit(0 if d.get("phase") == "stopped" and d.get("health") == "stopped" else 1)
-' "$status_tmp" 2>/dev/null; then
+# The payload is a fixed template we just wrote, so no second python3 (or jq)
+# start is needed: match the two literals.  Ordering is covered above by the
+# writer's own exit status, so a missing field can only mean a truncated write.
+if ! grep -Eq '"phase": *"stopped"' "$status_tmp" 2>/dev/null \
+   || ! grep -Eq '"health": *"stopped"' "$status_tmp" 2>/dev/null; then
   rm -f "$status_tmp"
   echo "[stop-all] error: status.json is not phase=stopped/health=stopped" >&2
   exit 1
