@@ -583,7 +583,8 @@ export function initWorkbenchShell(engine) {
       uiState.dossierSlug = slug;
       if (!alreadyOpen) {
         uiState.openDmKey = null;
-        fetchResidentDossier(slug).catch(() => {});
+        // 详情（inventory/goods/地块/回执）按需拉取并缓存在 store.residentDetails，已缓存则不再请求
+        if (!store.residentDetails.get(slug)) fetchResidentDossier(slug).catch(() => {});
         fetchResidentInbox(slug).catch(() => {});
       }
       switchView('fleet', { ensureVisible: true });
