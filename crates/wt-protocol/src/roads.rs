@@ -415,6 +415,53 @@ mod tests {
     }
 
     #[test]
+    fn test_edge_toll_non_adjacent_and_out_of_bounds_return_none() {
+        let g = RoadGraph::new(7);
+        // Diagonals and gaps are not orthogonal neighbors, even with fallback configured.
+        let g_fb = RoadGraph::empty(7).with_fallback_toll(Some(30));
+        for (from, to) in [
+            ((0, 0), (1, 1)), // diagonal
+            ((0, 0), (0, 2)), // gap of one block
+            ((3, 3), (3, 3)), // same block
+            ((0, 0), (2, 0)), // two hops
+        ] {
+            let (a, b) = (BlockCoord::new(from.0, from.1), BlockCoord::new(to.0, to.1));
+            assert_eq!(g.edge_toll(a, b), None, "adjacent-only: {a} -> {b}");
+            assert_eq!(g_fb.edge_toll(a, b), None, "adjacent-only w/ fallback: {a} -> {b}");
+        }
+        // Out-of-bounds endpoints on a 7x7 map.
+        for (from, to) in [
+            ((7, 0), (6, 0)),
+            ((0, 0), (0, 7)),
+            ((200, 200), (200, 201)),
+        ] {
+            let (a, b) = (BlockCoord::new(from.0, from.1), BlockCoord::new(to.0, to.1));
+            assert_eq!(g.edge_toll(a, b), None, "out of bounds: {a} -> {b}");
+            assert_eq!(g_fb.edge_toll(a, b), None, "out of bounds w/ fallback: {a} -> {b}");
+        }
+        // Adjacent in-bounds edge still resolves.
+        assert!(g.edge_toll(BlockCoord::new(0, 0), BlockCoord::new(1, 0)).is_some());
+    }
+
+    #[test]
+    fn test_edge_toll_fallback_only_for_unobserved_adjacent_edges() {
+        // No fallback: unobserved adjacent edge -> None; observed edge -> its toll.
+        let mut g = RoadGraph::empty(7);
+        let (a, b) = (BlockCoord::new(2, 2), BlockCoord::new(3, 2));
+        assert_eq!(g.edge_toll(a, b), None);
+        g.set_road_toll(a, b, 17).unwrap();
+        assert_eq!(g.edge_toll(a, b), Some(17));
+        assert_eq!(g.edge_toll(b, a), Some(17), "set_road_toll is bidirectional");
+
+        // With fallback: unobserved adjacent edge uses fallback, observed one overrides it.
+        let mut g = RoadGraph::empty(7).with_fallback_toll(Some(40));
+        assert_eq!(g.edge_toll(a, b), Some(40));
+        g.set_road_toll(a, b, 3).unwrap();
+        assert_eq!(g.edge_toll(a, b), Some(3));
+        assert_eq!(g.edge_toll(BlockCoord::new(0, 0), BlockCoord::new(0, 1)), Some(40));
+    }
+
+    #[test]
     fn test_dijkstra_supports_5x5_and_9x9_and_ingests_json() {
         let g5 = RoadGraph::new(5);
         let r5 = g5
