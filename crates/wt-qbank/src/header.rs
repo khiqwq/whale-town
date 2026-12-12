@@ -51,6 +51,12 @@ struct HeaderRegexes {
     num_i64: Regex,
 }
 
+/// Upper bound on how much of a prompt is scanned for exam-banner hints. `strip_exam_header` loops
+/// `replace`-ing until the string stops changing; on pathological input (e.g. `\s*` hints repeated
+/// thousands of times) that is O(n²) byte-copies. Hints only ever live at the head/tail of a prompt,
+/// so beyond this budget we return the original prompt untouched instead of grinding on it.
+const HEADER_SCAN_BUDGET: usize = 16 * 1024;
+
 fn header_rx() -> &'static HeaderRegexes {
     static RX: OnceLock<HeaderRegexes> = OnceLock::new();
     RX.get_or_init(|| HeaderRegexes {
@@ -82,6 +88,9 @@ fn header_rx() -> &'static HeaderRegexes {
 /// AND trailing pure-number answer-format hints so header numbers (`30`, `1`, `2`, `45`, `3`)
 /// can NEVER contaminate downstream arithmetic solvers.
 pub fn strip_exam_header(prompt: &str) -> String {
+    if prompt.len() > HEADER_SCAN_BUDGET {
+        return prompt.to_string();
+    }
     let mut s = strip_header_only(prompt);
     let rx = header_rx();
     loop {
