@@ -1868,3 +1868,64 @@ mod equipped_normalize_tests {
         assert!(normalize_equipped_item(&json!(3), json!("tool")).is_none());
     }
 }
+
+#[cfg(test)]
+mod lane_query_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn roster_with(lanes: Value, residents: &[(&str, &str)]) -> Roster {
+        let dir = std::env::temp_dir().join(format!(
+            "mingyue_lane_query_{}_{}",
+            std::process::id(),
+            now_sec() as i64
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let slugs: Vec<String> = residents.iter().map(|(s, _)| s.to_string()).collect();
+        let r = Roster::new(json!({ "lanes": lanes }), &slugs, &dir, Arc::new(DirtyTracker::new()));
+        for (slug, lane) in residents {
+            r.inner.write().res.insert(slug.to_string(), Resident::new(*slug, *lane));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        r
+    }
+
+    fn slugs(v: &[Resident]) -> Vec<String> {
+        let mut s: Vec<String> = v.iter().map(|r| r.slug.clone()).collect();
+        s.sort();
+        s
+    }
+
+    #[test]
+    fn lane_residents_filters_by_lane() {
+        let r = roster_with(
+            json!([]),
+            &[("a1", "alpha"), ("a2", "alpha"), ("b1", "beta"), ("none", "")],
+        );
+        assert_eq!(slugs(&r.lane_residents("alpha")), ["a1", "a2"]);
+        assert_eq!(slugs(&r.lane_residents("beta")), ["b1"]);
+    }
+
+    #[test]
+    fn lane_residents_empty_for_unknown_lane() {
+        let r = roster_with(json!([]), &[("a1", "alpha")]);
+        assert!(r.lane_residents("missing").is_empty());
+        assert!(r.lane_residents("").is_empty());
+    }
+
+    #[test]
+    fn brain_lanes_count_handles_bool_and_missing() {
+        let r = roster_with(
+            json!([
+                { "id": "l1", "brain": true },
+                { "id": "l2", "brain": false },
+                { "id": "l3" },
+                { "id": "l4", "brain": "yes" },
+            ]),
+            &[],
+        );
+        // Only a real JSON `true` counts; false, missing and non-bool are excluded.
+        assert_eq!(r.brain_lanes_count(), 1);
+        assert_eq!(roster_with(json!([]), &[]).brain_lanes_count(), 0);
+    }
+}

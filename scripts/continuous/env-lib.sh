@@ -111,6 +111,17 @@ _whale_source_env_file() {
   return 0
 }
 
+# Clamp an already-set integer variable up to `min` (no-op for empty values, which
+# _whale_apply_defaults has just filled in).  Guards against a too-small value
+# (e.g. DSH_RUN_TIMEOUT_SEC=5) silently `timeout`-killing every worker run.
+_whale_clamp_min() {
+  local key="$1" min="$2" val="${!1:-}"
+  [[ -n "$val" && "$val" =~ ^[0-9]+$ ]] || return 0
+  (( val >= min )) && return 0
+  printf -v "$key" '%s' "$min"
+  echo "$(date -Is) $key=$val is below the ${min}s minimum; using $min" >&2
+}
+
 _whale_apply_defaults() {
   local pair key val
   while IFS= read -r pair; do
@@ -123,6 +134,7 @@ _whale_apply_defaults() {
     fi
     export "$key" 2>/dev/null || true
   done <<<"$_WHALE_ENV_DEFAULTS"
+  _whale_clamp_min DSH_RUN_TIMEOUT_SEC 60
 }
 
 whale_load_env() {
