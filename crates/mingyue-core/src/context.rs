@@ -1083,6 +1083,16 @@ impl HubContext {
         // Guard against race where `slug` moved to another block between `scan_block` and `/trade-post/listings`!
         let inferred_block = majority_block_of(&compacted, block);
         let effective_block = inferred_block.as_deref().unwrap_or(block);
+        if inferred_block.is_none() && !compacted.is_empty() {
+            // Listings came back but none carried a usable `grid`/`post_grid_id`, so the move-guard
+            // above is blind and we silently keep trusting `block`. Re-sweep soon to refresh.
+            // `eprintln!` (not `tracing`) because no tracing subscriber is installed in this workspace.
+            eprintln!(
+                "mingyue: market scan {slug}@{block}: {} listings, none with usable grid; block unverified",
+                compacted.len()
+            );
+            self.world.sweep_soon(&slug, false);
+        }
         if effective_block != block {
             self.world.sweep_soon(&slug, false);
         }

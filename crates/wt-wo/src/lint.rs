@@ -321,6 +321,7 @@ pub fn lint_with_registry(
     opts: &LintOptions,
     registry: &VerbRegistry,
 ) -> LintReport {
+    let started = std::time::Instant::now();
     let mut rep = LintReport {
         errors: Vec::new(),
         warnings: Vec::new(),
@@ -739,7 +740,37 @@ pub fn lint_with_registry(
         ));
     }
 
+    emit_lint_metrics(&rep, started.elapsed().as_secs_f64() * 1000.0);
     rep
+}
+
+/// Emit a structured lint summary so every `lint_order` / `lint_with_registry`
+/// call is observable (order id, rule/step counts, first failing step, duration).
+fn emit_lint_metrics(rep: &LintReport, elapsed_ms: f64) {
+    let failed_step = rep
+        .errors
+        .iter()
+        .find_map(|e| step_index_from_error(e))
+        .map(|n| n.to_string())
+        .unwrap_or_default();
+    tracing::info!(
+        target: "wt_wo::lint",
+        wo_id = rep.wo_id.as_deref().unwrap_or(""),
+        acct = rep.acct.as_deref().unwrap_or(""),
+        ok = rep.is_ok(),
+        errors = rep.errors.len(),
+        warnings = rep.warnings.len(),
+        steps = rep.steps.len(),
+        failed_step = %failed_step,
+        elapsed_ms = elapsed_ms,
+    );
+}
+
+/// Best-effort extraction of the 1-based step index from a lint error message
+/// (messages are formatted as `第 {n} 步 ...`).
+fn step_index_from_error(msg: &str) -> Option<usize> {
+    let rest = msg.strip_prefix("第 ")?.split_once(" 步")?.0;
+    rest.parse::<usize>().ok()
 }
 
 fn is_step_post_exempt(step: &LintStep, opts: &LintOptions) -> bool {
