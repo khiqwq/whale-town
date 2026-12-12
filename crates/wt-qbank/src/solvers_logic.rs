@@ -769,7 +769,9 @@ fn solve_general_truth_table(body: &str) -> Option<String> {
     }
 
     let mut valid: Vec<HashMap<String, bool>> = Vec::new();
-    for mask in 0..(1usize << n) {
+    // Bound the truth-table enumeration so pathological inputs cannot burn CPU.
+    const MAX_TRUTH_TABLE_ASSIGNMENTS: usize = 256;
+    for mask in 0..(1usize << n).min(MAX_TRUTH_TABLE_ASSIGNMENTS) {
         let mut assign = HashMap::with_capacity(n);
         let mut t_cnt = 0usize;
         for (i, nm) in names.iter().enumerate() {
