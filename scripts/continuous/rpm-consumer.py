@@ -55,6 +55,10 @@ Selection
 * a committed ``advisories.jsonl`` row is a one-shot work item: it is never
   claimable again, even after ``RPM_INSIGHT_REUSE_SEC`` (its content cannot
   change, so re-dispatching it only makes a worker re-derive a done answer);
+* an unclaimed row older than ``MAX_AGE_SEC`` (24h, measured from its ``ts``)
+  is not offered: it sat through the whole backpressure window without a
+  claim, and letting it hold the FIFO head pushed live rows out of the
+  ``RPM_INSIGHT_MAX`` slice on every call;
 * insights are sorted by ``(-hits, -ts, tag)``;
 * ``n_workers = DSH_ANALYZE_WORKERS + DSH_EDIT_WORKERS`` (default 8);
 * worker offset: ``a<i>`` -> ``i``, ``e<i>`` -> ``n_analyze + i`` (env
@@ -643,6 +647,16 @@ def is_workable(
     never again once ``RPM_MAX_WORK_CYCLES`` (default 1) completed cycles.
     """
     src = str(item.get("src") or "insights")
+    # Stale rows are retired before any other gate, owner included: a row
+    # whose ts is older than MAX_AGE_SEC outlived the whole backpressure
+    # window, so re-offering it only re-derives a dead answer.  rows with no
+    # ts (0) are left to the other gates rather than dropped on a missing field.
+    try:
+        row_ts = int(item.get("ts") or 0)
+    except (TypeError, ValueError):
+        row_ts = 0
+    if row_ts > 0 and (now - row_ts) > MAX_AGE_SEC:
+        return False
     # A worker's OWN un-worked claim (the consult answer it just persisted, or
     # a section it never got to work) is still new work for that worker:
     # ``is_available_for`` hides it for DISPATCH_HOLD_SEC, so the worker that
