@@ -35,10 +35,16 @@ pid_matches() {
 alive() { pid_matches "${1:-}" "${2:-}"; }
 
 start_tailscale_keepalive() {
-  command -v tailscale >/dev/null 2>&1 || return 0
+  if ! command -v tailscale >/dev/null 2>&1; then
+    echo "[start-all] tailscale CLI missing; keepalive not started"
+    return 0
+  fi
   local ts_script="$RUNTIME/tailscale-keepalive.sh"
   [[ -f "$ts_script" ]] || ts_script="$ROOT/scripts/continuous/tailscale-keepalive.sh"
-  [[ -f "$ts_script" ]] || return 0
+  if [[ ! -f "$ts_script" ]]; then
+    echo "[start-all] tailscale keepalive script not found; keepalive not started" >&2
+    return 0
+  fi
 
   local pidfile="$RUNTIME/workers/tailscale-keepalive.pid"
   local pid=""
@@ -48,6 +54,7 @@ start_tailscale_keepalive() {
       echo "[start-all] tailscale keepalive already running pid=$pid"
       return 0
     fi
+    echo "[start-all] stale tailscale keepalive pidfile pid=${pid:-empty}; restarting"
   fi
   if [[ "$(id -u)" -ne 0 ]] && ! sudo -n true >/dev/null 2>&1; then
     echo "[start-all] tailscale present but sudo -n unavailable; keepalive not started"
