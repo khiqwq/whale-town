@@ -758,17 +758,22 @@ fn solve_captain_truth(body: &str) -> Option<String> {
     if body.contains("这位诚实船长是谁") || body.contains("仅填船长姓名") {
         let mut cands = HashSet::new();
         for sol in &solutions {
-            let honest: Vec<&String> = names
+            let mut honest: Vec<&String> = names
                 .iter()
                 .enumerate()
                 .filter(|&(i, _)| sol[i])
                 .map(|(_, nm)| nm)
                 .collect();
-            if honest.len() == 1 {
-                cands.insert(honest[0].clone());
-            } else {
+            if honest.len() != 1 {
                 return None;
             }
+            // 同名船长条目去重：同名只能算一位，否则会误判为唯一解
+            honest.sort_unstable();
+            honest.dedup();
+            if honest.len() != 1 {
+                return None;
+            }
+            cands.insert(honest[0].clone());
         }
         return (cands.len() == 1).then(|| cands.into_iter().next().unwrap());
     }
