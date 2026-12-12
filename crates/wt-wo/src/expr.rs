@@ -345,7 +345,9 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ExprError> {
     let chars: Vec<char> = input.chars().collect();
     let len = chars.len();
     let mut i = 0usize;
-    let mut out = Vec::new();
+    // Most tokens are 1 char, so input length is a safe upper bound for the count;
+    // pre-allocating avoids repeated reallocation while lexing.
+    let mut out = Vec::with_capacity(len);
 
     while i < len {
         let ch = chars[i];

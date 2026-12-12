@@ -1168,6 +1168,14 @@ impl Engine {
         }
 
         let all_residents = self.roster.all_residents();
+        // slug/rid -> 索引，避免每个 transfer/transfer_grid 步骤线性扫描 all_residents。
+        let mut peer_idx: HashMap<&str, usize> = HashMap::with_capacity(all_residents.len() * 2);
+        for (i, r) in all_residents.iter().enumerate() {
+            peer_idx.entry(r.slug.as_str()).or_insert(i);
+            if let Some(rid) = r.rid.as_deref() {
+                peer_idx.entry(rid).or_insert(i);
+            }
+        }
         for item in &steps {
             let Some(obj) = item.as_object() else { continue };
             if let Some(eat) = obj.get("eat").and_then(Value::as_object) {
@@ -1181,9 +1189,7 @@ impl Engine {
             }
             if let Some(xf) = obj.get("transfer").and_then(Value::as_object) {
                 let to_id = xf.get("to").and_then(Value::as_str).unwrap_or("");
-                let peer = all_residents
-                    .iter()
-                    .find(|x| x.slug == to_id || x.rid.as_deref() == Some(to_id));
+                let peer = peer_idx.get(to_id).map(|&i| &all_residents[i]);
                 let xw: i64 = ["ore", "wood", "salt", "fruit", "qty", "seed_qty"]
                     .iter()
                     .map(|k| xf.get(*k).and_then(Value::as_i64).unwrap_or(0))
@@ -1247,9 +1253,7 @@ impl Engine {
                     tg.get("to").and_then(Value::as_str),
                 ) {
                     let gblk = grid_block(gid);
-                    let peer = all_residents
-                        .iter()
-                        .find(|x| x.slug == to_id || x.rid.as_deref() == Some(to_id));
+                    let peer = peer_idx.get(to_id).map(|&i| &all_residents[i]);
                     if let (Some(gb), Some(p)) = (gblk, peer) {
                         if let Some(ref pblk) = p.block {
                             if pblk != &gb.to_string() {
