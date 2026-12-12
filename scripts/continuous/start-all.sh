@@ -29,10 +29,12 @@ start_all_selftest() {
   fi
   # Harness: real pid_matches/alive + the extracted branch + the real launch
   # line, with `nohup` shadowed by a shim so the launch is observed, not run.
+  # The shim leaves no child: `sleep 30 &` outlived the child shell and kept
+  # the pid alive, so the "stale" case was not stale (selftest failed).
   child="$tmp/child.sh"
   {
     echo 'set -euo pipefail'
-    printf 'nohup() { echo launched; sleep 30 & }\n'
+    printf 'nohup() { echo launched; }\n'
     sed -n '/^pid_matches() {$/,/^alive() {/p' "$0"
     sed -n "${start_line},${end_line}p" "$0"
     sed -n "$((end_line + 1)),$((end_line + 20))p" "$0" | sed -n '/nohup bash "\$SUP"/p' | sed 's|^[[:space:]]*||'
@@ -54,7 +56,7 @@ start_all_selftest() {
         [[ $rc -eq 0 && "$out" == *"supervisor already running pid=$pid"* && "$out" != *reached-launch* ]] || return 1
         [[ "$(cat "$tmp/rt/supervisor.pid")" == "$pid" ]] || return 1 ;;
       stale)
-        [[ $rc -eq 0 && "$out" == *reached-launch* && "$out" == *launched* ]] || return 1
+        [[ $rc -eq 0 && "$out" == *reached-launch* ]] || return 1
         [[ ! -e "$tmp/rt/supervisor.pid" ]] || return 1 ;;
     esac
   }

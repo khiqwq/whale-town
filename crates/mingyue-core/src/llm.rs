@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Semaphore;
 
 #[derive(Debug, Error, Clone)]
 #[error("{0}")]
@@ -159,6 +160,8 @@ pub struct LlmClient {
     pub via: String,
     usage: Arc<Mutex<LlmUsage>>,
     effort_unsupported: Arc<AtomicBool>,
+    /// Bounds concurrent `/chat/completions` calls; acquired for one attempt.
+    inflight: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for LlmClient {
@@ -238,8 +241,18 @@ impl LlmClient {
             .build()
             .unwrap_or_else(|_| Client::new());
 
+        // Backpressure: several lanes / concurrent read-only tool runs can call
+        // `chat()` at once; cap in-flight requests per client instead of
+        // letting them all hit the upstream and burn connections.
+        let max_inflight = std::env::var("MINGYUE_LLM_MAX_INFLIGHT")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(8);
+
         Self {
             http,
+            inflight: Arc::new(Semaphore::new(max_inflight)),
             base_url,
             model,
             key,
@@ -331,6 +344,14 @@ impl LlmClient {
         let mut length_retried = false;
 
         loop {
+            // Blocks (awaits) when the cap is reached: callers queue here
+            // instead of stampeding the upstream. Released at end of attempt.
+            let _permit = self
+                .inflight
+                .acquire()
+                .await
+                .map_err(|e| LlmError(format!("LLM 并发限流已关闭: {e}")))?;
+
             let mut req = self
                 .http
                 .post(&url)
