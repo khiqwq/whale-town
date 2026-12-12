@@ -247,8 +247,14 @@ impl Brains {
             ln.get("reasoning_effort").and_then(Value::as_str),
         );
 
-        let g = self.inner.read();
-        if let Some(ref mg) = g.magpie_cfg {
+        // Snapshot the shared config under a short read lock, then release it before
+        // building the client (`from_config` constructs a reqwest Client, which must
+        // not happen while holding the brain lock).
+        let (magpie_cfg, base_llm) = {
+            let g = self.inner.read();
+            (g.magpie_cfg.clone(), g.base_llm.clone())
+        };
+        if let Some(ref mg) = magpie_cfg {
             let mslug = magpie_slug(lane);
             let mg_lane_ov = mg.lanes.get(&mslug).or_else(|| mg.lanes.get(lane));
             let chosen_model = lane_model
@@ -259,14 +265,14 @@ impl Brains {
                 .clone()
                 .or_else(|| mg_lane_ov.and_then(|o| o.effort.clone()))
                 .or_else(|| mg.default_effort.clone())
-                .or_else(|| g.base_llm.effort.clone());
+                .or_else(|| base_llm.effort.clone());
 
             let client = LlmClient::from_config(&json!({
                 "base_url": mg.base_url,
                 "api_key": mg.api_key,
                 "model": chosen_model,
-                "temperature": g.base_llm.temperature,
-                "max_tokens": g.base_llm.max_tokens,
+                "temperature": base_llm.temperature,
+                "max_tokens": base_llm.max_tokens,
                 "reasoning_effort": chosen_effort,
                 "via": "magpie",
             }));
@@ -275,13 +281,13 @@ impl Brains {
             }
         }
 
-        if g.base_llm.is_configured() {
+        if base_llm.is_configured() {
             let client = if let Some(ref m) = lane_model {
-                g.base_llm.with_model(m)
+                base_llm.with_model(m)
             } else {
-                g.base_llm.clone()
+                base_llm.clone()
             };
-            let eff = lane_effort.or_else(|| g.base_llm.effort.clone());
+            let eff = lane_effort.or_else(|| base_llm.effort.clone());
             return (Some(client), eff);
         }
 
