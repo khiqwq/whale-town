@@ -77,7 +77,7 @@ status_json() {
   out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
   (( rc == 124 )) && timed_out=1
   if (( rc != 0 )) || [[ -z "$out" ]]; then
-    out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
+    out=$(timeout 10 tailscale status --json --peers=false 2>/dev/null); rc=$?
     (( rc == 124 )) && timed_out=1
   fi
   if (( rc != 0 )) || [[ -z "$out" ]]; then
