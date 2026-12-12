@@ -541,8 +541,21 @@ pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> St
     let mut rows =
         vec!["slug | 昵称 | 线 | 状态 | 位置 | 饱食 | 币 | 券 | 随身 | 资格/装备 | 当前单 | 上一单"
             .to_string()];
-    let rg = ctx.roster.read();
-    for r in rg.res.values() {
+    // Snapshot under a short read guard, then format without holding the roster lock.
+    let (residents, lane_names) = {
+        let rg = ctx.roster.read();
+        let lane_names: HashMap<String, String> = rg
+            .lanes
+            .iter()
+            .filter_map(|(k, l)| {
+                l.get("name")
+                    .and_then(Value::as_str)
+                    .map(|n| (k.clone(), n.to_string()))
+            })
+            .collect();
+        (rg.res.values().cloned().collect::<Vec<_>>(), lane_names)
+    };
+    for r in &residents {
         if let Some(want) = filter_lane {
             if r.lane != want {
                 continue;
@@ -590,12 +603,7 @@ pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> St
             (Some(w), Some(mw)) => format!("[{w}/{mw}] "),
             _ => String::new(),
         };
-        let lname = rg
-            .lanes
-            .get(&r.lane)
-            .and_then(|l| l.get("name"))
-            .and_then(Value::as_str)
-            .unwrap_or(&r.lane);
+        let lname = lane_names.get(&r.lane).map(String::as_str).unwrap_or(&r.lane);
         let blk = r.block.as_deref().unwrap_or("-");
         let hunger = r
             .hunger

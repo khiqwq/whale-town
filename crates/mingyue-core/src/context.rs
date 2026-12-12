@@ -37,6 +37,9 @@ pub struct HubContext {
     pub state_dir: PathBuf,
     pub town_url: RwLock<String>,
     pub tape_file: PathBuf,
+    /// Serializes tape append/rotation so concurrent lanes don't interleave
+    /// rename+open races (and never nests with the `parking_lot` cfg/dirty locks).
+    tape_lock: std::sync::Mutex<()>,
     pub dirty: Arc<DirtyTracker>,
     pub bus: Arc<Bus>,
     pub cred_store: Arc<CredentialStore>,
@@ -95,6 +98,7 @@ impl HubContext {
             state_dir,
             town_url: RwLock::new(town_url),
             tape_file,
+            tape_lock: std::sync::Mutex::new(()),
             dirty,
             bus,
             cred_store,
@@ -1248,6 +1252,7 @@ impl HubContext {
     }
 
     fn write_market_tape(&self, block: &str, fresh: &[Value]) {
+        let _guard = self.tape_lock.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(parent) = self.tape_file.parent() {
             let _ = fs::create_dir_all(parent);
         }
