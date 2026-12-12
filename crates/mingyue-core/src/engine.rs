@@ -951,8 +951,9 @@ impl Engine {
                         .and_then(Value::as_str)
                         .map_or(false, |g| g.eq_ignore_ascii_case("RUBBER"))
                 });
-                let why_rubber =
-                    why_str.to_ascii_uppercase().contains("RUBBER") || why_str.contains("橡胶");
+                // Single, case-insensitive, bilingual predicate (why_str is already `""` when absent).
+                let why_lower = why_str.to_ascii_lowercase();
+                let why_rubber = why_lower.contains("rubber") || why_str.contains("橡胶");
                 let msg = format!(
                     "橡胶禁售拦截：只有橡胶专仓 {r_gid} 满仓（{r_cap}/{r_cap}）后才能出售 RUBBER，当前仅存 {r_qty}/{r_cap}！"
                 );
