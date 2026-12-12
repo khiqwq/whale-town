@@ -867,6 +867,7 @@ fn validate_param_value<R: ResidentResolver>(
             ));
             val.clone()
         }
+        // `""` / whitespace-only ids fail the anchored regex, so the error already names the field.
         ParamType::Id => check_regex_str(val, &rx.id, &where_tag, "ske_ab12cd34", errors),
     }
 }
@@ -3277,5 +3278,36 @@ mod tests {
         .unwrap();
         assert_eq!(p, "/inbox/dismiss");
         assert_eq!(b, json!({"peer_resident_id": "res_aa00000001"}));
+    }
+
+    #[test]
+    fn test_empty_and_whitespace_args_are_rejected_with_field_name() {
+        let reg = global_registry();
+        let store = sample_cred_store();
+        for (verb, raw) in [
+            ("eat", json!({"food": ""})),
+            ("move", json!({"to": "  "})),
+            ("deposit", json!({"grid": "\t", "resource": "ORE", "qty": 1})),
+            ("broadcast", json!({"message": "   "})),
+            ("forum_unlock", json!({"post": "   "})),
+        ] {
+            let err = build_http_request(&reg.get(verb).unwrap(), &raw, "WO-EMPTY", 1, &store)
+                .expect_err(&format!("{verb} with blank arg must be rejected"));
+            let reasons = err.reasons().join("; ");
+            assert!(
+                reasons.contains(verb),
+                "{verb}: error must name the verb/field, got {reasons}"
+            );
+        }
+        // `landmark_config.notice` is intentionally allowed to be empty (clears the plaque).
+        let (_, _, b) = build_http_request(
+            &reg.get("landmark_config").unwrap(),
+            &json!({"grid": "A:3,3:2,2", "notice": ""}),
+            "WO-EMPTY",
+            1,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(b, json!({"grid_id": "A:3,3:2,2", "notice_text": ""}));
     }
 }
