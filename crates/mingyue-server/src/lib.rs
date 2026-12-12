@@ -61,9 +61,20 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
     let secrets_file = data_root.join("mingyue.secrets.json");
     // A bad config must not silently degrade into defaults: keep the same fallback so the
     // dashboard still starts, but make the cause loud instead of swallowing it.
-    let cfg = match load_config(&config_file, &secrets_file) {
-        Ok(cfg) => cfg,
-        Err(e) => {
+    // Config I/O is synchronous (std::fs) and may block on a hung NFS/FUSE mount, so run it
+    // on a blocking thread and bound the wait instead of hanging the whole launch forever.
+    let cfg = match tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        tokio::task::spawn_blocking({
+            let config_file = config_file.clone();
+            let secrets_file = secrets_file.clone();
+            move || load_config(&config_file, &secrets_file)
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(cfg))) => cfg,
+        Ok(Ok(Err(e))) => {
             eprintln!(
                 "警告: 读取配置失败，已回退为默认配置: {} (config={}, secrets={})",
                 e,
@@ -71,6 +82,14 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
                 secrets_file.display()
             );
             json!({})
+        }
+        Ok(Err(e)) => return Err(format!("读取配置的任务失败: {e}")),
+        Err(_) => {
+            return Err(format!(
+                "读取配置超时(30s)，已中止启动 (config={}, secrets={})",
+                config_file.display(),
+                secrets_file.display()
+            ))
         }
     };
 
