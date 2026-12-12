@@ -1184,35 +1184,14 @@ impl Roster {
                 if let Some(eq_map) = eq.as_object() {
                     r.equipped = eq_map
                         .iter()
-                        .filter_map(|(slot, it)| {
-                            let io = it.as_object()?;
-                            Some(json!({
-                                "slot": slot,
-                                "name": io.get("name"),
-                                "recipe": io.get("recipe_id").or_else(|| io.get("recipe")),
-                                "durability": io.get("durability"),
-                                "max_durability": io.get("max_durability"),
-                                "carry_bonus": io.get("carry_bonus"),
-                                "max_toll": io.get("max_toll"),
-                                "item_id": io.get("item_id").or_else(|| io.get("outfit_id")),
-                            }))
-                        })
+                        .filter_map(|(slot, it)| normalize_equipped_item(it, json!(slot)))
                         .collect();
                 } else if let Some(eq_arr) = eq.as_array() {
                     r.equipped = eq_arr
                         .iter()
                         .filter_map(|it| {
-                            let io = it.as_object()?;
-                            Some(json!({
-                                "slot": io.get("slot"),
-                                "name": io.get("name"),
-                                "recipe": io.get("recipe_id").or_else(|| io.get("recipe")),
-                                "durability": io.get("durability"),
-                                "max_durability": io.get("max_durability"),
-                                "carry_bonus": io.get("carry_bonus"),
-                                "max_toll": io.get("max_toll"),
-                                "item_id": io.get("item_id").or_else(|| io.get("outfit_id")),
-                            }))
+                            let slot = it.as_object().and_then(|io| io.get("slot")).cloned();
+                            normalize_equipped_item(it, slot?)
                         })
                         .collect();
                 }
@@ -1710,6 +1689,24 @@ impl Roster {
     }
 }
 
+/// Normalize one entry of a resident's `equipped` list to a flat JSON object with
+/// a uniform shape, whether the upstream payload was a `{slot: item}` map (slot
+/// from the key) or a `[{slot, ...}]` array (slot from the item). Returns `None`
+/// for non-object items so both branches skip them identically.
+fn normalize_equipped_item(it: &Value, slot: Value) -> Option<Value> {
+    let io = it.as_object()?;
+    Some(json!({
+        "slot": slot,
+        "name": io.get("name"),
+        "recipe": io.get("recipe_id").or_else(|| io.get("recipe")),
+        "durability": io.get("durability"),
+        "max_durability": io.get("max_durability"),
+        "carry_bonus": io.get("carry_bonus"),
+        "max_toll": io.get("max_toll"),
+        "item_id": io.get("item_id").or_else(|| io.get("outfit_id")),
+    }))
+}
+
 /// Sort key for `assets().warehouses`: non-starter first, real warehouses before
 /// non-warehouse buildings, then by `grid_id`. Three mutually exclusive groups.
 fn warehouse_sort_key(g: &Map<String, Value>) -> (bool, bool, &str) {
@@ -1834,5 +1831,40 @@ mod warehouse_sort_tests {
             assert!(!special.contains(x));
         }
         assert_eq!(grouped.len() + plain.len() + special.len(), v.len());
+    }
+}
+
+#[cfg(test)]
+mod equipped_normalize_tests {
+    use super::*;
+
+    /// Both upstream shapes (slot-keyed map / slot-carrying array) must produce
+    /// the same normalized entries, so clients see one stable structure.
+    #[test]
+    fn map_and_array_shapes_normalize_identically() {
+        let item = json!({
+            "slot": "tool",
+            "name": "Axe",
+            "recipe_id": "axe_r",
+            "durability": 5,
+            "max_durability": 10,
+            "carry_bonus": 2,
+            "max_toll": 1,
+            "outfit_id": "ax1",
+        });
+        let from_map = normalize_equipped_item(&item, json!("tool")).unwrap();
+        let from_arr = {
+            let slot = item.get("slot").cloned().unwrap();
+            normalize_equipped_item(&item, slot).unwrap()
+        };
+        assert_eq!(from_map, from_arr);
+        assert_eq!(from_map["recipe"], json!("axe_r"));
+        assert_eq!(from_map["item_id"], json!("ax1"));
+    }
+
+    #[test]
+    fn non_object_items_are_skipped() {
+        assert!(normalize_equipped_item(&json!("nope"), json!("tool")).is_none());
+        assert!(normalize_equipped_item(&json!(3), json!("tool")).is_none());
     }
 }
