@@ -216,6 +216,15 @@ mod tests {
         }
     }
 
+    /// Unknown / empty kinds must fall through to `None` (not panic) so
+    /// `context::run_exam` can return its "无效的考试类型" error instead of unwrapping.
+    #[test]
+    fn exam_flow_unknown_and_empty_are_none() {
+        assert!(exam_flow("").is_none());
+        assert!(exam_flow(" ").is_none());
+        assert!(exam_flow("no_such_exam").is_none());
+    }
+
     /// `question_of` prefers `challenge_id` over `exam_id`/`id`; pin that precedence so a
     /// response carrying both keys keeps yielding the id under the submit verbs' alias.
     #[test]
