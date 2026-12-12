@@ -20,6 +20,8 @@ pub const JOURNAL_TEXT_RENDER_MAX: usize = 500;
 pub const TOOL_RESULT_MAX: usize = 3600;
 pub const TURN_BUDGET: usize = 60000;
 pub const FOLD_MARK: &str = "[已折叠]";
+/// Max nesting depth `slim_value` will descend; deeper subtrees are dropped as `Null`.
+pub const SLIM_MAX_DEPTH: usize = 32;
 
 pub struct Memory {
     dir: PathBuf,
@@ -334,6 +336,9 @@ impl Memory {
 
 /// Strip nulls/empties/private `_` keys, cap long arrays and strings, round floats to 2 decimal places.
 pub fn slim_value(val: &Value, depth: usize) -> Value {
+    if depth > SLIM_MAX_DEPTH {
+        return Value::Null;
+    }
     match val {
         Value::Object(m) => {
             let mut out = Map::new();
@@ -515,6 +520,92 @@ mod tests {
                 line.chars().count()
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn slim_value_stops_at_max_depth() {
+        let mut v = json!({"leaf": 1});
+        for _ in 0..(SLIM_MAX_DEPTH + 20) {
+            v = json!({ "n": v });
+        }
+        let slim = slim_value(&v, 0);
+
+        let mut cur = &slim;
+        let mut levels = 0;
+        while let Some(next) = cur.get("n") {
+            cur = next;
+            levels += 1;
+            assert!(levels <= SLIM_MAX_DEPTH + 1, "slim_value recursed too deep");
+        }
+        assert_eq!(cur, &Value::Null, "subtree past SLIM_MAX_DEPTH must be Null");
+        assert_eq!(levels, SLIM_MAX_DEPTH + 1, "nesting must be cut at the cap");
+    }
+
+    #[test]
+    fn finish_compression_uses_llm_summary_and_keeps_journal_tail() {
+        let root = std::env::temp_dir().join(format!("mingyue_memory_fc_llm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
+
+        let lines: Vec<String> = (0..JOURNAL_MAX)
+            .map(|i| format!("0101 00:0{i} line-{i}"))
+            .collect();
+        let llm = format!("  {}  ", "L".repeat(SUMMARY_MAX + 50));
+        mem.finish_compression("hub", "OLD-SUM", &lines, Some(llm));
+
+        let doc = mem.get("hub");
+        let sum = doc.get("summary").and_then(Value::as_str).unwrap_or("");
+        assert_eq!(sum.chars().count(), SUMMARY_MAX, "LLM summary must be clipped");
+        assert!(sum.starts_with('L'), "LLM summary must be used, not the fallback");
+        assert!(!sum.contains("OLD-SUM"), "LLM path must not merge old_summary");
+        assert_eq!(
+            doc.get("journal").and_then(Value::as_array).map(|a| a.len()),
+            Some(0),
+            "all pushed lines are consumed when journal is shorter than JOURNAL_KEEP"
+        );
+        assert_eq!(doc.get("compressions").and_then(Value::as_i64), Some(1));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_compression_falls_back_to_deterministic_truncation() {
+        let root = std::env::temp_dir().join(format!("mingyue_memory_fc_fb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
+
+        let long_line = format!("0101 12:00 {}", "z".repeat(200));
+        let lines = vec!["0101 11:59 short".to_string(), long_line.clone()];
+        // `None` (LLM failed/unavailable) and a blank summary both take the fallback path.
+        for llm in [None, Some("   ".to_string())] {
+            mem.clear("hub");
+            mem.finish_compression("hub", "OLD-SUM", &lines, llm);
+            let doc = mem.get("hub");
+            let sum = doc.get("summary").and_then(Value::as_str).unwrap_or("").to_string();
+            assert!(
+                sum.starts_with("OLD-SUM / 0101 11:59 short / 0101 12:00 zzz"),
+                "fallback must merge old_summary then per-line 80-char slices, got: {sum}"
+            );
+            assert!(!sum.contains(&"z".repeat(81)), "each line must be truncated to 80 chars");
+            assert!(sum.chars().count() <= SUMMARY_MAX);
+        }
+
+        // A merged summary longer than SUMMARY_MAX keeps the tail.
+        mem.clear("hub");
+        let many: Vec<String> = (0..JOURNAL_MAX).map(|i| format!("{:0>80}", format!("e{i}"))).collect();
+        let old = "o".repeat(SUMMARY_MAX);
+        mem.finish_compression("hub", &old, &many, None);
+        let sum = mem
+            .get("hub")
+            .get("summary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        assert_eq!(sum.chars().count(), SUMMARY_MAX, "fallback must clip to SUMMARY_MAX");
+        assert!(!sum.starts_with('o'), "old_summary head must be dropped, got: {sum}");
+        assert!(sum.ends_with(&many[7]), "tail of merged summary must be kept, got: {sum}");
 
         let _ = fs::remove_dir_all(&root);
     }
