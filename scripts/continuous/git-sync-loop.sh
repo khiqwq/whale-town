@@ -277,7 +277,18 @@ while true; do
 
     for p in "${SAFE_PATHS[@]}"; do
       [[ -e "$p" ]] || continue
-      git add -A -- "$p" 2>/dev/null || true
+      # A hung `git add` (index.lock contention from a concurrent worker, slow
+      # FS) would stall the whole sync cycle.  Bound it and back off on 124.
+      add_attempt=1 add_delay=2
+      while true; do
+        timeout 30 git add -A -- "$p" 2>/dev/null
+        add_rc=$?
+        (( add_rc == 0 )) && break
+        (( add_rc != 124 || add_attempt >= 3 )) && break
+        echo "git add timed out for $p (attempt $add_attempt); retrying in ${add_delay}s"
+        sleep "$add_delay"
+        add_attempt=$(( add_attempt + 1 )) add_delay=$(( add_delay * 2 ))
+      done
     done
 
     # Never stage secrets/runtime even if force-added somehow.
