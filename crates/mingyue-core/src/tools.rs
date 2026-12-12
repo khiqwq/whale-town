@@ -250,6 +250,17 @@ pub fn verb_table_for(allowed: Option<&[String]>) -> String {
     let reg = global_registry();
     let allow_set: Option<HashSet<&str>> =
         allowed.map(|arr| arr.iter().map(String::as_str).collect());
+    if let Some(ref s) = allow_set {
+        // 配置里的动词若不在注册表里，下面的过滤会把它静默吞掉；这里显式告警并保留名字便于排查。
+        let mut unknown: Vec<&str> = s.iter().copied().filter(|n| !reg.contains(n)).collect();
+        unknown.sort_unstable();
+        if !unknown.is_empty() {
+            eprintln!(
+                "[verb_table_for] 未知动词（不在注册表中，已从动词表过滤）：{}",
+                unknown.join(", ")
+            );
+        }
+    }
     let mut rows = Vec::new();
     for spec in reg.all() {
         if let Some(ref s) = allow_set {
