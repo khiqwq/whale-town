@@ -40,7 +40,8 @@ kill_pidfile() {
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.2
     done
-    kill -9 "$pid" 2>/dev/null || true
+    # Only SIGKILL if the loop timed out and the pid is still alive.
+    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$f"
 }
