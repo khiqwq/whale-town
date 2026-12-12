@@ -440,7 +440,7 @@ pub fn run_cli_lint(file: &Path, config: &WoConfig) -> i32 {
 }
 
 /// CLI helper: `wo run <file> [--dry-run]` — executes a work order (checking `WTX_ACTOR` in live CLI mode),
-/// prints the single-line summary, and returns exit code (`0` / `1` / `2`).
+/// prints the single-line summary, and returns exit code (`0` / `1` / `2` / `3` = wall-clock timeout).
 pub async fn run_cli_run(file: &Path, dry_run: bool, config: &WoConfig) -> i32 {
     let executor = match WoExecutor::new(config.clone()) {
         Ok(ex) => ex,
@@ -462,7 +462,30 @@ pub async fn run_cli_run(file: &Path, dry_run: bool, config: &WoConfig) -> i32 {
             return 2;
         }
     };
-    let res = executor.execute_file(file, dry_run, None).await;
+    let run = executor.execute_file(file, dry_run, None);
+    let res = match config.run_timeout() {
+        Some(limit) => match tokio::time::timeout(limit, run).await {
+            Ok(res) => res,
+            Err(_) => {
+                let stem = file
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("WO-UNKNOWN");
+                println!(
+                    "{}",
+                    format_summary_line(
+                        stem,
+                        "FAIL_TIMEOUT",
+                        &format!("执行超时（{}s）", limit.as_secs()),
+                        None,
+                        &config.repo_root
+                    )
+                );
+                return 3;
+            }
+        },
+        None => run.await,
+    };
     println!("{}", res.line);
     res.exit_code()
 }

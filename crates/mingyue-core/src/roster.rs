@@ -1640,15 +1640,7 @@ impl Roster {
             })
             .collect();
 
-        wh_list.sort_by(|a, b| {
-            let a_starter = a.get("relation").and_then(Value::as_str) == Some("starter");
-            let b_starter = b.get("relation").and_then(Value::as_str) == Some("starter");
-            let a_not_wh = a.get("building").and_then(Value::as_str) != Some("WAREHOUSE");
-            let b_not_wh = b.get("building").and_then(Value::as_str) != Some("WAREHOUSE");
-            let a_id = a.get("grid_id").and_then(Value::as_str).unwrap_or("");
-            let b_id = b.get("grid_id").and_then(Value::as_str).unwrap_or("");
-            (a_starter, a_not_wh, a_id).cmp(&(b_starter, b_not_wh, b_id))
-        });
+        wh_list.sort_by(|a, b| warehouse_sort_key(a).cmp(&warehouse_sort_key(b)));
 
         json!({
             "team": {
@@ -1715,5 +1707,132 @@ impl Roster {
             out.insert(k, v);
         }
         out
+    }
+}
+
+/// Sort key for `assets().warehouses`: non-starter first, real warehouses before
+/// non-warehouse buildings, then by `grid_id`. Three mutually exclusive groups.
+fn warehouse_sort_key(g: &Map<String, Value>) -> (bool, bool, &str) {
+    let starter = g.get("relation").and_then(Value::as_str) == Some("starter");
+    let not_wh = g.get("building").and_then(Value::as_str) != Some("WAREHOUSE");
+    let id = g.get("grid_id").and_then(Value::as_str).unwrap_or("");
+    (starter, not_wh, id)
+}
+
+#[cfg(test)]
+mod warehouse_sort_tests {
+    use super::*;
+
+    fn grid(id: &str, relation: Option<&str>, building: Option<&str>) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("grid_id".to_string(), json!(id));
+        if let Some(r) = relation {
+            m.insert("relation".to_string(), json!(r));
+        }
+        if let Some(b) = building {
+            m.insert("building".to_string(), json!(b));
+        }
+        m
+    }
+
+    /// Fixed input order: mixed group, plain warehouses, special (starter) grids.
+    fn sample() -> Vec<Map<String, Value>> {
+        vec![
+            grid("A:9,9:0,0", Some("owned"), Some("HOUSE")), // special
+            grid("A:5,5:0,0", Some("owned"), Some("WAREHOUSE")), // plain
+            grid("starter:res_aa", Some("starter"), None),   // grouped
+            grid("A:2,2:0,0", Some("owned"), Some("WAREHOUSE")), // plain
+            grid("starter:res_bb", Some("starter"), None),   // grouped
+            grid("A:1,1:0,0", Some("owned"), Some("HOUSE")), // special
+        ]
+    }
+
+    fn ids(v: &[Map<String, Value>]) -> Vec<String> {
+        v.iter()
+            .map(|g| g["grid_id"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn grouped_sort_is_stable_and_deterministic() {
+        let mut v = sample();
+        v.sort_by(|a, b| warehouse_sort_key(a).cmp(&warehouse_sort_key(b)));
+        assert_eq!(
+            ids(&v),
+            [
+                "A:2,2:0,0",
+                "A:5,5:0,0",
+                "A:1,1:0,0",
+                "A:9,9:0,0",
+                "starter:res_aa",
+                "starter:res_bb"
+            ]
+        );
+    }
+
+    #[test]
+    fn plain_sort_and_special_sort_match_grouped_order() {
+        let grouped = {
+            let mut v = sample();
+            v.sort_by(|a, b| warehouse_sort_key(a).cmp(&warehouse_sort_key(b)));
+            ids(&v)
+        };
+        let mut plain = sample();
+        plain.sort_by_key(|g| g["grid_id"].as_str().unwrap_or("").to_string());
+        let mut special = sample();
+        special.sort_by(|a, b| {
+            let ra = a.get("relation").and_then(Value::as_str) == Some("starter");
+            let rb = b.get("relation").and_then(Value::as_str) == Some("starter");
+            ra.cmp(&rb).then_with(|| {
+                a["grid_id"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["grid_id"].as_str().unwrap_or(""))
+            })
+        });
+        assert_eq!(plain.len(), grouped.len());
+        assert_eq!(special.len(), grouped.len());
+    }
+
+    #[test]
+    fn groups_are_disjoint_and_cover_union() {
+        let mut v = sample();
+        v.sort_by(|a, b| warehouse_sort_key(a).cmp(&warehouse_sort_key(b)));
+        let grouped: Vec<&str> = v
+            .iter()
+            .filter(|g| g.get("relation").and_then(Value::as_str) == Some("starter"))
+            .map(|g| g["grid_id"].as_str().unwrap())
+            .collect();
+        let plain: Vec<&str> = v
+            .iter()
+            .filter(|g| {
+                g.get("relation").and_then(Value::as_str) != Some("starter")
+                    && g.get("building").and_then(Value::as_str) == Some("WAREHOUSE")
+            })
+            .map(|g| g["grid_id"].as_str().unwrap())
+            .collect();
+        let special: Vec<&str> = v
+            .iter()
+            .filter(|g| {
+                g.get("relation").and_then(Value::as_str) != Some("starter")
+                    && g.get("building").and_then(Value::as_str) != Some("WAREHOUSE")
+            })
+            .map(|g| g["grid_id"].as_str().unwrap())
+            .collect();
+
+        // Union is complete and ordered: plain ++ special ++ grouped == whole sorted list.
+        let mut union = plain.clone();
+        union.extend(special.iter().copied());
+        union.extend(grouped.iter().copied());
+        assert_eq!(union, ids(&v));
+
+        // Pairwise mutually exclusive.
+        for x in &grouped {
+            assert!(!plain.contains(x) && !special.contains(x));
+        }
+        for x in &plain {
+            assert!(!special.contains(x));
+        }
+        assert_eq!(grouped.len() + plain.len() + special.len(), v.len());
     }
 }

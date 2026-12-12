@@ -395,26 +395,37 @@ impl Team {
         };
 
         let preview: String = clipped.chars().take(80).collect();
-        for lid in targets {
-            if frm == "boss" {
-                let has_brain = self
-                    .roster
-                    .lane_clone(&lid)
-                    .and_then(|l| l.get("brain").and_then(Value::as_bool))
-                    .unwrap_or(false);
-                if has_brain {
-                    if let Some(ref poke_fn) = poke_cb {
-                        poke_fn(&lid, &format!("老板发话：{preview}"), 1.0);
-                    }
+        if frm == "boss" {
+            // 先一次性挑出有脑 lane（单次持锁，替掉逐个 lane_clone），再逐个回调。
+            let poke_targets: Vec<String> = {
+                let g = self.roster.read();
+                targets
+                    .into_iter()
+                    .filter(|lid| {
+                        g.lanes
+                            .get(lid)
+                            .and_then(|l| l.get("brain"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            };
+            if let Some(ref poke_fn) = poke_cb {
+                for lid in poke_targets {
+                    poke_fn(&lid, &format!("老板发话：{preview}"), 1.0);
                 }
-            } else if depth < MAX_CHAIN {
-                self.fire(
-                    "message",
-                    Some(&lid),
-                    &format!("{fname} 说：{preview}"),
-                    10.0,
-                    None,
-                );
+            }
+        } else {
+            for lid in targets {
+                if depth < MAX_CHAIN {
+                    self.fire(
+                        "message",
+                        Some(&lid),
+                        &format!("{fname} 说：{preview}"),
+                        10.0,
+                        None,
+                    );
+                }
             }
         }
 

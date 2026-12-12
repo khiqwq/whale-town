@@ -251,13 +251,27 @@ impl Inbox {
                 } else {
                     format!("读私聊失败：{}", exc.code)
                 };
+                // 失败诊断：exc.code + 是否走了缓存回退 + 账号标识（rid 为空时用 slug）。
+                let rid = r.rid.as_deref().unwrap_or("");
+                let fell_back = cached_hit.is_some();
+                eprintln!(
+                    "[inbox] dm thread read failed slug={slug} rid={rid} peer={peer} code={} cached_stale={fell_back}",
+                    exc.code
+                );
+                let diag = json!({
+                    "error_code": exc.code,
+                    "cached_stale": fell_back,
+                    "slug": slug,
+                    "rid": rid,
+                });
                 if let Some(mut hit) = cached_hit {
                     hit.insert("cached".into(), json!(true));
                     hit.insert("stale".into(), json!(true));
                     hit.insert("note".into(), json!(note));
+                    hit.insert("diag".into(), diag);
                     Value::Object(hit)
                 } else {
-                    json!({"ok": false, "error": note})
+                    json!({"ok": false, "error": note, "diag": diag})
                 }
             }
         }
