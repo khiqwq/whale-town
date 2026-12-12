@@ -278,6 +278,14 @@ mod tests {
         // `limit = 0` is clamped to one newest event.
         assert_eq!(seqs(bus.after(0, 0, None, None)), vec![5]);
         assert!(bus.after(5, 10, None, None).is_empty());
+        // `limit` larger than the number of matches: all matches, still ascending.
+        assert_eq!(seqs(bus.after(0, 100, None, None)), vec![1, 2, 3, 4, 5]);
+        assert_eq!(seqs(bus.after(0, usize::MAX, Some("a"), None)), vec![1, 3, 4]);
+        // Unknown lane / slug: empty, no panic.
+        assert!(bus.after(0, 10, Some("nope"), None).is_empty());
+        assert!(bus.after(0, 10, None, Some("nope")).is_empty());
+        assert!(bus.after(0, 10, Some("a"), Some("nope")).is_empty());
+        assert!(bus.after(0, 10, Some("nope"), Some("s1")).is_empty());
     }
 
     #[test]
