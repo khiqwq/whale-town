@@ -25,4 +25,18 @@ if [ ! -x "$BIN_RELEASE" ]; then
   fi
 fi
 
+# Guard against a wedged server: without coreutils `timeout` (macOS / Termux)
+# fall back to a plain exec. Exit 124 = killed after 30s of TERM resistance.
+if command -v timeout >/dev/null 2>&1; then
+  timeout --signal=TERM 30s "$BIN_RELEASE" "$@"
+  rc=$?
+  if [ "$rc" -eq 124 ]; then
+    echo "[mingyue] Server did not exit within 30s of SIGTERM; force-killed." >&2
+  fi
+  exit "$rc"
+fi
+if [ ! -x "$BIN_RELEASE" ]; then
+  echo "Error: build finished but $BIN_RELEASE is missing or not executable." >&2
+  exit 1
+fi
 exec "$BIN_RELEASE" "$@"
