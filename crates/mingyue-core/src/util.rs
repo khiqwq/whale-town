@@ -594,4 +594,20 @@ mod tests {
         );
         assert_eq!(got, PathBuf::from("."));
     }
+
+    #[test]
+    fn now_helpers_return_sane_epoch_and_ms_precision() {
+        // 2020-01-01 .. 2100-01-01: catches a sec/ms unit mix-up or a zeroed clock.
+        const MIN: f64 = 1_577_836_800.0;
+        const MAX: f64 = 4_102_444_800.0;
+        let sec = now_sec();
+        assert!(sec.is_finite() && (MIN..MAX).contains(&sec), "now_sec out of range: {sec}");
+
+        let ms = now_ms_f64();
+        assert!(ms.is_finite() && (MIN..MAX).contains(&ms), "now_ms_f64 out of range: {ms}");
+        // Truncation at millisecond granularity (tolerates a clock tick between calls).
+        assert!((ms - sec).abs() <= 0.001, "now_ms_f64 vs now_sec drift: {ms} / {sec}");
+        // Rounded to 3 decimals, i.e. an integral number of milliseconds.
+        assert_eq!(ms, (ms * 1000.0).round() / 1000.0, "now_ms_f64 not ms-aligned: {ms}");
+    }
 }
