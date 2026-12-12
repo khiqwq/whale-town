@@ -903,7 +903,11 @@ impl HubContext {
         });
 
         let results = join_all(futs).await;
-        let mut seen = HashSet::new();
+        // `seen` is a per-call local (not shared across tasks): the concurrent
+        // fetches above only produce batches; dedup happens here on this one task.
+        let mut seen: HashSet<String> = HashSet::with_capacity(
+            prev_our_by_rid.values().map(Vec::len).sum::<usize>() + roster_listed_slugs.len(),
+        );
         let mut out = Vec::new();
         let mut still_selling: HashSet<String> = HashSet::new();
 

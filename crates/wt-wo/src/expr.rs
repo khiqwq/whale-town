@@ -268,6 +268,7 @@ impl CompiledAssertion {
             tokens: &tokens,
             pos: 0,
             allow_funcs,
+            depth: 0,
         };
         let expr = parser.parse_top_comparison()?;
         let mut paths = Vec::new();
@@ -532,10 +533,21 @@ fn tokenize(input: &str) -> Result<Vec<Token>, ExprError> {
     Ok(out)
 }
 
+/// Maximum grammar nesting (parens / unary chains) accepted by the parser.
+///
+/// Every nesting level costs several stack frames (`parse_primary` ->
+/// `parse_additive` -> `parse_unary` -> `parse_primary`), so an unbounded
+/// attacker-supplied assertion such as `((((...me.x...))))` would overflow the
+/// stack. 128 is far beyond anything hand-written while keeping the worst-case
+/// frame count small.
+const MAX_NESTING_DEPTH: usize = 128;
+
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     allow_funcs: bool,
+    /// Current grammar nesting depth; guarded by [`Parser::enter`]/[`Parser::leave`].
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -547,6 +559,21 @@ impl<'a> Parser<'a> {
         let tok = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(tok)
+    }
+
+    /// Increment the nesting depth, failing once [`MAX_NESTING_DEPTH`] is exceeded.
+    fn enter(&mut self) -> Result<(), ExprError> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING_DEPTH {
+            return Err(ExprError(format!(
+                "断言嵌套层数超过上限 {MAX_NESTING_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
     }
 
     fn parse_top_comparison(&mut self) -> Result<CompareExpr, ExprError> {
@@ -596,18 +623,22 @@ impl<'a> Parser<'a> {
         match self.peek() {
             Some(Token::Plus) => {
                 self.next();
-                let operand = self.parse_unary()?;
+                self.enter()?;
+                let operand = self.parse_unary();
+                self.leave();
                 Ok(Expr::Unary {
                     op: UnaryOp::Plus,
-                    operand: Box::new(operand),
+                    operand: Box::new(operand?),
                 })
             }
             Some(Token::Minus) => {
                 self.next();
-                let operand = self.parse_unary()?;
+                self.enter()?;
+                let operand = self.parse_unary();
+                self.leave();
                 Ok(Expr::Unary {
                     op: UnaryOp::Minus,
-                    operand: Box::new(operand),
+                    operand: Box::new(operand?),
                 })
             }
             _ => self.parse_primary(),
@@ -623,7 +654,10 @@ impl<'a> Parser<'a> {
             Token::Float(f) => Ok(Expr::Literal(Literal::Float(f))),
             Token::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
             Token::LParen => {
-                let inner = self.parse_additive()?;
+                self.enter()?;
+                let inner = self.parse_additive();
+                self.leave();
+                let inner = inner?;
                 if self.next() != Some(&Token::RParen) {
                     return Err(ExprError("括号未闭合 ')'".to_string()));
                 }
