@@ -676,16 +676,19 @@ impl MingyueApp {
                     .execute_raw(Method::GET, "/me", Some(tok), None, None, None)
                     .await;
                 if me_out.ok {
+                    // 响应可能为 null/数组：非对象时 `get` 恒返回 None，若退回
+                    // `&me_out.body` 会让后续字段提取静默失效；此时直接退回条目自带值。
                     let me_obj = me_out
                         .body
-                        .get("resident")
-                        .filter(|x| x.is_object())
-                        .unwrap_or(&me_out.body);
-                    if let Some(r_str) = me_obj.get("resident_id").and_then(Value::as_str) {
-                        rid = Some(r_str.to_string());
-                    }
-                    if let Some(n_str) = me_obj.get("nickname").and_then(Value::as_str) {
-                        nick = Some(n_str.to_string());
+                        .as_object()
+                        .map(|o| o.get("resident").filter(|x| x.is_object()).unwrap_or(&me_out.body));
+                    if let Some(me_obj) = me_obj {
+                        if let Some(r_str) = me_obj.get("resident_id").and_then(Value::as_str) {
+                            rid = Some(r_str.to_string());
+                        }
+                        if let Some(n_str) = me_obj.get("nickname").and_then(Value::as_str) {
+                            nick = Some(n_str.to_string());
+                        }
                     }
                 } else {
                     let code = me_out
