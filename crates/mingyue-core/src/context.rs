@@ -29,6 +29,9 @@ use wt_wo::Snapshot;
 pub type LlmLookupFn = Arc<dyn Fn(&str) -> Option<LlmClient> + Send + Sync>;
 pub type AgentCreatedFn = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Hard ceiling (seconds) for the inline `/notices` read on the polling sweep; see `read_notices`.
+const NOTICES_TIMEOUT_SEC: u64 = 5;
+
 pub struct HubContext {
     pub cfg: RwLock<Value>,
     pub demo: bool,
@@ -543,10 +546,31 @@ impl HubContext {
             ("peek", if peek { "true" } else { "false" }),
             ("limit", "20"),
         ];
-        let resp = match self.client.get_json("/notices", &cred.permanent_token, Some(&query)).await
-        {
-            Ok(r) => r,
-            Err(exc) => {
+        // `/notices` is read inline from the polling sweep (`sweep_one`), so cap it with a short
+        // timeout: the client default (`WT_TIMEOUT`, 30s) × 4 attempts would otherwise stall the
+        // whole polling round on a slow upstream. A timeout degrades to its own throttled alert.
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(NOTICES_TIMEOUT_SEC),
+            self.client
+                .get_json("/notices", &cred.permanent_token, Some(&query)),
+        )
+        .await;
+        let resp = match fetched {
+            Err(_elapsed) => {
+                self.alert_once(
+                    Some(slug),
+                    "notice-timeout",
+                    &format!(
+                        "{slug} 读取官方通知超时（{}s），本轮跳过",
+                        NOTICES_TIMEOUT_SEC
+                    ),
+                    None,
+                    1800.0,
+                );
+                return;
+            }
+            Ok(Ok(r)) => r,
+            Ok(Err(exc)) => {
                 self.alert_once(
                     Some(slug),
                     "notice-err",
