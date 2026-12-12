@@ -108,10 +108,23 @@ serve_status_json() {
   timeout 10 tailscale serve status --json 2>/dev/null
 }
 
+# `tailscale serve status --json` is a CLI call that the daemon answers from its
+# own state; `ensure_serve` and the --once path each used to shell it out twice
+# per poll (once for mingyue, once for dsh).  Cache one copy per invocation.
+SERVE_JSON=
+SERVE_JSON_LOADED=0
+load_serve_json() {
+  if (( SERVE_JSON_LOADED == 0 )); then
+    SERVE_JSON=$(serve_status_json) || SERVE_JSON=
+    SERVE_JSON_LOADED=1
+  fi
+  [[ -n "$SERVE_JSON" ]]
+}
+
 # mingyue: HTTPS 443 + HTTP 80 on the MagicDNS name -> 127.0.0.1:8787
 mingyue_serve_present() {
   local out
-  out=$(serve_status_json) || return 1
+  out=$(load_serve_json && printf '%s' "$SERVE_JSON") || return 1
   printf '%s' "$out" | python3 -c '
 import json, sys
 try:
@@ -133,7 +146,7 @@ sys.exit(1)
 # HTTP-mode proxy answered 404 when the Host header was the bare IP.
 dsh_serve_present() {
   local out
-  out=$(serve_status_json) || return 1
+  out=$(load_serve_json && printf '%s' "$SERVE_JSON") || return 1
   printf '%s' "$out" | python3 -c '
 import json, sys
 try:
