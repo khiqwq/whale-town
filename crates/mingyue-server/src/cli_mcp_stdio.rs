@@ -73,12 +73,24 @@ impl BridgeState {
     }
 
     fn write_stdout_line(&self, val: &Value) {
+        let t0 = std::time::Instant::now();
         if let Ok(line) = serde_json::to_string(val) {
             let _g = self.stdout_lock.lock();
             let mut out = io::stdout().lock();
             let _ = writeln!(out, "{line}");
             let _ = out.flush();
         }
+        // Observability only: structured stderr log, never touches the stdout JSON-RPC protocol.
+        eprintln!(
+            "{}",
+            json!({
+                "bridge": "mcp-stdio",
+                "dir": "out",
+                "method": val.get("method").and_then(Value::as_str),
+                "id": val.get("id"),
+                "us": t0.elapsed().as_micros() as u64,
+            })
+        );
     }
 
     async fn post_once(
