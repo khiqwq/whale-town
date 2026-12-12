@@ -41,7 +41,10 @@ def load(name, default=None):
         return default
 stats = load("rpm-stats.json") or {}
 status = load("status.json") or {}
-paused = os.path.exists(os.path.join(rt, "RPM_PAUSED")) or str(stats.get("paused")).lower() == "true"
+paused = (str(stats.get("paused")).lower() == "true"
+          or os.path.exists(os.path.join(rt, "RPM_PAUSED")))
+if os.path.exists(os.path.join(rt, "RPM_RESUME")):
+    paused = False  # resume sentinel wins, same as rpm-hammer/env-lib
 print(f"paused={int(paused)}  usable_rpm={stats.get('usable_rpm')}  "
       f"attempt_rpm={stats.get('attempt_rpm')}  reasoning_effort={stats.get('reasoning_effort')}  "
       f"reasoning_tokens={stats.get('reasoning_tokens')}")

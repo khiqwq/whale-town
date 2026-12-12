@@ -448,6 +448,29 @@ EXCERPT_LINES = max(0, _env_int("RPM_PROMPT_EXCERPT_LINES", 24))
 # Distinct excerpt windows per repo area (0 = only the fixed CODE_ANGLES set).
 POOL_WINDOWS = max(0, _env_int("RPM_POOL_WINDOWS", 48))
 _excerpt_cache: dict[str, str] = {}
+# (path) -> (mtime_ns, size, lines).  Both the window count and the excerpt
+# body walk the whole file; caching the lines keyed on the stat signature
+# turns ~2 reads per repo area into one, and a rewrite still refreshes it.
+_file_lines_cache: dict[str, tuple[int, int, list[str]]] = {}
+
+
+def _cached_lines(path: str) -> list[str] | None:
+    """Read ``path`` once per (mtime, size); None when missing/unreadable."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    hit = _file_lines_cache.get(path)
+    if hit is not None and hit[0] == key[0] and hit[1] == key[1]:
+        return hit[2]
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return None
+    _file_lines_cache[path] = (key[0], key[1], lines)
+    return lines
 
 
 def resolve_repo_path(path: str) -> str:
@@ -470,11 +493,7 @@ def file_excerpt(path: str, start_line: int) -> str:
     """
     if EXCERPT_LINES <= 0:
         return ""
-    try:
-        with open(resolve_repo_path(path), encoding="utf-8", errors="replace") as handle:
-            lines = handle.readlines()
-    except OSError:
-        return ""
+    lines = _cached_lines(resolve_repo_path(path))
     if not lines:
         return ""
     start = start_line % len(lines)
@@ -595,11 +614,10 @@ def _excerpt_window_starts(path: str, seed: int) -> list[int]:
     """Bounded set of distinct excerpt windows for one repo area."""
     if EXCERPT_LINES <= 0 or POOL_WINDOWS <= 0:
         return []
-    try:
-        with open(resolve_repo_path(path), encoding="utf-8", errors="replace") as handle:
-            total = sum(1 for _ in handle)
-    except OSError:
+    lines = _cached_lines(resolve_repo_path(path))
+    if not lines:
         return []
+    total = len(lines)
     if total <= EXCERPT_LINES:
         return []
     # Windows slide by EXCERPT_LINES so consecutive windows never overlap; the
@@ -655,7 +673,13 @@ def dedupe_pool(pool: list[dict]) -> list[dict]:
 
 
 def prompt_id_for(tag: str, prompt: str) -> str:
-    """Stable id per logical prompt: identical text => identical id => dedupe."""
+    """Stable id per logical prompt: identical text => identical id => dedupe.
+
+    A non-str prompt (None from a malformed RPM_PROMPT_POOL row) hashes as ""
+    instead of raising AttributeError out of the load/dedupe path.
+    """
+    if not isinstance(prompt, str):
+        prompt = ""
     digest = hashlib.sha256(prompt.encode("utf-8")).hexdigest()[:12]
     return f"{tag}:{digest}"
 
@@ -2776,6 +2800,7 @@ def selftest() -> int:
         assert len(ids) == len(PROMPT_POOL), "prompt_id collision"
         assert prompt_id_for("a", "same") == prompt_id_for("a", "same")
         assert prompt_id_for("a", "same") != prompt_id_for("a", "other")
+        assert prompt_id_for("a", None) == prompt_id_for("a", "")  # no AttributeError
         assert any("crates/" in i["prompt"] for i in PROMPT_POOL)
         picked = next_prompt()
         assert set(picked) == {"tag", "prompt", "prompt_id"}, picked
