@@ -392,4 +392,31 @@ mod tests {
             .unwrap();
         assert_eq!(r9.total_moves, 8);
     }
+
+    #[test]
+    fn test_ingest_single_block_json_returns_zero_on_bad_input() {
+        let mut g = RoadGraph::empty(9);
+        // Missing both block_id and current_block.
+        assert_eq!(
+            g.ingest_blocks_json(&json!({"adjacent_roads": [{"target_block": "8,8", "toll": 3}]})),
+            0
+        );
+        // block_id not a string.
+        assert_eq!(
+            g.ingest_blocks_json(&json!({"block_id": 42, "adjacent_roads": []})),
+            0
+        );
+        // Unparseable block_id (parse_with_dim fails).
+        assert_eq!(
+            g.ingest_blocks_json(&json!({"block_id": "not-a-block", "adjacent_roads": [{"target_block": "8,8", "toll": 3}]})),
+            0
+        );
+        // Out-of-bounds coord rejected by parse_with_dim.
+        assert_eq!(
+            g.ingest_blocks_json(&json!({"current_block": "9,9", "adjacent_roads": [{"target_block": "8,8", "toll": 3}]})),
+            0
+        );
+        // No toll was ingested from the rejected payloads.
+        assert_eq!(g.edge_toll(BlockCoord::new(8, 7), BlockCoord::new(8, 8)), None);
+    }
 }
