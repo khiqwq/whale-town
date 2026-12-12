@@ -19,11 +19,7 @@ pub struct Inbox {
 }
 
 impl Inbox {
-    pub fn new(
-        client: WhaleClient,
-        cred_store: Arc<CredentialStore>,
-        roster: Arc<Roster>,
-    ) -> Self {
+    pub fn new(client: WhaleClient, cred_store: Arc<CredentialStore>, roster: Arc<Roster>) -> Self {
         Self {
             client,
             cred_store,
@@ -33,13 +29,7 @@ impl Inbox {
         }
     }
 
-    pub async fn read(
-        &self,
-        slug: &str,
-        limit: usize,
-        max_age: f64,
-        fresh: bool,
-    ) -> Value {
+    pub async fn read(&self, slug: &str, limit: usize, max_age: f64, fresh: bool) -> Value {
         // 入口留痕：`tracing` subscriber 只在 server 里装，单测/库调用方下 info! 会被静默丢弃，
         // 所以和 bus.rs/possess.rs 一样用 `eprintln!` 保证这条诊断一定可见。
         eprintln!(
@@ -90,7 +80,11 @@ impl Inbox {
                 } else {
                     format!("读收件箱失败：{}", exc.code)
                 };
-                eprintln!("mingyue: inbox read slug={slug} source=network ok=false code={} stale={}", exc.code, cached_hit.is_some());
+                eprintln!(
+                    "mingyue: inbox read slug={slug} source=network ok=false code={} stale={}",
+                    exc.code,
+                    cached_hit.is_some()
+                );
                 if let Some(mut hit) = cached_hit {
                     let fetched_at = hit.get("fetched_at").and_then(Value::as_f64).unwrap_or(0.0);
                     let mins = ((now - fetched_at) / 60.0).max(0.0) as i64;
@@ -270,7 +264,10 @@ fn shape_thread_msgs(items: Vec<Value>, me_rid: &str, peer: &str) -> Vec<Value> 
             if content.trim().is_empty() {
                 return None;
             }
-            let from_rid = mo.get("from_resident_id").and_then(Value::as_str).unwrap_or("");
+            let from_rid = mo
+                .get("from_resident_id")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             let mine = !me_rid.is_empty() && from_rid == me_rid;
             let frm = if mine {
                 "我方".to_string()
@@ -326,7 +323,10 @@ mod tests {
         let msgs = vec![m(true), m(true), m(true), m(false)];
         let streak = trailing_mine_streak(&msgs);
         assert_eq!(streak, 0);
-        assert!(streak < 3, "末尾一条非我方应使 streak 归零、不触发 dm_limit_blocked");
+        assert!(
+            streak < 3,
+            "末尾一条非我方应使 streak 归零、不触发 dm_limit_blocked"
+        );
     }
 
     #[test]

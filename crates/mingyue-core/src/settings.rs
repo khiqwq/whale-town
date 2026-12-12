@@ -49,9 +49,9 @@ fn normalize_v1_url(raw: &str) -> String {
         return String::new();
     }
     if u.ends_with("/v1")
-        || u.rsplit('/')
-            .next()
-            .map_or(false, |seg| seg.starts_with('v') && seg[1..].chars().all(|c| c.is_ascii_digit()))
+        || u.rsplit('/').next().map_or(false, |seg| {
+            seg.starts_with('v') && seg[1..].chars().all(|c| c.is_ascii_digit())
+        })
     {
         u.to_string()
     } else {
@@ -165,7 +165,12 @@ impl MingyueApp {
             .collect();
 
         let mcp_url = self.mcp_url_str();
-        let loose_mode = self.ctx.repo_root.join("mingyue").join("dashboard").is_dir();
+        let loose_mode = self
+            .ctx
+            .repo_root
+            .join("mingyue")
+            .join("dashboard")
+            .is_dir();
 
         json!({
             "ok": true,
@@ -236,7 +241,10 @@ impl MingyueApp {
         let mut merged_disk = disk_base;
         for section in ["org", "town", "routines", "dashboard"] {
             if let Some(sub) = patch.get(section) {
-                let prev = merged_disk.get(section).cloned().unwrap_or_else(|| json!({}));
+                let prev = merged_disk
+                    .get(section)
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 merged_disk[section] = merge_config(&prev, sub);
             }
         }

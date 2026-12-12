@@ -338,7 +338,11 @@ pub fn playbook_block_new_for_lane(ctx: &HubContext, lane: &str, max: usize) -> 
     let path = dir.join(format!(
         "{}.txt",
         lane.chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            })
             .collect::<String>()
     ));
     let mut seen: Vec<String> = std::fs::read_to_string(&path)
@@ -550,9 +554,10 @@ fn format_carried(r: &Resident) -> String {
 }
 
 pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> String {
-    let mut rows =
-        vec!["slug | 昵称 | 线 | 状态 | 位置 | 饱食 | 币 | 券 | 随身 | 资格/装备 | 当前单 | 上一单"
-            .to_string()];
+    let mut rows = vec![
+        "slug | 昵称 | 线 | 状态 | 位置 | 饱食 | 币 | 券 | 随身 | 资格/装备 | 当前单 | 上一单"
+            .to_string(),
+    ];
     // Snapshot under a short read guard, then format without holding the roster lock.
     let (residents, lane_names) = {
         let rg = ctx.roster.read();
@@ -602,7 +607,11 @@ pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> St
             .collect();
         let mut quals = r.licenses();
         for e in &r.equipped {
-            if let Some(nm) = e.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(nm) = e
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 quals.push(nm.to_string());
             }
         }
@@ -615,7 +624,10 @@ pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> St
             (Some(w), Some(mw)) => format!("[{w}/{mw}] "),
             _ => String::new(),
         };
-        let lname = lane_names.get(&r.lane).map(String::as_str).unwrap_or(&r.lane);
+        let lname = lane_names
+            .get(&r.lane)
+            .map(String::as_str)
+            .unwrap_or(&r.lane);
         let blk = r.block.as_deref().unwrap_or("-");
         let hunger = r
             .hunger
@@ -625,10 +637,9 @@ pub fn render_residents_table(ctx: &HubContext, filter_lane: Option<&str>) -> St
             .coins
             .map(|c| c.to_string())
             .unwrap_or_else(|| "-".to_string());
-        let tc = r
-            .tc
-            .map(|t| t.to_string())
-            .unwrap_or_else(|| "-".to_string());
+        let tc =
+            r.tc.map(|t| t.to_string())
+                .unwrap_or_else(|| "-".to_string());
         rows.push(format!(
             "{} | {} | {lname} | {} | {blk} | {hunger} | {coins} | {tc} | {wtag}{} | {quals_str} | {cur} | {last}",
             r.slug,
@@ -748,7 +759,12 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
                     .and_then(|l| l.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or(&r.lane);
-                format!("{}({lnm},{},{})", r.slug, r.status, r.block.as_deref().unwrap_or("-"))
+                format!(
+                    "{}({lnm},{},{})",
+                    r.slug,
+                    r.status,
+                    r.block.as_deref().unwrap_or("-")
+                )
             })
             .collect::<Vec<_>>()
             .join(" ");
@@ -757,9 +773,7 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
             .res
             .values()
             .filter(|r| {
-                r.lane != park_id
-                    && r.status == "awake"
-                    && r.hunger.map_or(false, |h| h < 160.0)
+                r.lane != park_id && r.status == "awake" && r.hunger.map_or(false, |h| h < 160.0)
             })
             .collect();
         low_h.sort_by(|a, b| {
@@ -781,8 +795,12 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
                     r.slug,
                     r.block.as_deref().unwrap_or("-"),
                     r.hunger.unwrap_or(0.0) as i64,
-                    r.weight.map(|w| w.to_string()).unwrap_or_else(|| "-".into()),
-                    r.max_weight.map(|w| w.to_string()).unwrap_or_else(|| "-".into())
+                    r.weight
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    r.max_weight
+                        .map(|w| w.to_string())
+                        .unwrap_or_else(|| "-".into())
                 )
             })
             .collect::<Vec<_>>()
@@ -858,7 +876,10 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
     parts.push("【其他内线（别人之间的，供你了解全局，不用回）】".to_string());
     parts.push(render_other_comms(ctx, lane));
     parts.push(format!("【{}居民】", if hub { "全队" } else { "本线" }));
-    parts.push(render_residents_table(ctx, if hub { None } else { Some(lane) }));
+    parts.push(render_residents_table(
+        ctx,
+        if hub { None } else { Some(lane) },
+    ));
     if !hub {
         parts.push("【其他线的号】".to_string());
         parts.push(if other_lanes_res.is_empty() {
@@ -872,13 +893,20 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
         parts.push(low_hunger);
     }
     parts.push("【仓库】".to_string());
-    parts.push(render_warehouses_summary(ctx, if hub { None } else { Some(lane) }));
+    parts.push(render_warehouses_summary(
+        ctx,
+        if hub { None } else { Some(lane) },
+    ));
     parts.push("【盘口】".to_string());
     parts.push(render_markets_summary(ctx));
     parts.push("【居民打算】".to_string());
     parts.push(intents);
     parts.push("【其他 agent 动态】".to_string());
-    parts.push(if peers.is_empty() { "（无）".to_string() } else { peers });
+    parts.push(if peers.is_empty() {
+        "（无）".to_string()
+    } else {
+        peers
+    });
     parts.push(format!("【中枢给本线的重点】{focus}"));
     parts.push("【最近事件】".to_string());
     parts.push(render_recent_events(ctx, lane, 14));
@@ -960,7 +988,10 @@ fn render_warehouses_summary(ctx: &HubContext, lane: Option<&str>) -> String {
         let res = ["ore", "wood", "salt", "fruit"]
             .iter()
             .filter_map(|k| {
-                let n = st.and_then(|s| s.get(*k)).and_then(Value::as_i64).unwrap_or(0);
+                let n = st
+                    .and_then(|s| s.get(*k))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 (n > 0).then(|| format!("{k}{n}"))
             })
             .collect::<Vec<_>>()
@@ -1011,10 +1042,14 @@ fn render_warehouses_summary(ctx: &HubContext, lane: Option<&str>) -> String {
             _ => String::new(),
         };
         let as_of = fmt_hhmm(g.get("_at").and_then(Value::as_f64).unwrap_or(0.0));
-        let blk = g
-            .get("block")
-            .and_then(Value::as_str)
-            .unwrap_or(if gid.starts_with("starter:") { "3,3" } else { "-" });
+        let blk =
+            g.get("block")
+                .and_then(Value::as_str)
+                .unwrap_or(if gid.starts_with("starter:") {
+                    "3,3"
+                } else {
+                    "-"
+                });
         let rel = g.get("relation").and_then(Value::as_str).unwrap_or("-");
         let bld = g.get("building").and_then(Value::as_str).unwrap_or("空地");
         let starter_tag = if rel == "starter" || gid.starts_with("starter:") {
@@ -1189,7 +1224,10 @@ fn render_markets_summary(ctx: &HubContext) -> String {
         .iter()
         .any(|r| r.status == "awake")
     {
-        rows.push("⚠ 全队现在 0 人醒着：上面（如果有）都是旧数据。要实时盘口，就叫醒一个在目标区块的号。".to_string());
+        rows.push(
+            "⚠ 全队现在 0 人醒着：上面（如果有）都是旧数据。要实时盘口，就叫醒一个在目标区块的号。"
+                .to_string(),
+        );
     }
     if rows.is_empty() {
         "（暂无盘口数据：我方还没人醒着看过盘）".to_string()
@@ -1272,7 +1310,11 @@ fn build_road_graph(
             for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let (nx, ny) = (x + dx, y + dy);
                 if (0..7).contains(&nx) && (0..7).contains(&ny) {
-                    let max_ring = (x - 3).abs().max((y - 3).abs()).max((nx - 3).abs()).max((ny - 3).abs());
+                    let max_ring = (x - 3)
+                        .abs()
+                        .max((y - 3).abs())
+                        .max((nx - 3).abs())
+                        .max((ny - 3).abs());
                     let est = if max_ring <= 1 {
                         2
                     } else if max_ring == 2 {
@@ -1294,18 +1336,16 @@ fn build_road_graph(
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     blocks_vec.sort_by(|a, b| {
-        let ta = a
-            .1
-            .get("seen_at")
-            .or_else(|| a.1.get("updated_at"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let tb = b
-            .1
-            .get("seen_at")
-            .or_else(|| b.1.get("updated_at"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        let ta =
+            a.1.get("seen_at")
+                .or_else(|| a.1.get("updated_at"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+        let tb =
+            b.1.get("seen_at")
+                .or_else(|| b.1.get("updated_at"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
         tb.partial_cmp(&ta).unwrap_or(CmpOrdering::Equal)
     });
 
@@ -1329,19 +1369,29 @@ fn build_road_graph(
                 format!("{tgt_blk}__{blk}")
             };
 
-            if adj_tolls.get(&blk).map_or(false, |m| m.contains_key(&tgt_blk))
+            if adj_tolls
+                .get(&blk)
+                .map_or(false, |m| m.contains_key(&tgt_blk))
                 && !exact_edges.contains(&(blk.clone(), tgt_blk.clone()))
             {
                 let tval = ao.get("toll").and_then(Value::as_i64).unwrap_or(0);
-                adj_tolls.entry(blk.clone()).or_default().insert(tgt_blk.clone(), tval);
-                adj_tolls.entry(tgt_blk.clone()).or_default().insert(blk.clone(), tval);
+                adj_tolls
+                    .entry(blk.clone())
+                    .or_default()
+                    .insert(tgt_blk.clone(), tval);
+                adj_tolls
+                    .entry(tgt_blk.clone())
+                    .or_default()
+                    .insert(blk.clone(), tval);
                 exact_edges.insert((blk.clone(), tgt_blk.clone()));
                 exact_edges.insert((tgt_blk.clone(), blk.clone()));
             }
 
             let is_adj = parse_xy(&blk)
                 .zip(parse_xy(&tgt_blk))
-                .map_or(false, |((x1, y1), (x2, y2))| (x1 - x2).abs() + (y1 - y2).abs() == 1);
+                .map_or(false, |((x1, y1), (x2, y2))| {
+                    (x1 - x2).abs() + (y1 - y2).abs() == 1
+                });
             if !is_adj || !seen_roads.insert(rid_key.clone()) {
                 continue;
             }
@@ -1349,7 +1399,10 @@ fn build_road_graph(
             let toll = ao.get("toll").and_then(Value::as_i64).unwrap_or(0);
             let sub = ao.get("repair_subsidy").and_then(Value::as_object);
             let claimable = sub
-                .and_then(|s| s.get("max_claimable_now").or_else(|| s.get("remaining_coins")))
+                .and_then(|s| {
+                    s.get("max_claimable_now")
+                        .or_else(|| s.get("remaining_coins"))
+                })
                 .and_then(Value::as_i64)
                 .unwrap_or(0);
             let mut per_pt = sub
@@ -1380,7 +1433,10 @@ fn build_road_graph(
                 } else {
                     eff_max
                 };
-                let upd = binfo.get("updated_at").and_then(Value::as_f64).unwrap_or(0.0);
+                let upd = binfo
+                    .get("updated_at")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
                 subsidized_roads.push(json!({
                     "road_id": rid_key,
                     "from_block": blk,
@@ -1398,12 +1454,30 @@ fn build_road_graph(
     }
 
     subsidized_roads.sort_by(|a, b| {
-        let ma = a.get("medium_claimable_coins").and_then(Value::as_i64).unwrap_or(0);
-        let mb = b.get("medium_claimable_coins").and_then(Value::as_i64).unwrap_or(0);
-        let pa = a.get("coins_per_point").and_then(Value::as_i64).unwrap_or(0);
-        let pb = b.get("coins_per_point").and_then(Value::as_i64).unwrap_or(0);
-        let ea = a.get("effective_max_coins").and_then(Value::as_i64).unwrap_or(0);
-        let eb = b.get("effective_max_coins").and_then(Value::as_i64).unwrap_or(0);
+        let ma = a
+            .get("medium_claimable_coins")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let mb = b
+            .get("medium_claimable_coins")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pa = a
+            .get("coins_per_point")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let pb = b
+            .get("coins_per_point")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let ea = a
+            .get("effective_max_coins")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let eb = b
+            .get("effective_max_coins")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
         (mb, pb, eb).cmp(&(ma, pa, ea))
     });
 
@@ -1555,13 +1629,26 @@ fn auto_skill_src(ctx: &HubContext, acct: &str, explicit_src: Option<&str>) -> O
                     .and_then(Value::as_object)
                     .map_or(false, |gd| {
                         gd.values().any(|qs| {
-                            qs.as_object()
-                                .map_or(false, |m| m.values().filter_map(Value::as_i64).sum::<i64>() > 0)
+                            qs.as_object().map_or(false, |m| {
+                                m.values().filter_map(Value::as_i64).sum::<i64>() > 0
+                            })
                         })
                     });
-                if st_s.and_then(|s| s.get("ore")).and_then(Value::as_i64).unwrap_or(0) >= 15
-                    || st_s.and_then(|s| s.get("wood")).and_then(Value::as_i64).unwrap_or(0) >= 15
-                    || st_s.and_then(|s| s.get("salt")).and_then(Value::as_i64).unwrap_or(0) >= 10
+                if st_s
+                    .and_then(|s| s.get("ore"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    >= 15
+                    || st_s
+                        .and_then(|s| s.get("wood"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        >= 15
+                    || st_s
+                        .and_then(|s| s.get("salt"))
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        >= 10
                     || has_goods
                 {
                     return Some(st_gid);
@@ -1591,12 +1678,21 @@ fn auto_skill_src(ctx: &HubContext, acct: &str, explicit_src: Option<&str>) -> O
             .and_then(Value::as_object)
             .map_or(false, |gd| {
                 gd.values().any(|qs| {
-                    qs.as_object()
-                        .map_or(false, |m| m.values().filter_map(Value::as_i64).sum::<i64>() > 0)
+                    qs.as_object().map_or(false, |m| {
+                        m.values().filter_map(Value::as_i64).sum::<i64>() > 0
+                    })
                 })
             });
-        if st_s.and_then(|s| s.get("ore")).and_then(Value::as_i64).unwrap_or(0) >= 15
-            || st_s.and_then(|s| s.get("wood")).and_then(Value::as_i64).unwrap_or(0) >= 15
+        if st_s
+            .and_then(|s| s.get("ore"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            >= 15
+            || st_s
+                .and_then(|s| s.get("wood"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                >= 15
             || has_goods
         {
             return Some(gid.clone());
@@ -4055,7 +4151,11 @@ pub fn mark_focus_done(ctx: &HubContext, day: &str, ids: &[&str]) {
         return;
     }
     let path = dir.join(format!("{}.txt", focus_trim_id(day)));
-    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         use std::io::Write;
         let _ = file.write_all(lines.as_bytes());
     }
@@ -4344,7 +4444,11 @@ mod tests {
         assert!(got[2].0.chars().count() <= 600, "long pointer not bounded");
         assert!(got.iter().all(|(_, ids, _)| ids.is_empty()), "{got:?}");
         for (text, _, _) in &got {
-            assert!(text.chars().count() <= 600, "pointer text not bounded: {}", text.chars().count());
+            assert!(
+                text.chars().count() <= 600,
+                "pointer text not bounded: {}",
+                text.chars().count()
+            );
         }
         assert!(!got.iter().any(|(t, _, _)| t.contains("普通聊天")));
         assert!(!got.iter().any(|(t, _, _)| t.contains("中枢冒充")));
@@ -4374,7 +4478,11 @@ mod tests {
             );
         }
         names.clear();
-        assert_eq!(verb_table_for(Some(&names)), "", "empty allowlist -> empty table");
+        assert_eq!(
+            verb_table_for(Some(&names)),
+            "",
+            "empty allowlist -> empty table"
+        );
     }
 
     // Allowlist miss: a verb not listed must not leak into the lane's verb table.
@@ -4384,10 +4492,20 @@ mod tests {
         set.insert("__no_such_verb__");
         assert!(!allowed_verb(Some(&set), "gather"));
         assert!(!allowed_verb(Some(&set), "__no_such_verb_2__"));
-        assert!(allowed_verb(None, "gather"), "None allowlist passes everything");
+        assert!(
+            allowed_verb(None, "gather"),
+            "None allowlist passes everything"
+        );
         let miss = vec!["__no_such_verb__".to_string()];
-        assert_eq!(verb_table_for(Some(&miss)), "", "miss-only allowlist -> empty");
-        assert!(!verb_table_for(None).is_empty(), "None allowlist -> full table");
+        assert_eq!(
+            verb_table_for(Some(&miss)),
+            "",
+            "miss-only allowlist -> empty"
+        );
+        assert!(
+            !verb_table_for(None).is_empty(),
+            "None allowlist -> full table"
+        );
     }
 
     // 3. mark_focus_done -> focus_done_ids roundtrip with distinct ids.
