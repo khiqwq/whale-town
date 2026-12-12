@@ -539,6 +539,13 @@ fn find_dedicated_warehouse(
             if cap - used > 0 {
                 return Some((gid.clone(), cap - used));
             }
+            // Mapping matched but the dedicated warehouse is full: keep scanning other
+            // candidates below, but log so a silent fallback-to-backpack is debuggable.
+            // `eprintln!` (not `tracing`) because no tracing subscriber is installed here.
+            eprintln!(
+                "mingyue: dedicated warehouse full product={product_upper} grid={gid} \
+                 block={block} cap={cap} used={used} — falling through to other candidates"
+            );
         }
     }
 

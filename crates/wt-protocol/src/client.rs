@@ -693,6 +693,11 @@ impl WhaleClient {
         idempotency_key: Option<&str>,
     ) -> RawHttpOutcome {
         let max_attempts = self.config.max_attempts.max(1);
+        // A `POST` without an `Idempotency-Key` has no server-side dedup guarantee: replaying it
+        // after an ambiguous failure (5xx / network error) could double-apply side effects.
+        let replay_safe = method != Method::POST
+            || idempotency_key.is_some_and(|k| !k.trim().is_empty());
+        let max_attempts = if replay_safe { max_attempts } else { 1 };
         let secret = token.unwrap_or("");
 
         // Fast-fail if upstream circuit breaker is currently Open
@@ -1219,6 +1224,69 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(!err.message.contains(secret));
         assert!(err.message.contains("<REDACTED_TOKEN>"));
+    }
+
+    /// A `POST` without an `Idempotency-Key` has no server-side dedup guarantee, so even a
+    /// retryable `503` must be sent exactly once: replaying it could double-apply side effects.
+    #[tokio::test]
+    async fn test_whale_client_post_without_idempotency_key_never_replays() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let saw_idem = Arc::new(AtomicUsize::new(0));
+        let saw_idem_srv = saw_idem.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_srv.clone();
+                let idem_conn = saw_idem_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        let Ok(n) = sock.read(&mut buf).await else {
+                            break;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if String::from_utf8_lossy(&buf[..n])
+                            .to_ascii_lowercase()
+                            .contains("idempotency-key:")
+                        {
+                            idem_conn.fetch_add(1, Ordering::SeqCst);
+                        }
+                        hits_conn.fetch_add(1, Ordering::SeqCst);
+                        // Always retryable: if the client replayed, it would loop here.
+                        let body = r#"{"error":{"code":"SERVER_BUSY","message":"busy","retry_after_sec":0.01}}"#;
+                        let resp = format!(
+                            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        sock.write_all(resp.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let cfg = ClientConfig::default()
+            .with_base_url(format!("http://{addr}"))
+            .with_backoff_scale(0.01)
+            .with_max_attempts(4);
+        let client = WhaleClient::new(cfg).unwrap();
+
+        let outcome = client
+            .execute_raw(Method::POST, "/gather", Some("tok"), None, Some(&json!({})), None)
+            .await;
+        assert!(!outcome.ok);
+        assert_eq!(outcome.status, 503);
+        assert_eq!(outcome.tries, 1, "POST without Idempotency-Key must not retry");
+        assert_eq!(saw_idem.load(Ordering::SeqCst), 0, "no Idempotency-Key sent");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "request must be sent exactly once");
     }
 
     #[test]

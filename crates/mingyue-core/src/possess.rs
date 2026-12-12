@@ -5,7 +5,7 @@
 use crate::bus::Bus;
 use crate::policy::Policy;
 use crate::roster::Roster;
-use crate::util::{now_sec, read_json_file, DirtyTracker};
+use crate::util::{lock_file, now_sec, read_json_file, DirtyTracker};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -280,6 +280,8 @@ impl Possession {
             "sessions": kept_sessions,
         });
         if let Ok(txt) = serde_json::to_string_pretty(&doc) {
+            // Exclusive advisory lock pairs with the shared lock in `read_json_file`.
+            let _exclusive = lock_file(&self.file, true);
             let _ = atomic_write_str(&self.file, &txt);
         }
     }

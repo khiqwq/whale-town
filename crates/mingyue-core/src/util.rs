@@ -247,8 +247,31 @@ pub fn json_compact_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
     serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec())
 }
 
-/// Read UTF-8 JSON file tolerating UTF-8 BOM (`\u{feff}`).
+/// Take an advisory `flock(2)` on `path` (`LOCK_SH` when `exclusive` is false), returning the fd
+/// whose close releases it. No-op (`None`) on Windows; failures are non-fatal so the caller still
+/// proceeds lockless rather than dropping the read/write.
+#[cfg(not(target_os = "windows"))]
+pub fn lock_file(path: &Path, exclusive: bool) -> Option<File> {
+    use std::os::unix::io::AsRawFd;
+    let file = File::open(path).ok()?;
+    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+    // SAFETY: `fd` is owned by `file`, kept alive until the returned handle is dropped.
+    if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn lock_file(_path: &Path, _exclusive: bool) -> Option<File> {
+    None
+}
+
+/// Read UTF-8 JSON file tolerating UTF-8 BOM (`\u{feff}`), under a shared advisory lock so the
+/// read never interleaves with a `lock_file(path, true)` write-back (e.g. `possess_leases.json`).
 pub fn read_json_file(path: &Path) -> Option<Value> {
+    let _shared = lock_file(path, false);
     let raw = std::fs::read_to_string(path).ok()?;
     let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
     serde_json::from_str(clean).ok()
