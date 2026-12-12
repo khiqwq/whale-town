@@ -215,3 +215,148 @@ async fn main() {
         std::process::exit(code);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn parse_mcp_cli(args: &[&str]) -> (Option<String>, Option<String>, McpCliAction) {
+        let mut argv = vec!["mingyue", "mcp-cli"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("mcp-cli args should parse").command {
+            Some(Commands::McpCli { lane, url, action }) => (lane, url, action),
+            other => panic!("expected McpCli, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_cli_list_without_lane() {
+        let (lane, url, action) = parse_mcp_cli(&["list"]);
+        assert!(lane.is_none());
+        assert!(url.is_none());
+        assert!(matches!(action, McpCliAction::List));
+    }
+
+    #[test]
+    fn mcp_cli_possess_parses_lane_and_flags() {
+        let (lane, _, action) = parse_mcp_cli(&[
+            "--as", "shop", "possess", "--note", "接管", "--force", "--client", "cli-x",
+        ]);
+        assert_eq!(lane.as_deref(), Some("shop"));
+        match action {
+            McpCliAction::Possess {
+                note,
+                force,
+                client,
+            } => {
+                assert_eq!(note, "接管");
+                assert!(force);
+                assert_eq!(client, "cli-x");
+            }
+            other => panic!("expected Possess, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_cli_observe_defaults_and_peek() {
+        let (lane, _, action) = parse_mcp_cli(&["--agent", "farm", "observe"]);
+        assert_eq!(lane.as_deref(), Some("farm"));
+        match action {
+            McpCliAction::Observe { what, peek } => {
+                assert_eq!(what, "brief");
+                assert!(!peek);
+            }
+            other => panic!("expected Observe, got {other:?}"),
+        }
+        let (_, _, action) = parse_mcp_cli(&["--as", "farm", "observe", "full", "--peek"]);
+        match action {
+            McpCliAction::Observe { what, peek } => {
+                assert_eq!(what, "full");
+                assert!(peek);
+            }
+            other => panic!("expected Observe, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_cli_wait_and_act_and_release() {
+        let (lane, url, action) = parse_mcp_cli(&[
+            "--as", "hub", "--url", "http://127.0.0.1:9999/mcp", "wait", "--timeout", "3.5",
+        ]);
+        assert_eq!(lane.as_deref(), Some("hub"));
+        assert_eq!(url.as_deref(), Some("http://127.0.0.1:9999/mcp"));
+        match action {
+            McpCliAction::Wait { timeout } => assert_eq!(timeout, 3.5),
+            other => panic!("expected Wait, got {other:?}"),
+        }
+
+        let (_, _, action) = parse_mcp_cli(&[
+            "--as", "hub", "act", "send_message", r#"{"to":"boss"}"#, "--wait-sec", "7",
+        ]);
+        match action {
+            McpCliAction::Act {
+                tool,
+                args_json,
+                wait_sec,
+            } => {
+                assert_eq!(tool, "send_message");
+                assert_eq!(args_json, r#"{"to":"boss"}"#);
+                assert_eq!(wait_sec, 7.0);
+            }
+            other => panic!("expected Act, got {other:?}"),
+        }
+
+        let (lane, _, action) = parse_mcp_cli(&["--as", "hub", "release", "done"]);
+        assert_eq!(lane.as_deref(), Some("hub"));
+        match action {
+            McpCliAction::Release { summary } => assert_eq!(summary, "done"),
+            other => panic!("expected Release, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_cli_missing_lane_still_parses_lane_none() {
+        // lane 由 run_mcp_cli 的 require_lane 在运行期校验并返回 2，clap 解析阶段不拦截。
+        let (lane, _, action) = parse_mcp_cli(&["possess"]);
+        assert!(lane.is_none());
+        assert!(matches!(action, McpCliAction::Possess { .. }));
+        // --as 是父级 McpCli 的参数，只能写在子命令前；写在子命令后会被 clap 拒绝。
+        assert!(Cli::try_parse_from(["mingyue", "mcp-cli", "list", "--as", "shop"]).is_err());
+    }
+
+    #[test]
+    fn mcp_cli_subcommand_defaults() {
+        let (_, _, action) = parse_mcp_cli(&["--as", "shop", "possess"]);
+        match action {
+            McpCliAction::Possess {
+                note,
+                force,
+                client,
+            } => {
+                assert_eq!(note, "CLI 接管");
+                assert!(!force);
+                assert_eq!(client, "mingyue-cli");
+            }
+            other => panic!("expected Possess, got {other:?}"),
+        }
+        let (_, _, action) = parse_mcp_cli(&["--as", "shop", "act", "list_agents"]);
+        match action {
+            McpCliAction::Act {
+                tool,
+                args_json,
+                wait_sec,
+            } => {
+                assert_eq!(tool, "list_agents");
+                assert_eq!(args_json, "{}");
+                assert_eq!(wait_sec, 0.0);
+            }
+            other => panic!("expected Act, got {other:?}"),
+        }
+        let (_, _, action) = parse_mcp_cli(&["--as", "shop", "wait"]);
+        match action {
+            McpCliAction::Wait { timeout } => assert_eq!(timeout, 55.0),
+            other => panic!("expected Wait, got {other:?}"),
+        }
+    }
+}
