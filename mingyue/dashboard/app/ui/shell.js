@@ -346,6 +346,10 @@ export function initWorkbenchShell(engine) {
     if (wsSubEl) wsSubEl.textContent = activeDef.subtitle;
   }
 
+  // Cache last rendered markup: store events fire per-topic and often carry unchanged data,
+  // so skip re-assigning innerHTML when the derived HTML is identical (avoids tearing & redundant DOM writes).
+  const hudMarkupCache = { kpis: null, controls: null };
+
   function renderHudTelemetry() {
     const org = getOrg();
     const team = store.team;
@@ -402,12 +406,12 @@ export function initWorkbenchShell(engine) {
     // Floating KPI Capsule
     const kpiRoot = document.getElementById('hud-kpis');
     if (kpiRoot) {
+      let kpiHtml;
       if (team || assetsTot) {
         const totalCoins = assetsTot?.coins ?? residents.reduce((s, r) => s + (r.coins || 0), 0);
         const totalTc = assetsTot?.tc ?? residents.reduce((s, r) => s + (r.tc || 0), 0);
         const totalFood = assetsTot?.food ?? residents.reduce((s, r) => s + (r.food || 0), 0);
-        kpiRoot.hidden = false;
-        kpiRoot.innerHTML = `
+        kpiHtml = `
           <span class="hud-kpi gold">总鲸币 <b>${compactFmt(totalCoins)}</b></span>
           <span class="hud-sep"></span>
           <span class="hud-kpi cyan">路费券 <b>${numFmt(totalTc)}</b></span>
@@ -418,8 +422,7 @@ export function initWorkbenchShell(engine) {
         `;
       } else {
         const s = store.overview?.summary || {};
-        kpiRoot.hidden = false;
-        kpiRoot.innerHTML = `
+        kpiHtml = `
           <span class="hud-kpi emerald">居民 <b>${numFmt(s.resident_count ?? store.residents.size)}</b></span>
           <span class="hud-sep"></span>
           <span class="hud-kpi gold">流通币 <b>${compactFmt(s.total_coins)}</b></span>
@@ -427,15 +430,20 @@ export function initWorkbenchShell(engine) {
           <span class="hud-kpi cyan">总成交 <b>${compactFmt(s.total_trade_volume)}</b></span>
         `;
       }
+      kpiRoot.hidden = false;
+      if (kpiHtml !== hudMarkupCache.kpis) {
+        kpiRoot.innerHTML = kpiHtml;
+        hudMarkupCache.kpis = kpiHtml;
+      }
     }
 
     // Tactical Controls Capsule (Live/Observe + Emergency Stop)
     const ctrlRoot = document.getElementById('hud-controls');
     if (ctrlRoot) {
+      let ctrlHtml;
       if (team && ctl) {
         const isLive = team.mode === 'live';
-        ctrlRoot.hidden = false;
-        ctrlRoot.innerHTML = `
+        ctrlHtml = `
           ${!team.demo ? `
             <button type="button" class="hud-pill-btn ${isLive ? 'live' : 'obs'}" data-switch-mode="${isLive ? 'observe' : 'live'}" title="点击切换观察演练与实盘执行模式">
               ${isLive ? '● 实盘执行' : '◎ 观察演练'}
@@ -446,8 +454,12 @@ export function initWorkbenchShell(engine) {
           </button>
         `;
       } else {
-        ctrlRoot.hidden = true;
-        ctrlRoot.innerHTML = '';
+        ctrlHtml = '';
+      }
+      ctrlRoot.hidden = !ctrlHtml;
+      if (ctrlHtml !== hudMarkupCache.controls) {
+        ctrlRoot.innerHTML = ctrlHtml;
+        hudMarkupCache.controls = ctrlHtml;
       }
     }
 
