@@ -53,16 +53,42 @@ pub fn default_triggers(lane_id: &str) -> BTreeMap<String, bool> {
     let active: &[&str] = match lane_id {
         "hub" => &["heartbeat", "message", "notice", "goal", "alert"],
         "farm" | "shop" => &[
-            "heartbeat", "message", "dm", "market", "merchant", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "dm",
+            "market",
+            "merchant",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
         "dip" => &[
-            "heartbeat", "message", "dm", "forum", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "dm",
+            "forum",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
         "store" | "cook" => &["heartbeat", "message", "dm", "alert", "wo_failed", "goal"],
         "buy" => &[
-            "heartbeat", "message", "market", "merchant", "alert", "wo_failed", "goal",
+            "heartbeat",
+            "message",
+            "market",
+            "merchant",
+            "alert",
+            "wo_failed",
+            "goal",
         ],
-        "intel" => &["heartbeat", "message", "forum", "market", "merchant", "notice"],
+        "intel" => &[
+            "heartbeat",
+            "message",
+            "forum",
+            "market",
+            "merchant",
+            "notice",
+        ],
         "ledger" => &["heartbeat", "message", "goal", "wo_failed"],
         "park" => &[],
         _ => &["heartbeat", "message", "dm", "alert", "wo_failed", "goal"],
@@ -78,6 +104,18 @@ const MAX_HUB_SENT_PER_HOUR: usize = 36;
 const MAX_POSSESSED_SENT_PER_HOUR: usize = 60;
 const MAX_CHAIN: i64 = 4;
 const COMMS_ROTATE_BYTES: u64 = 5 * 1024 * 1024;
+/// `Team::fire` 的延迟上限：超过则拒绝入队（`MINGYUE_TRIGGER_MAX_DELAY_SEC` 可覆盖）。
+const MAX_TRIGGER_DELAY_SEC: f64 = 3600.0;
+/// 同一 (lane, trigger) 在该窗口内只允许入队一次（`MINGYUE_TRIGGER_DEDUPE_SEC` 可覆盖）。
+const TRIGGER_DEDUPE_SEC: f64 = 30.0;
+
+fn env_sec(key: &str, default: f64) -> f64 {
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(default)
+}
 
 pub type PokeCallback = Arc<dyn Fn(&str, &str, f64) + Send + Sync>;
 pub type IsPossessedCallback = Arc<dyn Fn(&str) -> bool + Send + Sync>;
@@ -99,6 +137,8 @@ pub struct Team {
     roster: Arc<Roster>,
     dirty: Arc<DirtyTracker>,
     inner: RwLock<TeamInner>,
+    /// 去重窗口：(lane, trigger) -> 上次入队时刻（`now_sec`）。
+    fire_seen: RwLock<BTreeMap<(String, String), f64>>,
 }
 
 impl Team {
@@ -152,6 +192,7 @@ impl Team {
                 poke: None,
                 is_possessed: None,
             }),
+            fire_seen: RwLock::new(BTreeMap::new()),
         }
     }
 
@@ -183,7 +224,10 @@ impl Team {
     }
 
     pub fn enabled(&self, lane: &str, trigger_name: &str) -> bool {
-        self.triggers(lane).get(trigger_name).copied().unwrap_or(false)
+        self.triggers(lane)
+            .get(trigger_name)
+            .copied()
+            .unwrap_or(false)
     }
 
     pub fn fire(
@@ -197,6 +241,38 @@ impl Team {
         let Some(lid) = lane else { return false };
         if !self.enabled(lid, name) {
             return false;
+        }
+        // 延迟上限：拒绝明显异常/过长的延迟，避免把 lane 排到遥远的未来。
+        let max_delay = env_sec("MINGYUE_TRIGGER_MAX_DELAY_SEC", MAX_TRIGGER_DELAY_SEC);
+        if !delay.is_finite() || delay < 0.0 || delay > max_delay {
+            self.bus.emit(
+                "alert",
+                format!(
+                    "⛔ {name} → 「{}」延迟 {delay}s 超出上限 {max_delay}s，已拒绝入队",
+                    self.roster.lane_name(lid)
+                ),
+                Some(lid),
+                Some("trigger"),
+                slug,
+                Some(json!({"trigger": name, "rejected": "delay_too_large"})),
+            );
+            return false;
+        }
+        // 去重背压：同一 (lane, trigger) 在窗口内重复触发直接拒绝，防止风暴刷屏。
+        let dedupe = env_sec("MINGYUE_TRIGGER_DEDUPE_SEC", TRIGGER_DEDUPE_SEC);
+        if dedupe > 0.0 {
+            let now = now_sec();
+            let key = (lid.to_string(), name.to_string());
+            let mut seen = self.fire_seen.write();
+            if seen.len() > 1024 {
+                seen.retain(|_, t| now - *t < dedupe);
+            }
+            if let Some(prev) = seen.get(&key) {
+                if now - *prev < dedupe {
+                    return false;
+                }
+            }
+            seen.insert(key, now);
         }
         let poke = self.inner.read().poke.clone();
         let Some(poke_fn) = poke else { return false };
@@ -379,7 +455,13 @@ impl Team {
                     }
                 }
             } else if depth < MAX_CHAIN {
-                self.fire("message", Some(&lid), &format!("{fname} 说：{preview}"), 10.0, None);
+                self.fire(
+                    "message",
+                    Some(&lid),
+                    &format!("{fname} 说：{preview}"),
+                    10.0,
+                    None,
+                );
             }
         }
 
@@ -604,12 +686,7 @@ impl Team {
                         .and_then(Value::as_str)
                         .unwrap_or("")
                         .to_string();
-                    fired_events.push((
-                        lane,
-                        name,
-                        msg,
-                        Value::Object(obj.clone()),
-                    ));
+                    fired_events.push((lane, name, msg, Value::Object(obj.clone())));
                     changed = true;
                 }
                 if obj.get("last").and_then(Value::as_bool) != Some(now_val) {
@@ -738,7 +815,9 @@ impl GoalContext {
         let t = assets.get("team").and_then(Value::as_object);
         let mut team_map = BTreeMap::new();
         if let Some(tobj) = t {
-            for k in ["coins", "tc", "awake", "sleeping", "starved", "food", "plots", "land"] {
+            for k in [
+                "coins", "tc", "awake", "sleeping", "starved", "food", "plots", "land",
+            ] {
                 let v = tobj.get(k).and_then(Value::as_f64).unwrap_or(0.0);
                 team_map.insert(k.to_string(), GoalVal::Num(v));
             }
@@ -778,11 +857,14 @@ impl GoalContext {
             let mut rm = BTreeMap::new();
             rm.insert(
                 "coins".into(),
-                r.coins.map(|v| GoalVal::Num(v as f64)).unwrap_or(GoalVal::Null),
+                r.coins
+                    .map(|v| GoalVal::Num(v as f64))
+                    .unwrap_or(GoalVal::Null),
             );
             rm.insert(
                 "tc".into(),
-                r.tc.map(|v| GoalVal::Num(v as f64)).unwrap_or(GoalVal::Null),
+                r.tc.map(|v| GoalVal::Num(v as f64))
+                    .unwrap_or(GoalVal::Null),
             );
             rm.insert(
                 "hunger".into(),
@@ -1016,9 +1098,7 @@ fn tokenize_goal(src: &str) -> Result<Vec<Tok>, String> {
                     i += 1;
                 }
                 let raw: String = chars[start..i].iter().collect();
-                let n = raw
-                    .parse::<f64>()
-                    .map_err(|_| format!("无效数字 {raw}"))?;
+                let n = raw.parse::<f64>().map_err(|_| format!("无效数字 {raw}"))?;
                 out.push(Tok::Num(n));
             }
             a if a.is_ascii_alphabetic() || a == '_' => {
