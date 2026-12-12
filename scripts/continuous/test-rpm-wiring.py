@@ -173,7 +173,23 @@ def main() -> int:
             env=env, capture_output=True, text=True, check=True,
         ).stdout
         assert not out.splitlines()[0][len("KEYS:"):].strip(), out
-    print("PASS hammer -> advisories -> consumer claim/commit; taskboard -> job -> closed")
+
+        # `rpm-ctl.sh pause|resume` is the operator's only lever, yet nothing
+        # asserted it actually moved the sentinel the hammer/supervisor read.
+        # Run the real CLI against a throwaway WHALE_ROOT (never the live one).
+        ctl = HERE / "rpm-ctl.sh"
+        paused = Path(tmp, ".runtime", "RPM_PAUSED")
+        subprocess.run(["bash", str(ctl), "pause", "test"], env=env, check=True,
+                       capture_output=True, text=True)
+        assert paused.is_file(), f"pause did not create {paused}"
+        body = paused.read_text()
+        assert "paused_at=" in body and "reason=test" in body, body
+        subprocess.run(["bash", str(ctl), "resume"], env=env, check=True,
+                       capture_output=True, text=True)
+        assert not paused.exists(), "resume left RPM_PAUSED behind"
+        assert Path(tmp, ".runtime", "RPM_RESUME").exists(), "resume did not write RPM_RESUME"
+    print("PASS hammer -> advisories -> consumer claim/commit; taskboard -> job -> closed; "
+          "rpm-ctl pause/resume sentinels")
     return 0
 
 
