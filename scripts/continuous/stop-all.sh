@@ -107,7 +107,11 @@ pkill -f "$ROOT/scripts/continuous/tailscale-keepalive.sh" 2>/dev/null || true
 pkill -f 'tailscale-keepalive\.sh' 2>/dev/null || true
 pkill -f 'target/release/mingyue' 2>/dev/null || true
 
-WHALE_ROOT="$ROOT" timeout 10 python3 - <<'PY' >"$RUNTIME/status.json" || true
+# Publish status.json atomically (tmp + rename): a failed or timed-out write
+# must never leave a truncated file that still claims phase=stopped.
+status_tmp="$RUNTIME/.status.json.stop-all.$$"
+status_rc=0
+WHALE_ROOT="$ROOT" timeout 10 python3 - >"$status_tmp" <<'PY' || status_rc=$?
 import json, os, time
 print(json.dumps({
     "ok": True,
@@ -118,4 +122,26 @@ print(json.dumps({
     "root": os.environ.get("WHALE_ROOT", ""),
 }))
 PY
+if (( status_rc != 0 )); then
+  rm -f "$status_tmp"
+  echo "[stop-all] error: status.json write failed (rc=$status_rc)" >&2
+  exit 1
+fi
+if ! python3 -c '
+import json, sys
+try:
+    d = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if d.get("phase") == "stopped" and d.get("health") == "stopped" else 1)
+' "$status_tmp" 2>/dev/null; then
+  rm -f "$status_tmp"
+  echo "[stop-all] error: status.json is not phase=stopped/health=stopped" >&2
+  exit 1
+fi
+mv -f "$status_tmp" "$RUNTIME/status.json" || {
+  rm -f "$status_tmp"
+  echo "[stop-all] error: cannot install status.json" >&2
+  exit 1
+}
 echo "[stop-all] done"
