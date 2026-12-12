@@ -97,6 +97,8 @@ impl AgentTool for BuiltinTool {
 pub struct ToolRegistry {
     order: RwLock<Vec<String>>,
     tools: RwLock<HashMap<String, Arc<dyn AgentTool>>>,
+    /// Per-lane filtered view; invalidated whenever a tool is registered.
+    lane_cache: RwLock<HashMap<String, Arc<Vec<Arc<dyn AgentTool>>>>>,
 }
 
 impl Default for ToolRegistry {
@@ -110,6 +112,7 @@ impl ToolRegistry {
         let reg = Self {
             order: RwLock::new(Vec::with_capacity(44)),
             tools: RwLock::new(HashMap::with_capacity(44)),
+            lane_cache: RwLock::new(HashMap::new()),
         };
         for t in build_all_40_tools() {
             reg.register_tool(t);
@@ -127,6 +130,8 @@ impl ToolRegistry {
             }
         }
         self.tools.write().insert(name, tool);
+        // Any registration may change lane visibility: drop cached views.
+        self.lane_cache.write().clear();
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
@@ -157,15 +162,23 @@ impl ToolRegistry {
 
     /// Tools visible to `lane` (`hub` vs execution lane).
     pub fn tools_for_lane(&self, lane: &str) -> Vec<Arc<dyn AgentTool>> {
+        if let Some(hit) = self.lane_cache.read().get(lane) {
+            return hit.as_ref().clone();
+        }
         let is_hub = lane == "hub";
-        self.all_tools()
+        let filtered: Vec<Arc<dyn AgentTool>> = self
+            .all_tools()
             .into_iter()
             .filter(|t| match t.scope() {
                 ToolScope::AllLanes => true,
                 ToolScope::HubOnly => is_hub,
                 ToolScope::LaneOnly => !is_hub,
             })
-            .collect()
+            .collect();
+        self.lane_cache
+            .write()
+            .insert(lane.to_string(), Arc::new(filtered.clone()));
+        filtered
     }
 
     /// OpenAI `/chat/completions` function-tool definitions for `lane`.
