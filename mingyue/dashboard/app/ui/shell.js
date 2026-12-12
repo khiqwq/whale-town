@@ -618,9 +618,21 @@ export function initWorkbenchShell(engine) {
     showToast(count ? `已在群岛视野框住 ${count} 名${org.shortName}在场居民` : `当前地图上暂无在岗的${org.shortName}居民`);
   }
 
+  // 控制指令超时中止：防止后端卡死时请求悬挂、用户重复点击叠加背压。
+  // 按钮禁用态由调用方在 runControl 返回后统一恢复（无论成功、失败或超时）。
+  const CONTROL_TIMEOUT_MS = 15000;
+
+  function raceWithTimeout(promise, ms = CONTROL_TIMEOUT_MS) {
+    let timer = 0;
+    const timeout = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ ok: false, error: `请求超时（${Math.round(ms / 1000)}s 未响应）` }), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+  }
+
   async function runControl(promise, successMsg = '') {
     try {
-      const res = await promise;
+      const res = await raceWithTimeout(promise);
       if (res && res.ok === false) {
         showToast(`执行未通过：${res.error || '请检查参数或权限'}`);
         return res;
@@ -1750,10 +1762,12 @@ export function initWorkbenchShell(engine) {
           '已更新全局思考并发与配额',
         );
         if (res?.ok === false) {
+          // 失败或超时：回滚乐观更新，并提示可重试（按钮禁用态在 finally 中解除）
           if (store.team && prevBrain) {
             store.team.brain = prevBrain;
             publish('team', store.team);
           }
+          if (/超时/.test(res?.error || '')) showToast('配额更新超时，已回滚界面数值，请稍后重试');
           return;
         }
         await syncTeamStateNow();
