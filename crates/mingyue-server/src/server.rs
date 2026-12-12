@@ -37,6 +37,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, UNIX_EPOCH};
+
+/// Upper bound of live SSE frames emitted on one `/team/stream` connection.
+/// Slow clients hit this bound instead of accumulating unbounded output; the
+/// stream is then closed and the client resumes via `Last-Event-ID` replay.
+const MAX_FRAMES_PER_STREAM: u64 = 50_000;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
@@ -842,6 +847,8 @@ struct SseConnState {
     last_ping_at: Instant,
     after_seq: u64,
     notify: bool,
+    /// Live frames already emitted on this connection (see `MAX_FRAMES_PER_STREAM`).
+    frames_sent: u64,
 }
 
 fn handle_sse_stream(
@@ -895,6 +902,7 @@ fn handle_sse_stream(
         last_ping_at: now_inst,
         after_seq: max_sent,
         notify,
+        frames_sent: 0,
     };
 
     let head_stream = stream::once(async move { Ok::<Bytes, std::convert::Infallible>(Bytes::from(initial_buf)) });
@@ -1003,6 +1011,13 @@ fn handle_bus_recv(
             if seq > st.after_seq {
                 st.after_seq = seq;
                 st.last_ping_at = Instant::now();
+                // Slow-client backpressure: each pending frame is bounded by the broadcast
+                // ring (2048); when lagging, drop the whole stream (client reconnects with
+                // Last-Event-ID and gets a fresh replay) instead of accumulating output.
+                if st.frames_sent >= MAX_FRAMES_PER_STREAM {
+                    return None;
+                }
+                st.frames_sent += 1;
                 let line = serde_json::to_string(&ev).ok()?;
                 Some(Bytes::from(format!("id: {seq}\ndata: {line}\n\n")))
             } else {
