@@ -198,8 +198,16 @@ impl Memory {
             .unwrap_or_default();
         journal.push(json!({"at": now_sec(), "text": trimmed}));
         entry.insert("journal".to_string(), Value::Array(journal.clone()));
+        let journal_len = journal.len();
+        let needs_compress = journal_len > JOURNAL_MAX;
+        // No structured logger in this crate: emit one line on stderr so journal growth and
+        // compression triggers stay observable (silent truncation is otherwise invisible).
+        eprintln!(
+            "mingyue: memory journal lane={lane:?} len={journal_len} max={JOURNAL_MAX} \
+             snapshot_triggered={needs_compress}"
+        );
 
-        if journal.len() <= JOURNAL_MAX {
+        if !needs_compress {
             let snap = entry.clone();
             drop(g);
             self.save_entry(lane, &snap);

@@ -12,11 +12,16 @@ RUNTIME="$ROOT/.runtime"
 mkdir -p "$RUNTIME"
 
 kill_tree() {
-  local pid="$1" child
+  local pid="$1" child i
   for child in $(pgrep -P "$pid" 2>/dev/null || true); do
     kill_tree "$child"
   done
-  kill "$pid" 2>/dev/null || true
+  kill -TERM "$pid" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    kill -0 "$pid" 2>/dev/null || return 0
+    sleep 0.2
+  done
+  kill -KILL "$pid" 2>/dev/null || true
 }
 
 # Guard against PID reuse: act only while the pidfile still names this pid and
