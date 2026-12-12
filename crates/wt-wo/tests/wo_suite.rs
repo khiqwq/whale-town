@@ -413,6 +413,28 @@ fn test_ast_parser_and_all_namespaces_including_subusers_and_custom() {
     assert!(CompiledAssertion::compile("unknown_ns.foo == 1", false).is_err());
 }
 
+/// `ListingSnapshot::gone_default` must only set `status = "GONE"`; every other field stays
+/// `None` (derived `Default`), so a future manual assignment can't silently drift.
+#[test]
+fn test_listing_snapshot_gone_default_only_sets_status() {
+    let gone = ListingSnapshot::gone_default();
+    assert_eq!(gone.status, "GONE");
+    assert!(gone.side.is_none());
+    assert!(gone.price_coins.is_none());
+    assert!(gone.unit_price.is_none());
+    assert!(gone.quantity.is_none());
+    assert!(gone.reserved_for.is_none());
+    assert!(gone.seller.is_none());
+    assert!(gone.block.is_none());
+    assert!(gone.grid.is_none());
+    assert!(gone.goods.is_none());
+    assert!(gone.quality.is_none());
+    // `to_map` for a gone listing emits only `status`.
+    let m = gone.to_map();
+    assert_eq!(m.len(), 1);
+    assert_eq!(m.get("status"), Some(&json!("GONE")));
+}
+
 // ============================================================================
 // 3. Unit Tests: `lint.rs` Static Checks, 74 Verbs & Configurable Grid Dim
 // ============================================================================
