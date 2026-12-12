@@ -2015,6 +2015,9 @@ export function initWorkbenchShell(engine) {
 
   /* ------------------------------------------------------------ Instant 0ms Keyboard Shortcuts */
   window.addEventListener('keydown', (e) => {
+    // Ignore IME composition (e.g. pinyin) and held-key repeats
+    if (e.isComposing || e.repeat) return;
+
     // Ctrl+K / ⌘K -> 0ms Command Palette toggle
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
