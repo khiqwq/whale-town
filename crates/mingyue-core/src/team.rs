@@ -662,7 +662,12 @@ impl Team {
                 let now_val = parse_goal_expr(expr_str)
                     .map(|ast| eval_goal_bool(&ast, &ctx))
                     .unwrap_or(false);
-                let prev = obj.get("last").and_then(Value::as_bool).unwrap_or(false);
+                // 首次评估（目标里还没有 `last`）：只记录基线、不触发，避免恢复/新目标一上来就误报达成。
+                let Some(prev) = obj.get("last").and_then(Value::as_bool) else {
+                    obj.insert("last".into(), json!(now_val));
+                    changed = true;
+                    continue;
+                };
 
                 if now_val && !prev {
                     let fired_cnt = obj.get("fired").and_then(Value::as_i64).unwrap_or(0) + 1;

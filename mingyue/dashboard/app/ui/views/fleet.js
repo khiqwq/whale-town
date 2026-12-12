@@ -187,6 +187,10 @@ function renderLaneEditForm(lane) {
   `;
 }
 
+const DEBUG_RENDER = (() => {
+  try { return localStorage.getItem('mingyue.v4.debug') === '1'; } catch { return false; }
+})();
+
 function renderLaneCard(lane, uiState, hasActiveFilter) {
   const bst = lane.brain_state || {};
   const allMembers = (store.team?.residents || []).filter((r) => r.lane === lane.id);
@@ -202,6 +206,23 @@ function renderLaneCard(lane, uiState, hasActiveFilter) {
   const awakeCount = allMembers.filter((r) => r.status === 'awake').length;
   const pos = store.team?.possess?.[lane.id];
   const droppable = lane.id !== 'hub';
+
+  // Opt-in render diagnostics (`localStorage.mingyue.v4.debug = '1'`): lets you
+  // see per-lane inputs behind the card without spamming normal consoles.
+  if (lane.brain && DEBUG_RENDER) {
+    console.debug('[fleet] lane render', {
+      laneId: lane.id,
+      brain: !!lane.brain,
+      brainStatus: bst.status ?? null,
+      paused: !!bst.paused,
+      model: bst.model ?? null,
+      awakeCount,
+      memberCount: allMembers.length,
+      unread,
+      hasTeamUnread: !!store.team?.unread,
+      collapsed: isCollapsedPark,
+    });
+  }
 
   let html = `<div class="lane-box" data-key="lane:${esc(lane.id)}" ${droppable ? `data-drop-lane="${esc(lane.id)}"` : ''} style="--lc:${esc(lane.color)}">`;
 

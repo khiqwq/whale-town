@@ -1230,3 +1230,34 @@ async fn tool_argument_validation_failure_returns_error_code() {
         "{body}"
     );
 }
+
+#[test]
+fn goal_first_eval_only_baselines_and_never_fires() {
+    use mingyue_core::{Bus, Roster, Team};
+    let dir = TempCoreDir::new("goal_first_eval");
+    let mk_roster = |dirty: Arc<DirtyTracker>| {
+        Arc::new(Roster::new(
+            json!({"lanes": [{"id": "field", "residents": [], "brain": true}]}),
+            &[],
+            &dir.path,
+            dirty,
+        ))
+    };
+
+    // 恢复路径：磁盘上的目标缺 `last`，且条件当前成立。
+    fs::write(
+        dir.path.join("goals.json"),
+        r#"{"goals":[{"id":"g000000001","name":"coins","expr":"team.coins >= 0","lane":"field","message":"m","once":true,"enabled":true,"fired":0,"fired_at":null}]}"#,
+    )
+    .unwrap();
+
+    let dirty = Arc::new(DirtyTracker::new());
+    let bus = Arc::new(Bus::new(None, 100));
+    let team = Team::new(&dir.path, bus, mk_roster(dirty.clone()), dirty);
+
+    team.check_goals();
+    let g = &team.goals()[0];
+    assert_eq!(g.get("fired").and_then(Value::as_i64), Some(0), "{g}");
+    assert_eq!(g.get("last").and_then(Value::as_bool), Some(true), "{g}");
+    assert_eq!(g.get("enabled").and_then(Value::as_bool), Some(true), "{g}");
+}

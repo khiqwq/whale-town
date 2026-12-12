@@ -30,12 +30,15 @@ def pid_alive(pid):
 
 
 def pid_matches(pid, marker):
-    if not pid_alive(pid):
+    # 空 marker 或空 cmdline 时 `marker in cmd` 恒为 True（'' in '' 为真），会误判存活。
+    if not marker or not pid_alive(pid):
         return False
     try:
         raw = pathlib.Path(f'/proc/{int(pid)}/cmdline').read_bytes()
         cmd = raw.replace(b'\0', b' ').decode('utf-8', 'replace')
     except Exception:
+        return False
+    if not cmd.strip():
         return False
     return marker in cmd
 
