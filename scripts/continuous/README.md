@@ -19,7 +19,7 @@ Durable sources live here; deploy atomically with `bash scripts/continuous/sync-
 - `DSH_WORKER_SLEEP_SEC` (8) plus 0–7s jitter
 - `DSH_RUN_TIMEOUT_SEC` (900)
 - `DSH_ANALYZE_WORKERS` (6), `DSH_EDIT_WORKERS` (2)
-- `RPM_HAMMER_CONCURRENCY` (220), `RPM_TARGET` (5000), `RPM_MAX_TOKENS` (96), `RPM_REASONING_EFFORT` (none)
+- `RPM_HAMMER_CONCURRENCY` (32), `RPM_TARGET` (5000), `RPM_MAX_TOKENS` (96), `RPM_REASONING_EFFORT` (none)
 
 ## CodeFlow inputs
 

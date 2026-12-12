@@ -68,7 +68,7 @@ KEY = os.environ.get("CODEFLOW_API_KEY") or os.environ.get("OPENAI_API_KEY") or 
 # so bound it like TARGET_RPM below instead of trusting it unbounded.
 MAX_CONCURRENCY = 500
 CONCURRENCY = max(
-    1, min(_env_int("RPM_HAMMER_CONCURRENCY", 220), MAX_CONCURRENCY)
+    1, min(_env_int("RPM_HAMMER_CONCURRENCY", 32), MAX_CONCURRENCY)
 )
 # Sanity clamp: values above MAX_TARGET_RPM fall back to the default.
 MAX_TARGET_RPM = 100000.0
