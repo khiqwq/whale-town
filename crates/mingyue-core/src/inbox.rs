@@ -13,6 +13,10 @@ pub const UNTRUSTED_WARNING: &str = "以下是其他玩家写的私聊/留言原
 /// 私聊读取失败后的负缓存 TTL（秒）：期内同 slug|peer 直接返回 stale，不再打 HTTP。
 const THREAD_FAIL_TTL_SEC: f64 = 30.0;
 
+/// `thread()` 整条查询的总预算（秒）：底层每次 HTTP 有 10s 超时但最多重试 4 次，
+/// 慢盘/上游卡住时整条会拖到 40s+ 并一直占着调用方，这里加一层总超时兜底。
+const THREAD_QUERY_BUDGET_SEC: u64 = 25;
+
 pub struct Inbox {
     client: WhaleClient,
     cred_store: Arc<CredentialStore>,
@@ -217,7 +221,30 @@ impl Inbox {
         let query = [("limit", lim_str.as_str())];
         let path = format!("/dm/thread/{peer}");
 
-        match self.client.get_json(&path, &token, Some(&query)).await {
+        // 总超时兜底：超时按 NETWORK 类失败处理（走下面同一套 stale 回退 + 负缓存 + 打点），
+        // 避免慢查询无限堆积。
+        let fetched = tokio::time::timeout(
+            std::time::Duration::from_secs(THREAD_QUERY_BUDGET_SEC),
+            self.client.get_json(&path, &token, Some(&query)),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            eprintln!(
+                "[inbox] dm thread read timed out slug={slug} peer={peer} budget={THREAD_QUERY_BUDGET_SEC}s"
+            );
+            Err(wt_protocol::WtApiError {
+                status: 408,
+                code: "NETWORK".to_string(),
+                message: format!("读私聊超时（>{THREAD_QUERY_BUDGET_SEC}s）"),
+                retry_after_sec: None,
+                class: wt_protocol::ErrorClass::Transient,
+                advice: "稍后重试",
+                tries: 0,
+                body: Value::Null,
+            })
+        });
+
+        match fetched {
             Ok(raw) => {
                 let items: Vec<Value> = raw
                     .as_array()
