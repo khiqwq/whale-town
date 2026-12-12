@@ -227,7 +227,10 @@ deploy_fingerprint() {
   for f in "${DEPLOY_FILES[@]}"; do
     [[ -f "$RUNTIME/$f" && -r "$RUNTIME/$f" ]] || return 1
   done
-  fp=$( (cd "$RUNTIME" && sha256sum "${DEPLOY_FILES[@]}") 2>/dev/null | sha256sum 2>/dev/null | cut -c1-16 ) || return 1
+  # timeout: a live copy on a hung mount must not wedge the supervisor loop.
+  # GNU timeout kills the pipeline member, sha256sum fails -> `|| return 1`
+  # below, and deploy_changed treats that as "unknown"/unchanged.
+  fp=$( (cd "$RUNTIME" && timeout 10 sha256sum "${DEPLOY_FILES[@]}") 2>/dev/null | sha256sum 2>/dev/null | cut -c1-16 ) || return 1
   [[ "$fp" =~ ^[0-9a-f]{16}$ ]] || return 1
   printf '%s' "$fp"
 }
