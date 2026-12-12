@@ -537,7 +537,7 @@ except Exception: print("")' 2>/dev/null || true)
   DIRTY_BEFORE=0
   HEAD_BEFORE=""
   if [[ "$MODE" == "edit" ]]; then
-    DIRTY_BEFORE=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+    DIRTY_BEFORE=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
     HEAD_BEFORE=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
   fi
 
@@ -621,7 +621,7 @@ PY
   # In edit mode a claimed "applied" is cross-checked: no worktree change, no
   # applied (downgraded to no-work by the consumer as well).
   if [[ "$MODE" == "edit" && "$VERDICT" == "applied" ]]; then
-    DIRTY_AFTER=$(git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
+    DIRTY_AFTER=$(GIT_OPTIONAL_LOCKS=0 git -C "$WORKDIR" status --porcelain 2>/dev/null | wc -l || echo 0)
     HEAD_AFTER=$(git -C "$WORKDIR" rev-parse HEAD 2>/dev/null || true)
     if [[ -z "$HEAD_BEFORE" || "$HEAD_AFTER" != "$HEAD_BEFORE" ]]; then
       : # not a git worktree, or the run committed: the edit exists

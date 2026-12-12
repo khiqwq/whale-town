@@ -232,6 +232,17 @@ if (( ONCE )); then
   exit 0
 fi
 
+# Single instance.  The loop runs detached (supervisor `nohup ... 8>&- 9>&- &`,
+# or start-all's nohup), so a second launch does NOT inherit a lock description
+# and a plain `flock -n` would genuinely contend -- and hold the right answer.
+# start-all also writes this pidfile *before* the loop reaches this line, so the
+# check must come before that write.
+exec 9>"$RUNTIME/workers/tailscale-keepalive.lock"
+if ! flock -n 9; then
+  log "another tailscale-keepalive loop holds the lock; exiting"
+  exit 0
+fi
+
 printf '%s\n' "$$" >"$PIDFILE"
 
 fail_count=0

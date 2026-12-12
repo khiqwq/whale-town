@@ -19,8 +19,11 @@ whale_sanitize_git_env() {
   unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS 2>/dev/null || true
   # Never prompt for credentials from a background loop.
   export GIT_TERMINAL_PROMPT=0
-  # Background loops must not take optional index locks just to read status.
-  export GIT_OPTIONAL_LOCKS="${GIT_OPTIONAL_LOCKS:-0}"
+  # GIT_OPTIONAL_LOCKS is deliberately NOT exported here: this file is sourced
+  # by the worker loop's own shell, so a global 0 would also cover foreground
+  # `git status`/`git worktree`/commits that benefit from the index lock.
+  # Only the read-only status probes pass it per-command (see
+  # dsh-worker-loop.sh snapshot baseline / "said applied" check).
 }
 
 whale_sanitize_git_env
