@@ -433,17 +433,29 @@ impl Team {
     }
 
     pub fn unread(&self, lane: &str) -> Vec<Value> {
+        // 读锁内只收集匹配下标，`Value::clone`（整条 JSON 深拷贝）留到锁外再做，
+        // 避免长消息列表时持读锁时间被克隆开销放大。
+        let idxs: Vec<usize> = {
+            let g = self.inner.read();
+            let last = g.read_upto.get(lane).copied().unwrap_or(0);
+            g.messages
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| {
+                    let id = m.get("id").and_then(Value::as_u64).unwrap_or(0);
+                    let frm = m.get("from").and_then(Value::as_str).unwrap_or("");
+                    let to = m.get("to").and_then(Value::as_str).unwrap_or("");
+                    id > last && frm != lane && (to == lane || to == "all")
+                })
+                .map(|(i, _)| i)
+                .collect()
+        };
+        if idxs.is_empty() {
+            return Vec::new();
+        }
         let g = self.inner.read();
-        let last = g.read_upto.get(lane).copied().unwrap_or(0);
-        g.messages
-            .iter()
-            .filter(|m| {
-                let id = m.get("id").and_then(Value::as_u64).unwrap_or(0);
-                let frm = m.get("from").and_then(Value::as_str).unwrap_or("");
-                let to = m.get("to").and_then(Value::as_str).unwrap_or("");
-                id > last && frm != lane && (to == lane || to == "all")
-            })
-            .cloned()
+        idxs.iter()
+            .filter_map(|&i| g.messages.get(i).cloned())
             .collect()
     }
 
