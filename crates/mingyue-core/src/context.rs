@@ -1057,12 +1057,7 @@ impl HubContext {
             .collect();
 
         // Guard against race where `slug` moved to another block between `scan_block` and `/trade-post/listings`!
-        let inferred_block = compacted.iter().find_map(|x| {
-            let gid = x.get("grid").or_else(|| x.get("post_grid_id")).and_then(Value::as_str)?;
-            let rest = gid.strip_prefix("A:")?;
-            let (blk_part, _) = rest.split_once(':')?;
-            Some(blk_part.to_string())
-        });
+        let inferred_block = majority_block_of(&compacted, block);
         let effective_block = inferred_block.as_deref().unwrap_or(block);
         if effective_block != block {
             self.world.sweep_soon(&slug, false);
@@ -1986,4 +1981,77 @@ pub fn compact_merchant(m: &Value) -> Value {
         }
     }
     out
+}
+
+/// Infer the live block of a `/trade-post/listings` page by majority vote over listing `grid`s.
+///
+/// The listing feed is paginated and may still contain a few stale/foreign entries, so a single
+/// `A:`-prefixed grid is not trustworthy. Only a strict majority strictly larger than the current
+/// `block`'s own share is adopted; otherwise `None` (keep `block`). Grids are parsed with
+/// `grid_block` (same rules as `fetch_our_listings_in_block`), not by raw string prefix.
+pub(crate) fn majority_block_of(listings: &[Value], block: &str) -> Option<String> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for x in listings {
+        let Some(gid) = x
+            .get("grid")
+            .or_else(|| x.get("post_grid_id"))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        if let Some(gb) = grid_block(gid) {
+            *counts.entry(gb.to_string()).or_default() += 1;
+        }
+    }
+    let total: usize = counts.values().sum();
+    let (best, &best_n) = counts.iter().max_by_key(|(k, v)| (**v, std::cmp::Reverse(k.as_str())))?;
+    let cur = counts.get(block).copied().unwrap_or(0);
+    (best != block && best_n * 2 > total && best_n > cur).then(|| best.clone())
+}
+
+#[cfg(test)]
+mod inferred_block_tests {
+    use super::majority_block_of;
+    use serde_json::json;
+
+    fn ls(gid: &str) -> serde_json::Value {
+        json!({ "id": gid, "grid": gid })
+    }
+
+    #[test]
+    fn empty_or_no_grid_keeps_block() {
+        assert_eq!(majority_block_of(&[], "3,3"), None);
+        assert_eq!(majority_block_of(&[json!({ "id": "x" })], "3,3"), None);
+    }
+
+    #[test]
+    fn single_stale_entry_is_ignored() {
+        let l = vec![ls("A:3,3:1,1"), ls("A:3,3:1,2"), ls("A:4,4:1,1")];
+        assert_eq!(majority_block_of(&l, "3,3"), None);
+    }
+
+    #[test]
+    fn majority_moved_block_is_adopted() {
+        let l = vec![ls("A:4,4:1,1"), ls("A:4,4:2,1"), ls("A:4,4:2,2"), ls("A:3,3:1,1")];
+        assert_eq!(majority_block_of(&l, "3,3").as_deref(), Some("4,4"));
+    }
+
+    #[test]
+    fn non_majority_leader_is_rejected() {
+        // 2 vs 2 vs 1: no strict majority -> keep `block` even though `4,4` leads by tie-break.
+        let l = vec![
+            ls("A:4,4:1,1"),
+            ls("A:4,4:2,1"),
+            ls("A:3,3:1,1"),
+            ls("A:3,3:2,1"),
+            ls("A:5,5:1,1"),
+        ];
+        assert_eq!(majority_block_of(&l, "3,3"), None);
+    }
+
+    #[test]
+    fn starter_warehouse_grid_maps_to_center_block() {
+        let l = vec![ls("starter:res_abcdef")];
+        assert_eq!(majority_block_of(&l, "0,0").as_deref(), Some("3,3"));
+    }
 }
