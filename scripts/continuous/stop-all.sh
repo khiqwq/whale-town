@@ -19,28 +19,46 @@ kill_tree() {
   kill "$pid" 2>/dev/null || true
 }
 
+# Guard against PID reuse: act only while the pidfile still names this pid and
+# /proc/<pid> is the process we recorded (not a recycled, unrelated pid).
+pid_still_ours() {
+  local f="$1" pid="$2" want="${3:-}" cur
+  [[ -f "$f" ]] || return 1
+  cur=$(cat "$f" 2>/dev/null || true)
+  [[ "$cur" == "$pid" ]] || return 1
+  if [[ -n "$want" ]]; then
+    local cmdline
+    cmdline=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 1
+    [[ "$cmdline" == *"$want"* ]] || return 1
+  fi
+  kill -0 "$pid" 2>/dev/null
+}
+
 kill_pidfile() {
-  local f="$1" pid
+  local f="$1" want="${2:-}" pid
   [[ -f "$f" ]] || return 0
   pid=$(cat "$f" 2>/dev/null || true)
-  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+  if [[ -n "$pid" ]] && pid_still_ours "$f" "$pid" "$want"; then
     kill_tree "$pid"
     local i
     for i in 1 2 3 4 5 6 7 8 9 10; do
-      kill -0 "$pid" 2>/dev/null || break
+      pid_still_ours "$f" "$pid" "$want" || break
       sleep 0.2
     done
-    kill -9 "$pid" 2>/dev/null || true
+    pid_still_ours "$f" "$pid" "$want" && kill -9 "$pid" 2>/dev/null || true
   fi
   rm -f "$f"
 }
 
 # stop supervisor first so it cannot respawn workers
-kill_pidfile "$RUNTIME/supervisor.pid"
-kill_pidfile "$RUNTIME/mingyue.pid"
+kill_pidfile "$RUNTIME/supervisor.pid" "supervisor.sh"
+kill_pidfile "$RUNTIME/mingyue.pid" "target/release/mingyue"
 for f in "$RUNTIME"/workers/*.pid; do
   [[ -f "$f" ]] || continue
-  kill_pidfile "$f"
+  case "$(basename "$f")" in
+    tailscale-keepalive.pid) kill_pidfile "$f" "tailscale-keepalive.sh" ;;
+    *) kill_pidfile "$f" ;;
+  esac
 done
 # stray patterns (never touch the interactive dsh agent, only .runtime loops)
 pkill -f "$RUNTIME/supervisor.sh" 2>/dev/null || true

@@ -14,7 +14,17 @@ fn grid_find_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Z]:\d,\d:\d{1,2},\d{1,2}").expect("valid grid regex"))
 }
 
+/// 默认策略表的只读缓存；`default_policy_map()` 每次调用返回其克隆。
+fn default_policy_cache() -> &'static Map<String, Value> {
+    static CACHE: OnceLock<Map<String, Value>> = OnceLock::new();
+    CACHE.get_or_init(build_default_policy_map)
+}
+
 pub fn default_policy_map() -> Map<String, Value> {
+    default_policy_cache().clone()
+}
+
+fn build_default_policy_map() -> Map<String, Value> {
     let v = json!({
         "auto_accounts": false,
         "accounts_per_day": 0,
@@ -77,7 +87,12 @@ impl Policy {
         let g = self.data.read();
         g.get(key)
             .cloned()
-            .unwrap_or_else(|| default_policy_map().remove(key).unwrap_or(Value::Null))
+            .unwrap_or_else(|| {
+                default_policy_cache()
+                    .get(key)
+                    .cloned()
+                    .unwrap_or(Value::Null)
+            })
     }
 
     pub fn get_bool(&self, key: &str) -> bool {
