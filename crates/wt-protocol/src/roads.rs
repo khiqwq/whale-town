@@ -359,6 +359,62 @@ mod tests {
     }
 
     #[test]
+    fn test_dijkstra_max_toll_small_grid_path_hops_and_unreachable() {
+        // 5x5 grid with only explicitly inserted edges (unobserved roads impassable).
+        // (0,0) -> (1,0) -> (2,0) costs 10 + 10 = 20.
+        // Detour (0,0) -> (0,1) -> (1,1) -> (2,1) -> (2,0) costs 1 + 1 + 1 + 1 = 4.
+        let mut g = RoadGraph::empty(5);
+        for (a, b) in [
+            ((0, 0), (1, 0)),
+            ((1, 0), (2, 0)),
+            ((0, 0), (0, 1)),
+            ((0, 1), (1, 1)),
+            ((1, 1), (2, 1)),
+            ((2, 1), (2, 0)),
+        ] {
+            g.set_road_toll(BlockCoord::new(a.0, a.1), BlockCoord::new(b.0, b.1), 1)
+                .unwrap();
+        }
+        g.set_road_toll(BlockCoord::new(0, 0), BlockCoord::new(1, 0), 10)
+            .unwrap();
+        g.set_road_toll(BlockCoord::new(1, 0), BlockCoord::new(2, 0), 10)
+            .unwrap();
+
+        let start = BlockCoord::new(0, 0);
+        let goal = BlockCoord::new(2, 0);
+
+        // Unconstrained: cheapest route is the 4-hop detour.
+        let route = g.find_shortest_path(start, goal, None).expect("route");
+        let path: Vec<(u8, u8, u8, u8)> = route
+            .hops
+            .iter()
+            .map(|h| (h.from.x, h.from.y, h.to.x, h.to.y))
+            .collect();
+        assert_eq!(
+            path,
+            vec![(0, 0, 0, 1), (0, 1, 1, 1), (1, 1, 2, 1), (2, 1, 2, 0)]
+        );
+        assert_eq!(route.hops.len(), 4);
+        assert_eq!(route.total_moves, 4);
+        assert_eq!(route.total_toll, 4);
+        assert_eq!(route.estimated_hunger_cost, 4 * MOVE_HUNGER_COST);
+        assert_eq!(route.hops.iter().map(|h| h.toll).sum::<u32>(), 4);
+
+        // max_toll = 5 still allows the detour (every edge is 1).
+        let capped = g.find_shortest_path(start, goal, Some(5)).expect("capped");
+        assert_eq!(capped.total_toll, 4);
+        assert_eq!(capped.hops.len(), 4);
+
+        // max_toll = 0 filters out every edge: no route at all.
+        assert!(g.find_shortest_path(start, goal, Some(0)).is_none());
+
+        // Unreachable even without a toll cap: (4,4) has no incident edges.
+        assert!(g
+            .find_shortest_path(start, BlockCoord::new(4, 4), None)
+            .is_none());
+    }
+
+    #[test]
     fn test_dijkstra_supports_5x5_and_9x9_and_ingests_json() {
         let g5 = RoadGraph::new(5);
         let r5 = g5

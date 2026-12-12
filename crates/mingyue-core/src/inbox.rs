@@ -67,7 +67,10 @@ impl Inbox {
         match self.client.get_json("/inbox", &token, Some(&query)).await {
             Ok(raw) => {
                 let out = Self::shape(slug, &raw);
-                self.cache.lock().insert(slug.to_string(), out.clone());
+                // 缓存只是加速：抢不到锁就跳过写入，不让读者卡在锁上。
+                if let Some(mut cache) = self.cache.try_lock() {
+                    cache.insert(slug.to_string(), out.clone());
+                }
                 Self::slice_out(out, lim)
             }
             Err(exc) => {
@@ -249,7 +252,10 @@ impl Inbox {
                 .as_object()
                 .cloned()
                 .unwrap_or_default();
-                self.threads.lock().insert(key, out.clone());
+                // 同上：缓存写入拿不到锁就放弃，直接返回本次结果。
+                if let Some(mut threads) = self.threads.try_lock() {
+                    threads.insert(key, out.clone());
+                }
                 Value::Object(out)
             }
             Err(exc) => {
