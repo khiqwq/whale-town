@@ -136,6 +136,12 @@ pub struct Accounts {
     org_meta: parking_lot::RwLock<(String, String, usize)>,
     inner: Mutex<AccountsInner>,
     job_notify: Notify,
+    /// Memo of the last `wt_qbank::solve` result for `solve_stage`, keyed by the raw
+    /// challenge prompt. Only the last entry is kept: stages are answered sequentially and a
+    /// repeated prompt (same stage after a server hiccup, or a resumed account) is the common
+    /// case. `None` means "deterministic solvers had no answer", which is cached too so a
+    /// resumed run does not re-scan every solver before falling back to the LLM.
+    qbank_memo: Mutex<Option<(String, Option<String>)>>,
 }
 
 impl Accounts {
@@ -207,6 +213,7 @@ impl Accounts {
                 last_register_at: 0.0,
             }),
             job_notify: Notify::new(),
+            qbank_memo: Mutex::new(None),
         })
     }
 
@@ -780,6 +787,19 @@ impl Accounts {
         }
     }
 
+    /// `wt_qbank::solve` behind a one-entry memo keyed by the raw prompt.
+    fn solve_cached(&self, prompt: &str) -> Option<String> {
+        let mut memo = self.qbank_memo.lock();
+        if let Some((cached_prompt, ans)) = memo.as_ref() {
+            if cached_prompt == prompt {
+                return ans.clone();
+            }
+        }
+        let ans = wt_qbank::solve(prompt);
+        *memo = Some((prompt.to_string(), ans.clone()));
+        ans
+    }
+
     async fn solve_stage(
         &self,
         lane: &str,
@@ -799,7 +819,7 @@ impl Accounts {
         let field = answer_field(challenge);
         if wrong_reason.is_none() {
             if let Some(ref f) = field {
-                if let Some(ans) = wt_qbank::solve(prompt) {
+                if let Some(ans) = self.solve_cached(prompt) {
                     let mut m = Map::new();
                     m.insert(f.clone(), Value::String(ans));
                     return Some(Value::Object(m));

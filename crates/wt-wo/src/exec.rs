@@ -926,6 +926,7 @@ impl WoExecutor {
     where
         F: Fn(&str, Value),
     {
+        let step_started = std::time::Instant::now();
         emit(
             "wo.step.start",
             json!({
@@ -1015,6 +1016,7 @@ impl WoExecutor {
                 "error_code": rec.error_code,
                 "error_class": rec.error_class,
                 "tries": rec.tries,
+                "duration_ms": step_started.elapsed().as_millis() as u64,
                 "response": if rec.ok { rec.response.clone() } else { None },
             }),
         );
