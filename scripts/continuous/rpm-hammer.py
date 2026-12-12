@@ -1403,6 +1403,29 @@ class ResponseStore:
         except OSError as exc:
             log_rare(f"responses load failed: {exc}")
 
+    def _log_record(
+        self, outcome: str, prompt_id: str, started: float
+    ) -> str:
+        """One structured stderr line per record() call (no prompt content)."""
+        try:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            print(
+                "rpm-hammer: responses.record "
+                + json.dumps(
+                    {
+                        "prompt_id": sanitize_error(prompt_id, 80),
+                        "outcome": outcome,
+                        "elapsed_ms": max(0, elapsed_ms),
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                file=sys.stderr,
+            )
+        except Exception:
+            pass
+        return outcome
+
     def record(
         self,
         prompt_id: str,
@@ -1412,7 +1435,27 @@ class ResponseStore:
         usage: object,
         latency_ms: int,
     ) -> str:
-        """Return persisted/duplicate/cap/empty/finish/error for stats."""
+        """Return persisted/duplicate/cap/empty/finish/error for stats.
+
+        Each call also emits a structured log line with prompt_id, outcome and
+        elapsed_ms so dedupe decisions are observable, not just counted.
+        """
+        started = time.monotonic()
+        return self._log_record(
+            self._record(prompt_id, prompt, content, finish_reason, usage, latency_ms),
+            prompt_id,
+            started,
+        )
+
+    def _record(
+        self,
+        prompt_id: str,
+        prompt: str,
+        content: object,
+        finish_reason: str,
+        usage: object,
+        latency_ms: int,
+    ) -> str:
         text = re.sub(r"\s+", " ", str(content or "")).strip()
         if len(text) < 2:
             return "empty"
