@@ -18,7 +18,13 @@ fn grid_find_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"[A-Z]:\d,\d:\d{1,2},\d{1,2}").expect("valid grid regex"))
 }
 
-pub fn default_policy_map() -> Map<String, Value> {
+/// Cached static default table: built once, then cloned by callers.
+fn default_policy_template() -> &'static Map<String, Value> {
+    static DEFAULTS: OnceLock<Map<String, Value>> = OnceLock::new();
+    DEFAULTS.get_or_init(build_default_policy_map)
+}
+
+fn build_default_policy_map() -> Map<String, Value> {
     let v = json!({
         "auto_accounts": false,
         "accounts_per_day": 0,
@@ -36,6 +42,18 @@ pub fn default_policy_map() -> Map<String, Value> {
         "rubber_sell_only_when_full": true
     });
     v.as_object().cloned().unwrap_or_default()
+}
+
+pub fn default_policy_map() -> Map<String, Value> {
+    default_policy_template().clone()
+}
+
+/// Look up a default without rebuilding the whole table (clones only the one value).
+fn default_value(key: &str) -> Value {
+    default_policy_template()
+        .get(key)
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 fn int_limits(key: &str) -> (i64, i64) {
@@ -62,7 +80,7 @@ where
 {
     let v = get(key);
     if v.is_null() {
-        default_policy_map().remove(key).unwrap_or(Value::Null)
+        default_value(key)
     } else {
         v
     }
@@ -129,7 +147,7 @@ impl Policy {
         match g.get(key) {
             Some(v) => v.clone(),
             None => {
-                let fallback = default_policy_map().remove(key).unwrap_or(Value::Null);
+                let fallback = default_value(key);
                 // Unknown key (typo or missing default): keep returning null, but make it visible.
                 if fallback.is_null() {
                     let n = POLICY_MISS.fetch_add(1, Ordering::Relaxed) + 1;
@@ -233,7 +251,10 @@ impl Policy {
     }
 
     pub fn public(&self) -> Value {
-        Value::Object(self.data.read().clone())
+        // Clone the map while holding the read lock, then build the Value outside it:
+        // serde_json::Value construction (key allocs / enum wrapping) stays off the critical section.
+        let cloned = self.data.read().clone();
+        Value::Object(cloned)
     }
 
     pub fn describe(&self, accounts_today: usize, agents_now: usize) -> String {

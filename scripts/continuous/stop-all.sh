@@ -109,6 +109,14 @@ pkill -f 'target/release/mingyue' 2>/dev/null || true
 
 # Publish status.json atomically (tmp + rename): a failed or timed-out write
 # must never leave a truncated file that still claims phase=stopped.
+if [[ ! -d "$ROOT" ]]; then
+  echo "[stop-all] error: ROOT directory not found: $ROOT" >&2
+  exit 1
+fi
+if ! mkdir -p "$RUNTIME" 2>/dev/null; then
+  echo "[stop-all] error: cannot create RUNTIME directory: $RUNTIME" >&2
+  exit 1
+fi
 status_tmp="$RUNTIME/.status.json.stop-all.$$"
 status_rc=0
 WHALE_ROOT="$ROOT" timeout 10 python3 - >"$status_tmp" <<'PY' || status_rc=$?
