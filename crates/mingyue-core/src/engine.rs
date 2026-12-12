@@ -32,6 +32,15 @@ use wt_wo::{
 /// 单张工单 `do` 的硬上限（入队背压）：超过直接拒单，避免超长 steps 拖死校验/执行。
 pub const MAX_SUBMIT_STEPS: usize = 32;
 
+/// 单账号待处理队列上限（入队背压）：每个账号的 `acct_queues.items` 达到该长度即拒新单，
+/// 避免 LLM 高频提交把内存和文件 inbox 撑爆。
+pub const MAX_ACCT_QUEUE: usize = 64;
+
+/// 队列是否已达上限（`cap` 为 `None` 或 `0` 视为不限）。
+pub fn acct_queue_full(cur_len: usize, cap: Option<usize>) -> bool {
+    cap.is_some_and(|c| c > 0 && cur_len >= c)
+}
+
 pub const RAW_STAPLES: &[&str] = &[
     "POTATO",
     "CORN",
@@ -1510,6 +1519,21 @@ impl Engine {
                         "{acct} 处于行商禁赛冷却期（剩 {rem}s），禁止派发 bid，请改跑修路/采运或换无禁赛司机！"
                     ));
                 }
+            }
+        }
+
+        // 入队背压：单账号待处理队列已满则拒单，不落盘、不建 worker。
+        if errors.is_empty() && !acct.is_empty() {
+            let cur = self
+                .inner
+                .lock()
+                .acct_queues
+                .get(&acct)
+                .map_or(0, |q| q.items.len());
+            if acct_queue_full(cur, Some(MAX_ACCT_QUEUE)) {
+                errors.push(format!(
+                    "{acct} 待处理工单已达上限 {MAX_ACCT_QUEUE} 张，请等前面跑完再下（背压拒单）"
+                ));
             }
         }
 

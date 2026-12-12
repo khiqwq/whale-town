@@ -284,7 +284,8 @@ impl Memory {
             let rows: Vec<String> = journal[start..]
                 .iter()
                 .map(|j| {
-                    let at = j.get("at").and_then(Value::as_f64).unwrap_or(0.0);
+                    // 脏数据容错：journal 元素可能不是对象，get 只对 Object 生效
+                    let at = j.get("at").and_then(Value::as_f64).unwrap_or_default();
                     let txt = j.get("text").and_then(Value::as_str).unwrap_or("");
                     format!("- {} {txt}", fmt_mmdd_hhmm(at))
                 })
