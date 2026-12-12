@@ -109,6 +109,21 @@ pub struct Possession {
     inner: RwLock<PossessionInner>,
 }
 
+/// Why a `release()` was refused. `tracing` is unusable here (no subscriber is installed in this
+/// workspace), so this goes to stderr like the rest of mingyue-core's operator diagnostics.
+fn log_release_error(
+    lane: &str,
+    session: Option<&str>,
+    by: &str,
+    reason: &str,
+    holder_client: Option<&str>,
+) {
+    eprintln!(
+        "mingyue: possess release error lane={lane:?} session={session:?} by={by:?} \
+         reason={reason} holder_client={holder_client:?}"
+    );
+}
+
 impl Possession {
     pub fn new(
         state_dir: &Path,
@@ -443,10 +458,12 @@ impl Possession {
         let (holder, pending, on_rel) = {
             let mut g = self.inner.write();
             let Some(h) = g.holders.get(lane) else {
+                log_release_error(lane, session, by, "not_held", None);
                 return json!({"ok": false, "error": "它现在没被接管"});
             };
             if let Some(want_sid) = session {
                 if h.session != want_sid {
+                    log_release_error(lane, session, by, "session_mismatch", Some(&h.client));
                     return json!({
                         "ok": false,
                         "error": format!("它是「{}」接管的，你不能替人交还", h.client)
@@ -494,10 +511,22 @@ impl Possession {
             None,
             Some(json!({"possess": false, "client": holder.client})),
         );
+        let had_hook = on_rel.is_some();
         if let Some(cb) = on_rel {
             cb(lane, &holder, summary, &pending);
         }
         self.dirty.bump_state();
+        // A lost release is the failure operators actually debug: log lane/session/holder/pending
+        // wakes on BOTH branches. `eprintln!` (not `tracing`) because no tracing subscriber is
+        // installed in this workspace, so `tracing::info!` here would be silently dropped.
+        eprintln!(
+            "mingyue: possess release ok lane={lane:?} session={:?} holder_client={:?} by={by:?} \
+             minutes={mins} actions={} pending_wakes={} on_release_hook={had_hook}",
+            holder.session,
+            holder.client,
+            holder.actions,
+            pending.len(),
+        );
         json!({
             "ok": true,
             "minutes": mins,
