@@ -442,7 +442,11 @@ pub fn fold_old_tool_results(messages: &mut [Value], keep_last: usize, budget: u
             format!("{FOLD_MARK}（较早的工具结果，你当时已经读过并分析过；别为它重复查询）{head}…");
         let cur_len = cur.chars().count();
         let short_len = short.chars().count();
+        let before = total;
         total = total.saturating_sub(cur_len.saturating_sub(short_len));
+        eprintln!(
+            "[memory] fold idx={idx} {cur_len}->{short_len} chars total {before}->{total} budget={eff_budget}"
+        );
         if let Some(obj) = messages[idx].as_object_mut() {
             obj.insert("content".to_string(), Value::String(short));
         }
