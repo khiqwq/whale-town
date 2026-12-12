@@ -58,12 +58,18 @@ def _sess_path(key: str) -> Path:
     return base / f"{_safe_key(key)}.json"
 
 
+_SESS_RE = re.compile(r"^[A-Za-z0-9_\-]{16,}$")
+
+
 def _load_sess(key: str, url: str) -> Optional[str]:
     p = _sess_path(key)
     try:
         d = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(d, dict) and d.get("url") == url and isinstance(d.get("session"), str):
-            return d["session"]
+            sid = d["session"]
+            # 非法/损坏的 session 直接丢弃，避免拿它去发请求白烧 token
+            if _SESS_RE.match(sid):
+                return sid
     except (OSError, ValueError):
         pass
     return None

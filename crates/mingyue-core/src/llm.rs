@@ -63,6 +63,26 @@ pub fn normalize_effort(raw: Option<&str>) -> Option<String> {
     Some(s)
 }
 
+/// Per-request timeout for a single `/chat/completions` call. The client-level timeout
+/// covers the whole request including body download; this guards a single attempt.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Transient-retry budget (429/5xx and transport errors).
+pub const MAX_TRANSIENT_RETRIES: usize = 2;
+
+/// Full-jitter exponential backoff for transient retries: uniform in `[0, min(cap, base*2^n)]`.
+/// Jitter keeps a fleet of clients from retrying in lockstep after a shared timeout.
+pub fn transient_backoff(attempt: usize) -> Duration {
+    let exp = (1u64 << attempt.min(16)).min(32);
+    let cap_ms = (500u64 * exp).min(15_000);
+    let ms = if cap_ms == 0 {
+        0
+    } else {
+        rand::random::<u64>() % cap_ms
+    };
+    Duration::from_millis(ms)
+}
+
 fn msg_content_empty(msg: &Map<String, Value>) -> bool {
     msg.get("content")
         .and_then(Value::as_str)
@@ -232,7 +252,8 @@ impl LlmClient {
             let mut req = self
                 .http
                 .post(&url)
-                .header(AUTHORIZATION, format!("Bearer {}", self.key));
+                .header(AUTHORIZATION, format!("Bearer {}", self.key))
+                .timeout(REQUEST_TIMEOUT);
 
             if let Some(sess_name) = session {
                 if self.via.starts_with("magpie") {
@@ -334,18 +355,19 @@ impl LlmClient {
                         self.effort_unsupported.store(true, Ordering::Release);
                         continue;
                     }
-                    if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < 2 {
+                    if matches!(status, 429 | 500 | 502 | 503 | 504) && attempt < MAX_TRANSIENT_RETRIES
+                    {
+                        tokio::time::sleep(transient_backoff(attempt)).await;
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_secs((3 * attempt) as u64)).await;
                         continue;
                     }
                     return Err(LlmError(last));
                 }
                 Err(e) => {
                     let last = e.to_string();
-                    if attempt < 2 {
+                    if attempt < MAX_TRANSIENT_RETRIES {
+                        tokio::time::sleep(transient_backoff(attempt)).await;
                         attempt += 1;
-                        tokio::time::sleep(Duration::from_secs((3 * attempt) as u64)).await;
                         continue;
                     }
                     return Err(LlmError(last));
@@ -358,6 +380,18 @@ impl LlmClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transient_backoff_is_bounded_and_jittered() {
+        // Bounds: attempt 0 -> [0,500ms), attempt 1 -> [0,1s), large -> capped at 15s.
+        assert!(transient_backoff(0) < Duration::from_millis(500));
+        assert!(transient_backoff(1) < Duration::from_millis(1000));
+        assert!(transient_backoff(99) < Duration::from_millis(15_000));
+        // Jitter: not a constant.
+        let seen: std::collections::HashSet<u128> =
+            (0..32).map(|_| transient_backoff(3).as_millis()).collect();
+        assert!(seen.len() > 1, "backoff should be jittered");
+    }
 
     #[test]
     fn normalize_effort_trims_and_lowercases() {
