@@ -58,11 +58,21 @@ done
 # `dsh --profile whale` children of dead loops are signalled: match dsh
 # processes whose parent is gone/re-parented AND whose cwd is under $ROOT.
 reap_orphan_dsh() {
-  local pid ppid cwd
+  local pid ppid cwd exe argv
   for pid in $(pgrep -f 'dsh --profile whale' 2>/dev/null || true); do
     # Filter on cwd before touching stat: most dsh processes are unrelated.
+    # An empty cwd means the process's cwd was deleted (readlink fails): fall
+    # back to its exe/argv, which still point into $ROOT.  Interactive dsh has
+    # no worker-loop path in its argv, so the literal match below skips it.
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
-    [[ -n "$cwd" && "$cwd" == "$ROOT"* ]] || continue
+    if [[ -n "$cwd" ]]; then
+      [[ "$cwd" == "$ROOT" || "$cwd" == "$ROOT"/* ]] || continue
+    else
+      exe=$(readlink "/proc/$pid/exe" 2>/dev/null || true)
+      argv=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)
+      [[ "$exe" == "$ROOT"/* || "$argv" == *"$ROOT/.runtime/dsh-worker-loop.sh"* \
+         || "$argv" == *"$ROOT/scripts/continuous/dsh-worker-loop.sh"* ]] || continue
+    fi
     ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
     # Never kill a child of a still-live loop (handled by kill_pidfile).
     if [[ -n "$ppid" && "$ppid" != "1" ]] && kill -0 "$ppid" 2>/dev/null; then continue; fi
