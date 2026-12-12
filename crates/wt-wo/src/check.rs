@@ -487,6 +487,24 @@ pub async fn run_cli_run(file: &Path, dry_run: bool, config: &WoConfig) -> i32 {
         None => run.await,
     };
     println!("{}", res.line);
+    // Metrics line: per-run counters derived from the receipt (kept on stderr-free stdout, one line).
+    let total_ms: u64 = res
+        .receipt
+        .as_ref()
+        .and_then(|r| r.extra.get("steps_duration_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    println!(
+        "{}",
+        serde_json::json!({
+            "metric": "wo.run",
+            "wo_id": res.wo_id,
+            "verdict": res.verdict.to_string(),
+            "exit_code": res.exit_code(),
+            "api_calls": res.receipt.as_ref().and_then(|r| r.api_calls),
+            "steps_total_ms": total_ms,
+        })
+    );
     res.exit_code()
 }
 
