@@ -693,12 +693,28 @@ impl Accounts {
     }
 
     pub fn update_org(&self, model_name: &str, slug_prefix: &str, slug_start: usize) {
-        let mut g = self.org_meta.write();
-        if !model_name.trim().is_empty() {
-            g.0 = model_name.trim().to_string();
+        let new_model = model_name.trim();
+        let new_prefix = if slug_prefix.trim().is_empty() {
+            None
+        } else {
+            Some(sanitize_slug_prefix(slug_prefix))
+        };
+        // Read-only pre-check: skip taking the write lock when nothing would change.
+        {
+            let g = self.org_meta.read();
+            let model_same = new_model.is_empty() || g.0 == new_model;
+            let prefix_same = new_prefix.as_deref().is_none_or(|p| g.1 == p);
+            let start_same = slug_start < 1 || g.2 == slug_start;
+            if model_same && prefix_same && start_same {
+                return;
+            }
         }
-        if !slug_prefix.trim().is_empty() {
-            g.1 = sanitize_slug_prefix(slug_prefix);
+        let mut g = self.org_meta.write();
+        if !new_model.is_empty() {
+            g.0 = new_model.to_string();
+        }
+        if let Some(p) = new_prefix {
+            g.1 = p;
         }
         if slug_start >= 1 {
             g.2 = slug_start;
