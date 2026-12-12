@@ -281,6 +281,34 @@ mod tests {
     }
 
     #[test]
+    fn truncate_data_covers_all_branches() {
+        // `None` and explicit `null` both collapse to `Value::Null`.
+        assert_eq!(Bus::truncate_data(None), Value::Null);
+        assert_eq!(Bus::truncate_data(Some(Value::Null)), Value::Null);
+
+        // Oversized object: replaced by a stub carrying `_truncated` and at most 10 keys.
+        let mut obj = serde_json::Map::new();
+        for i in 0..20 {
+            obj.insert(format!("k{i:02}"), Value::String("x".repeat(500)));
+        }
+        let clipped = Bus::truncate_data(Some(Value::Object(obj)));
+        assert_eq!(clipped.get("_truncated"), Some(&Value::Bool(true)));
+        let keys = clipped.get("keys").and_then(Value::as_array).expect("keys");
+        assert_eq!(keys.len(), 10);
+        assert_eq!(keys[0], Value::String("k00".into()));
+
+        // Oversized non-object: stringified then clipped to the first 1000 chars.
+        let big = Value::Array(vec![Value::String("y".repeat(5000))]);
+        let out = Bus::truncate_data(Some(big));
+        let s = out.as_str().expect("clipped to string");
+        assert_eq!(s.chars().count(), 1000);
+
+        // Under the limit: returned untouched.
+        let small = json!({"a": 1});
+        assert_eq!(Bus::truncate_data(Some(small.clone())), small);
+    }
+
+    #[test]
     fn after_resumes_from_persisted_log_after_restart() {
         let dir = std::env::temp_dir().join(format!(
             "mingyue-bus-test-{}-{}",

@@ -1040,17 +1040,32 @@ impl MingyueApp {
             if let Some(creds) = bundle.get("credentials").and_then(Value::as_array) {
                 let cred_dir = self.ctx.accounts.cred_dir();
                 let _ = fs::create_dir_all(cred_dir);
+                let mut cred_skipped = 0usize;
                 for c in creds {
-                    if let Some(slug) = c.get("slug").and_then(Value::as_str) {
-                        if CredentialStore::validate_slug(slug).is_ok() {
-                            if let Ok(txt) = serde_json::to_string_pretty(c) {
-                                let _ = atomic_write_private_str(
-                                    &cred_dir.join(format!("{slug}.json")),
-                                    &txt,
-                                );
-                            }
-                        }
+                    let Some(slug) = c.get("slug").and_then(Value::as_str) else {
+                        cred_skipped += 1;
+                        eprintln!("[settings] backup_import: 凭据缺少 slug，已跳过 index={cred_skipped}");
+                        continue;
+                    };
+                    if let Err(e) = CredentialStore::validate_slug(slug) {
+                        cred_skipped += 1;
+                        eprintln!(
+                            "[settings] backup_import: 凭据 slug 非法，已跳过 slug={slug} err={e}"
+                        );
+                        continue;
                     }
+                    if let Ok(txt) = serde_json::to_string_pretty(c) {
+                        let _ = atomic_write_private_str(
+                            &cred_dir.join(format!("{slug}.json")),
+                            &txt,
+                        );
+                    }
+                }
+                if cred_skipped > 0 {
+                    eprintln!(
+                        "[settings] backup_import: 共 {} 条凭据因 slug 缺失/非法被跳过",
+                        cred_skipped
+                    );
                 }
                 let _ = self.ctx.cred_store.force_reload();
                 for s in self.ctx.cred_store.slugs() {
