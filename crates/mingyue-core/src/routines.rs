@@ -1111,7 +1111,10 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
         }
     }
 
-    // 2. Auto-replant empty `FARM` grid in current block when `quantity >= 2`
+    // 2. Auto-replant empty `FARM` grid in current block when `quantity >= 2`.
+    //    Top-priority staple: exactly 1 `POTATO`/`WHEAT`/`CORN`/`SUGARCANE` seed (below the `>= 2`
+    //    anti-extinction bar) gets planted first into an empty plot to start the main-grain chain;
+    //    remaining `quantity == 1` seeds of other crops still wait for propagation.
     if has_plant {
         let occupied_grids: HashSet<&str> = r
             .plots
@@ -1133,20 +1136,34 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
         });
 
         if let Some(farm_gid) = empty_farm {
-            // Prefer staple crops (`POTATO`, `WHEAT`, `CORN`, `SUGARCANE`) with `quantity >= 3` (or `>= 2`)
+            // Top priority: plant the only main-grain (`POTATO`/`WHEAT`/`CORN`/`SUGARCANE`) seed we have,
+            // so a single starter seed is not stuck behind the `>= 2` anti-extinction bar forever.
             let best_seed = r
                 .seeds
                 .iter()
-                .filter(|sd| sd.get("quantity").and_then(Value::as_i64).unwrap_or(0) >= 2)
-                .max_by_key(|sd| {
-                    let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
-                    let c = sd.get("crop").and_then(Value::as_str).unwrap_or("");
-                    let staple_bonus = if matches!(c, "POTATO" | "WHEAT" | "CORN" | "SUGARCANE") {
-                        100
-                    } else {
-                        0
-                    };
-                    q + staple_bonus
+                .find(|sd| {
+                    sd.get("quantity").and_then(Value::as_i64).unwrap_or(0) == 1
+                        && matches!(
+                            sd.get("crop").and_then(Value::as_str).unwrap_or(""),
+                            "POTATO" | "WHEAT" | "CORN" | "SUGARCANE"
+                        )
+                })
+                // Prefer staple crops (`POTATO`, `WHEAT`, `CORN`, `SUGARCANE`) with `quantity >= 3` (or `>= 2`)
+                .or_else(|| {
+                    r.seeds
+                        .iter()
+                        .filter(|sd| sd.get("quantity").and_then(Value::as_i64).unwrap_or(0) >= 2)
+                        .max_by_key(|sd| {
+                            let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+                            let c = sd.get("crop").and_then(Value::as_str).unwrap_or("");
+                            let staple_bonus =
+                                if matches!(c, "POTATO" | "WHEAT" | "CORN" | "SUGARCANE") {
+                                    100
+                                } else {
+                                    0
+                                };
+                            q + staple_bonus
+                        })
                 });
 
             if let Some(sd) = best_seed {
