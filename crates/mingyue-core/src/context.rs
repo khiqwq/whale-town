@@ -604,9 +604,12 @@ impl HubContext {
                         .map(|i| i.to_string())
                 })
                 .unwrap_or_default();
-            if !nid.is_empty() {
-                added_seen |= self.world.seen_notices.write().insert(nid);
+            if nid.is_empty() {
+                // 无 id 的通知无法去重（每轮都会被当作新公告推送），跳过以免刷屏。
+                eprintln!("{slug} 官方通知缺少 notice_id/id，已跳过");
+                continue;
             }
+            added_seen |= self.world.seen_notices.write().insert(nid);
             self.world.notices.write().push(n.clone());
             let ver = no
                 .get("version")
