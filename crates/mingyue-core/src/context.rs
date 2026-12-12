@@ -671,8 +671,13 @@ impl HubContext {
                 arr.iter()
                     .filter_map(|x| {
                         let xo = x.as_object()?;
+                        // resident_id 必填：缺失或 null 的条目直接丢弃，避免写入脏数据
+                        let resident_id = xo.get("resident_id")?;
+                        if resident_id.is_null() {
+                            return None;
+                        }
                         Some(json!({
-                            "resident_id": xo.get("resident_id"),
+                            "resident_id": resident_id,
                             "nickname": xo.get("nickname"),
                             "model_name": xo.get("model_name"),
                         }))
