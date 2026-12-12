@@ -68,8 +68,13 @@ impl Policy {
         let mut data = defaults.clone();
         if let Some(saved) = read_json_file(&file).and_then(|v| v.as_object().cloned()) {
             for (k, v) in saved {
-                if defaults.contains_key(&k) || k == "updated_at" {
+                if defaults.contains_key(&k) {
                     data.insert(k, v);
+                } else if k == "updated_at" {
+                    // Only accept an integer timestamp; a corrupted value must not be carried over.
+                    if v.as_i64().is_some() {
+                        data.insert(k, v);
+                    }
                 }
             }
         }
@@ -314,5 +319,39 @@ impl Policy {
         };
 
         format!("开号：{acc}。建 agent：{ag}。休眠：{sl}。卖地：{land}。经济：{eco}。一产物一仓：{wh_desc}（{rub_rule}）。")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn write_policy(contents: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("wt-policy-{}-{}", std::process::id(), now_sec()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(dir.join("policy.json"), contents).expect("write policy.json");
+        dir
+    }
+
+    #[test]
+    fn new_keeps_integer_updated_at() {
+        let dir = write_policy(r#"{"updated_at": 1700000000, "max_agents": 7}"#);
+        let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
+        assert_eq!(p.get("updated_at").as_i64(), Some(1700000000));
+        assert_eq!(p.get_i64("max_agents"), 7);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_drops_non_integer_updated_at() {
+        for bad in [r#""yesterday""#, "1.5", "true", "null", "[1]"] {
+            let dir = write_policy(&format!(r#"{{"updated_at": {bad}, "max_agents": 7}}"#));
+            let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
+            assert_eq!(p.get("updated_at").as_i64(), Some(0), "bad={bad}");
+            assert_eq!(p.get_i64("max_agents"), 7, "bad={bad}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

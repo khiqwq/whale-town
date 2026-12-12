@@ -1893,9 +1893,10 @@ async fn h_farm_chop(State(w): State<Arc<MockWorld>>, headers: HeaderMap) -> Res
         Ok(id) => id,
         Err(resp) => return resp,
     };
-    if let Some(r) = g.residents.get_mut(&rid) {
-        *r.inv.entry("wood".into()).or_insert(0) += 12;
-    }
+    let Some(r) = g.residents.get_mut(&rid) else {
+        return api_err(404, "NOT_FOUND", "resident not found");
+    };
+    *r.inv.entry("wood".into()).or_insert(0) += 12;
     Json(json!({ "ok": true, "wood": 12 })).into_response()
 }
 

@@ -77,9 +77,17 @@ impl Memory {
         guard.get_mut(lane).expect("inserted")
     }
 
+    /// Persist `entry` to disk. On failure the cached snapshot for `lane` is evicted so the next
+    /// `ensure_loaded` re-reads from disk: otherwise the in-memory cache would silently diverge
+    /// from what is actually persisted (e.g. a journal entry that survives a restart in memory
+    /// but not on disk). Callers holding the cache lock must drop it first.
     fn save_entry(&self, lane: &str, entry: &Map<String, Value>) {
-        if let Ok(txt) = serde_json::to_string_pretty(&Value::Object(entry.clone())) {
-            let _ = atomic_write_str(&self.path(lane), &txt);
+        let res = serde_json::to_string_pretty(&Value::Object(entry.clone()))
+            .map_err(|e| e.to_string())
+            .and_then(|txt| atomic_write_str(&self.path(lane), &txt).map_err(|e| e.to_string()));
+        if let Err(err) = res {
+            eprintln!("mingyue: failed to persist memory lane {lane:?}: {err}");
+            self.cache.lock().remove(lane);
         }
     }
 
@@ -520,6 +528,49 @@ mod tests {
                 line.chars().count()
             );
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_entry_failure_drops_cached_entry_so_disk_stays_source_of_truth() {
+        let root = std::env::temp_dir().join(format!(
+            "mingyue_memory_save_fail_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
+
+        // Happy path: the entry is persisted and cached.
+        mem.pin("hub", "kept-on-disk");
+        assert!(mem.path("hub").is_file());
+
+        // Force every subsequent write to fail: replace the lane file with a directory so the
+        // final rename inside `atomic_write_str` errors out, while the persisted state we want
+        // to keep is stashed in `<lane>.json.keep`.
+        let keep = mem.dir.join("hub.json.keep");
+        fs::rename(mem.path("hub"), &keep).unwrap();
+        fs::create_dir_all(mem.path("hub")).unwrap();
+
+        let cnt = mem.pin("hub", "lost-in-memory");
+        assert_eq!(cnt, 2, "the in-memory operation still reports success");
+        assert!(
+            !mem.cache.lock().contains_key("hub"),
+            "a failed persist must evict the cached snapshot, not keep it"
+        );
+
+        // Once writes can succeed again the cache reloads from disk instead of resurrecting
+        // the unpersisted pin.
+        fs::remove_dir(mem.path("hub")).unwrap();
+        fs::rename(&keep, mem.path("hub")).unwrap();
+        let pins = mem
+            .get("hub")
+            .get("pins")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let texts: Vec<&str> = pins.iter().filter_map(Value::as_str).collect();
+        assert_eq!(texts, vec!["kept-on-disk"]);
 
         let _ = fs::remove_dir_all(&root);
     }
