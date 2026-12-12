@@ -1120,8 +1120,10 @@ fn eval_person_stmt(speaker: &str, raw_stmt: &str, t: &HashMap<String, bool>) ->
 }
 
 fn solve_propositional_implication(body: &str) -> Option<String> {
-    let cand_re1 = Regex::new(r"([A-F](?:、[A-F]){2,5})").unwrap();
-    let cand_re2 = Regex::new(r"([甲乙丙丁戊](?:、[甲乙丙丁戊]){2,4})").unwrap();
+    static CAND_RE1: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    static CAND_RE2: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let cand_re1 = CAND_RE1.get_or_init(|| Regex::new(r"([A-F](?:、[A-F]){2,5})").unwrap());
+    let cand_re2 = CAND_RE2.get_or_init(|| Regex::new(r"([甲乙丙丁戊](?:、[甲乙丙丁戊]){2,4})").unwrap());
 
     let names: Vec<String> = if let Some(c) = cand_re1.captures(body) {
         c.get(1)?
