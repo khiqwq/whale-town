@@ -920,6 +920,12 @@ impl MingyueApp {
 
     /// Export either a sanitized community tactic `"template"` (0 secrets/tokens) or a `"full"` cross-device migration bundle.
     pub fn backup_export(&self, kind: &str) -> Value {
+        if kind != "template" && kind != "full" {
+            return json!({
+                "ok": false,
+                "error": format!("backup_export 仅支持 kind=template|full，收到 {kind:?}")
+            });
+        }
         let is_full = kind == "full";
         let cfg = self.ctx.cfg.read().clone();
         let mut clean_cfg = cfg.clone();

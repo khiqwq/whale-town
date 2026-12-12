@@ -133,6 +133,11 @@ pub fn acquire_account_lock(
                 if let Ok(json_bytes) = serde_json::to_vec(&my_info) {
                     let _ = file.write_all(&json_bytes);
                     let _ = file.flush();
+                    // Force the bytes to disk so a crash right after `create_new` cannot leave a
+                    // zero-length or partially persisted lock file behind. A short read is already
+                    // treated as `None` by `read_lock_info_with_retry` (never misjudged as alive);
+                    // this only narrows the crash window that would keep peers blocked for 5s.
+                    let _ = file.sync_all();
                 }
                 return Ok(AccountLockGuard {
                     path: lock_path,
