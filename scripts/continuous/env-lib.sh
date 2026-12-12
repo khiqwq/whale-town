@@ -183,7 +183,7 @@ whale_load_env() {
   if [[ -n "$extra" ]]; then path_new="$path_new:$extra"; fi
   if [[ -n "${PATH:-}" ]]; then path_new="$path_new:$PATH"; fi
   # Deduplicate while preserving order.
-  local out="" seg seen
+  local out="" seg
   local IFS=':'
   for seg in $path_new; do
     [[ -n "$seg" ]] || continue
@@ -195,6 +195,7 @@ whale_load_env() {
   unset IFS
   PATH="$out"
   export PATH
+  unset out seg
 
   # --- credential repair ----------------------------------------------------
   # `.runtime/env` (the operator's local key file) names several keys, and a
