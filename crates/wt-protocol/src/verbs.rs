@@ -3223,6 +3223,31 @@ mod tests {
         assert_eq!(p, "/subusers/sub_001122/choose-perks");
         assert_eq!(b, json!({"choices": ["crit", "pen"]}));
 
+        // subuser_dismantle: path `subuser` (Subuser type) + alias `subuser_id`, no body
+        let dis = reg.get("subuser_dismantle").unwrap();
+        let (_, p, b) = build_http_request(
+            &dis,
+            &json!({"subuser": "sub_001122"}),
+            "WO-15",
+            4,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(p, "/subusers/sub_001122/dismantle");
+        assert_eq!(b, json!({}));
+        let (_, p, _) = build_http_request(
+            &dis,
+            &json!({"subuser_id": "sub_99887766"}),
+            "WO-15",
+            5,
+            &store,
+        )
+        .unwrap();
+        assert_eq!(p, "/subusers/sub_99887766/dismantle");
+        // missing / malformed subuser is rejected (Subuser type check)
+        assert!(build_http_request(&dis, &json!({}), "WO-15", 6, &store).is_err());
+        assert!(build_http_request(&dis, &json!({"subuser": "x!"}), "WO-15", 7, &store).is_err());
+
         // Arena
         let (_, p, b) = build_http_request(
             &reg.get("arena_challenge").unwrap(),
