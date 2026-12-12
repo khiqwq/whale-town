@@ -13,6 +13,10 @@ pub const JOURNAL_KEEP: usize = 4;
 pub const JOURNAL_MAX: usize = 8;
 pub const SUMMARY_MAX: usize = 600;
 pub const PINS_MAX: usize = 12;
+/// Per-pin character cap when rendering (also applied to pins loaded from a hand-edited file).
+pub const PIN_RENDER_MAX: usize = 200;
+/// Per-journal-entry character cap when rendering (also applied to entries loaded from disk).
+pub const JOURNAL_TEXT_RENDER_MAX: usize = 500;
 pub const TOOL_RESULT_MAX: usize = 3600;
 pub const TURN_BUDGET: usize = 60000;
 pub const FOLD_MARK: &str = "[已折叠]";
@@ -83,7 +87,7 @@ impl Memory {
     }
 
     pub fn pin(&self, lane: &str, text: &str) -> usize {
-        let clipped: String = text.trim().chars().take(200).collect();
+        let clipped: String = text.trim().chars().take(PIN_RENDER_MAX).collect();
         let mut g = self.cache.lock();
         let entry = self.ensure_loaded(&mut g, lane);
         let mut pins: Vec<String> = entry
@@ -160,7 +164,11 @@ impl Memory {
         lane: &str,
         text: &str,
     ) -> Option<(String, Vec<String>)> {
-        let trimmed: String = text.trim().chars().take(500).collect();
+        let trimmed: String = text
+            .trim()
+            .chars()
+            .take(JOURNAL_TEXT_RENDER_MAX)
+            .collect();
         if trimmed.is_empty() {
             return None;
         }
@@ -275,10 +283,22 @@ impl Memory {
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty())
         {
-            let rows: Vec<String> = pins
+            // Cap both count and per-pin length: the file may have been hand-edited or
+            // written by an older build, so never trust it to stay within PINS_MAX/200.
+            let start = pins.len().saturating_sub(PINS_MAX);
+            let rows: Vec<String> = pins[start..]
                 .iter()
                 .enumerate()
-                .map(|(i, p)| format!("{i}. {}", p.as_str().unwrap_or("")))
+                .map(|(i, p)| {
+                    let text: String = p
+                        .as_str()
+                        .unwrap_or("")
+                        .trim()
+                        .chars()
+                        .take(PIN_RENDER_MAX)
+                        .collect();
+                    format!("{i}. {text}")
+                })
                 .collect();
             parts.push(format!("【长期记忆·钉住的事实】\n{}", rows.join("\n")));
         }
@@ -292,7 +312,13 @@ impl Memory {
                 .iter()
                 .map(|j| {
                     let at = j.get("at").and_then(Value::as_f64).unwrap_or(0.0);
-                    let txt = j.get("text").and_then(Value::as_str).unwrap_or("");
+                    let txt: String = j
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .chars()
+                        .take(JOURNAL_TEXT_RENDER_MAX)
+                        .collect();
                     format!("- {} {txt}", fmt_mmdd_hhmm(at))
                 })
                 .collect();
@@ -452,6 +478,38 @@ mod tests {
                 "lane {lane:?} escaped to {p:?}"
             );
             assert!(p.starts_with(&mem.dir));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn render_caps_oversized_pins_and_journal() {
+        let root = std::env::temp_dir().join(format!("mingyue_memory_render_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let mem = Memory::new(&root, Arc::new(DirtyTracker::new()));
+
+        for i in 0..(PINS_MAX + 5) {
+            mem.pin("hub", &format!("{i}{}", "x".repeat(5_000)));
+        }
+        for i in 0..(JOURNAL_KEEP + 2) {
+            mem.add_conclusion_sync("hub", &format!("{i}{}", "y".repeat(5_000)));
+        }
+
+        let out = mem.render("hub");
+        let pin_rows = out
+            .lines()
+            .filter(|l| l.contains(". ") && !l.starts_with("- "))
+            .count();
+        assert_eq!(pin_rows, PINS_MAX, "pins must be capped when rendering");
+        assert_eq!(out.lines().filter(|l| l.starts_with("- ")).count(), JOURNAL_KEEP);
+        let budget = PIN_RENDER_MAX.max(JOURNAL_TEXT_RENDER_MAX) + 16;
+        for line in out.lines().filter(|l| !l.starts_with('【')) {
+            assert!(
+                line.chars().count() <= budget,
+                "row too long: {} chars",
+                line.chars().count()
+            );
         }
 
         let _ = fs::remove_dir_all(&root);
