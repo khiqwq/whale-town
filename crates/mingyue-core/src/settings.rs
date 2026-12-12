@@ -809,6 +809,11 @@ impl MingyueApp {
             return json!({"ok": false, "error": format!("退役箱中未找到 {clean_slug}.json")});
         }
         let dst = cred_dir.join(format!("{clean_slug}.json"));
+        // `fs::rename` silently replaces an existing file on Unix, which would overwrite (and lose) an
+        // active credential with the same slug. Refuse instead of clobbering it.
+        if dst.exists() {
+            return json!({"ok": false, "error": format!("活跃凭证 {clean_slug}.json 已存在，拒绝覆盖；请先退役或改名")});
+        }
         if let Err(e) = fs::rename(&src, &dst) {
             return json!({"ok": false, "error": format!("恢复凭证失败：{e}")});
         }
