@@ -19,17 +19,25 @@ pub const DEFAULT_KEEP_EVENTS: usize = 1000;
 /// Callback invoked synchronously when a new event is emitted (used by `Possession` for 0.1ms `wait` wakeup).
 pub type BusListener = Arc<dyn Fn(&Value) + Send + Sync>;
 
+/// In-memory ring buffer of recent events. Only held for a few pushes / clones, never
+/// across disk I/O, so `after()` (SSE replay) cannot be stalled by a log write.
 struct BusInner {
     events: VecDeque<Value>,
     keep: usize,
-    log_file: Option<PathBuf>,
+}
+
+/// Append-only log state. Serialized separately from `BusInner` so slow `writeln!`+`flush`
+/// only blocks other emitters, not readers of the event ring.
+struct BusLog {
+    path: Option<PathBuf>,
     fh: Option<File>,
     emits: u64,
 }
 
 pub struct Bus {
     seq: AtomicU64,
-    inner: Mutex<BusInner>,
+    inner: RwLock<BusInner>,
+    log: Mutex<BusLog>,
     tx: broadcast::Sender<Value>,
     listeners: RwLock<Vec<BusListener>>,
 }
@@ -64,10 +72,9 @@ impl Bus {
         let (tx, _) = broadcast::channel(2048);
         Self {
             seq: AtomicU64::new(max_seq),
-            inner: Mutex::new(BusInner {
-                events,
-                keep,
-                log_file,
+            inner: RwLock::new(BusInner { events, keep }),
+            log: Mutex::new(BusLog {
+                path: log_file,
                 fh: None,
                 emits: 0,
             }),
@@ -127,25 +134,32 @@ impl Bus {
     ) -> Value {
         let text_str = text.into();
         let trimmed_data = Self::truncate_data(data);
-        let ev = {
-            let mut g = self.inner.lock();
-            let next_seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
-            let ev = json!({
-                "seq": next_seq,
-                "ts": now_ms_f64(),
-                "kind": kind,
-                "lane": lane,
-                "actor": actor,
-                "slug": slug,
-                "text": text_str,
-                "data": trimmed_data,
-            });
+        let next_seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let ev = json!({
+            "seq": next_seq,
+            "ts": now_ms_f64(),
+            "kind": kind,
+            "lane": lane,
+            "actor": actor,
+            "slug": slug,
+            "text": text_str,
+            "data": trimmed_data,
+        });
+
+        // Phase 1: cheap in-memory push, then release the ring lock.
+        {
+            let mut g = self.inner.write();
             if g.events.len() >= g.keep {
                 g.events.pop_front();
             }
             g.events.push_back(ev.clone());
+        }
 
-            if let Some(path) = g.log_file.clone() {
+        // Phase 2: append to the log under the separate `log` lock, so `after()` readers
+        // are not blocked by `writeln!` + `flush` (which can be slow on a full disk).
+        {
+            let mut g = self.log.lock();
+            if let Some(path) = g.path.clone() {
                 g.emits += 1;
                 if g.emits % 200 == 0 {
                     Self::rotate_path_if_needed(&path, &mut g.fh);
@@ -168,8 +182,7 @@ impl Bus {
                     }
                 }
             }
-            ev
-        };
+        }
 
         let _ = self.tx.send(ev.clone());
         for cb in self.listeners.read().iter() {
@@ -187,7 +200,7 @@ impl Bus {
         slug: Option<&str>,
     ) -> Vec<Value> {
         let limit = limit.max(1);
-        let g = self.inner.lock();
+        let g = self.inner.read();
         // Scan backwards so a small `limit` (the common SSE/replay case) only
         // clones the newest matching events instead of every event after `after_seq`.
         let mut out = Vec::with_capacity(limit.min(g.events.len()));
@@ -221,7 +234,7 @@ impl Bus {
     }
 
     pub fn close(&self) {
-        let mut g = self.inner.lock();
+        let mut g = self.log.lock();
         g.fh = None;
     }
 }

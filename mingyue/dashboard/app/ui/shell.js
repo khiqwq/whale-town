@@ -502,6 +502,9 @@ export function initWorkbenchShell(engine) {
   /* ------------------------------------------------------------ Coalesced State-Preserving Workspace Render */
   const pendingTopics = new Set();
   let refreshTimer = 0;
+  // Single source of truth for the coalesced render loop: a flush invalidates
+  // the timer it supersedes, so stale timers must not clear/own its state.
+  let flushSeq = 0;
   let dragActiveUntil = 0;
 
   function renderCurrentViewHtml() {
@@ -526,6 +529,7 @@ export function initWorkbenchShell(engine) {
   }
 
   function flushWorkspaceRender(resetScroll = false) {
+    flushSeq += 1;
     clearTimeout(refreshTimer);
     refreshTimer = 0;
     pendingTopics.clear();
@@ -561,9 +565,11 @@ export function initWorkbenchShell(engine) {
     if (!relevant) return;
 
     const now = performance.now();
+    const seq = flushSeq;
     if (dragActiveUntil > now) {
       if (!refreshTimer) {
         refreshTimer = window.setTimeout(() => {
+          if (seq !== flushSeq) return; // superseded by a direct flush
           refreshTimer = 0;
           queueSoftRefresh();
         }, 240);
@@ -573,6 +579,7 @@ export function initWorkbenchShell(engine) {
 
     if (refreshTimer) return;
     refreshTimer = window.setTimeout(() => {
+      if (seq !== flushSeq) return; // superseded by a direct flush
       flushWorkspaceRender(false);
     }, 65);
   }
@@ -667,6 +674,8 @@ export function initWorkbenchShell(engine) {
     }
   }
 
+  // 居民级快捷工单/单号快扫防重入：同一 slug+op 的并发点击只下发一次
+  const resActionInFlight = new Set();
   // 全队快扫防重入：按钮连点 / 命令面板与按钮同时触发时只下发一次
   let sweepAllInFlight = false;
   async function runSweepAll(successMsg) {
@@ -1079,9 +1088,19 @@ export function initWorkbenchShell(engine) {
     }
     const sweepSlugBtn = target.closest('[data-sweep-slug]');
     if (sweepSlugBtn) {
+      if (!canOperate()) return;
       const slug = sweepSlugBtn.dataset.sweepSlug;
-      await runControl(controlActions.sweep(slug), `已快扫 @${slug}`);
-      fetchResidentDossier(slug).catch(() => {});
+      const key = `sweep:${slug}`;
+      if (resActionInFlight.has(key)) return;
+      resActionInFlight.add(key);
+      sweepSlugBtn.disabled = true;
+      try {
+        await runControl(controlActions.sweep(slug), `已快扫 @${slug}`);
+        fetchResidentDossier(slug).catch(() => {});
+      } finally {
+        resActionInFlight.delete(key);
+        sweepSlugBtn.disabled = false;
+      }
       return;
     }
     const reviveBtn = target.closest('[data-revive-slug]');
@@ -1137,11 +1156,21 @@ export function initWorkbenchShell(engine) {
     }
     const quickWoBtn = target.closest('[data-quick-wo]');
     if (quickWoBtn) {
+      if (!canOperate()) return;
       const op = quickWoBtn.dataset.quickWo;
       const slug = quickWoBtn.dataset.woSlug;
       if (op && slug) {
-        await runControl(controlActions.quickWo(slug, op), `已向 @${slug} 提交快捷工单 (${op})`);
-        window.setTimeout(() => fetchResidentDossier(slug).catch(() => {}), 900);
+        const key = `quick-wo:${slug}:${op}`;
+        if (resActionInFlight.has(key)) return;
+        resActionInFlight.add(key);
+        quickWoBtn.disabled = true;
+        try {
+          await runControl(controlActions.quickWo(slug, op), `已向 @${slug} 提交快捷工单 (${op})`);
+          window.setTimeout(() => fetchResidentDossier(slug).catch(() => {}), 900);
+        } finally {
+          resActionInFlight.delete(key);
+          quickWoBtn.disabled = false;
+        }
       }
       return;
     }
