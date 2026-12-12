@@ -457,8 +457,14 @@ impl Brains {
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
+                        // 首轮立即扫描（sig 为 None 时等价于首次同步），避免启动/恢复后最长 3s 配置未生效
                         _ = rx.changed() => if *rx.borrow() { break; },
-                        _ = tokio::time::sleep(Duration::from_secs(3)) => {}
+                        _ = tokio::time::sleep(if slf.inner.read().magpie_sig.is_some() {
+                            Duration::from_secs(3)
+                        } else {
+                            // 首轮立即扫描：sig 为 None 表示启动/恢复后尚未同步过 magpie.json
+                            Duration::ZERO
+                        }) => {}
                     }
                     slf.check_magpie_hot_reload();
                 }
