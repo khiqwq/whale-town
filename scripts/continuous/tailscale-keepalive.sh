@@ -77,6 +77,12 @@ status_json() {
     out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
   fi
   if (( rc != 0 )) || [[ -z "$out" ]]; then
+    # Right after (re)start the daemon may not be ready yet: one short retry
+    # avoids a false "status failed" that could trigger a needless restart.
+    sleep 1
+    out=$(timeout 10 tailscale status --json 2>/dev/null); rc=$?
+  fi
+  if (( rc != 0 )) || [[ -z "$out" ]]; then
     return 1
   fi
   TS_JSON="$out"

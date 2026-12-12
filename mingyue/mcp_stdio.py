@@ -84,7 +84,8 @@ class Bridge:
             headers["Mcp-Session-Id"] = sid
         req = urllib.request.Request(url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"), headers=headers,
                                      method="POST")
-        with OPENER.open(req, timeout=240) as r:
+        # 单请求超时必须 < main() 里的 t.join(timeout=65)，否则超时请求的结果会被丢弃
+        with OPENER.open(req, timeout=60) as r:
             new_sid = r.headers.get("Mcp-Session-Id")
             if new_sid:
                 with self.lock:
