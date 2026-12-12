@@ -257,9 +257,27 @@ def rework_gap_sec(cycles: int) -> int:
     return min(cap, max(base, gap))
 
 
+_N_WORKERS: int | None = None
+
+
 def n_workers() -> int:
-    n = env_int("DSH_ANALYZE_WORKERS", 6) + env_int("DSH_EDIT_WORKERS", 2)
-    return n if n > 0 else 8
+    """Total worker slots; resolved from the env once per process.
+
+    The worker count is fixed at boot (the roster is built from the same env
+    before any request is served), so re-reading it on every ``select``/
+    ``status`` only burned ``os.environ`` lookups.  ``_reset_n_workers`` lets
+    tests (and any in-process env swap) force a fresh read.
+    """
+    global _N_WORKERS
+    if _N_WORKERS is None:
+        n = env_int("DSH_ANALYZE_WORKERS", 6) + env_int("DSH_EDIT_WORKERS", 2)
+        _N_WORKERS = n if n > 0 else 8
+    return _N_WORKERS
+
+
+def _reset_n_workers() -> None:
+    global _N_WORKERS
+    _N_WORKERS = None
 
 
 def file_age_sec(path: str) -> float | None:
