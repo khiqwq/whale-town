@@ -356,6 +356,12 @@ pub struct Engine {
     on_system_notice: RwLock<Option<OnSystemNoticeCallback>>,
 }
 
+/// RUBBER stock value → quantity. `Value::as_i64` returns `None` for integral
+/// floats like `12.0`, so those entries were silently dropped from the sum.
+fn rubber_qty(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))
+}
+
 impl Engine {
     pub fn new(
         executor: WoExecutor,
@@ -480,7 +486,7 @@ impl Engine {
                             && g.get("goods")
                                 .and_then(|gd| gd.get("RUBBER"))
                                 .and_then(Value::as_object)
-                                .map(|m| m.values().filter_map(Value::as_i64).sum::<i64>() > 0)
+                                .map(|m| m.values().filter_map(rubber_qty).sum::<i64>() > 0)
                                 .unwrap_or(false)
                     })
                     .map(|(k, _)| k.clone())
@@ -495,7 +501,7 @@ impl Engine {
             .and_then(|g| g.get("goods"))
             .and_then(|gd| gd.get("RUBBER"))
             .and_then(Value::as_object)
-            .map(|m| m.values().filter_map(Value::as_i64).sum())
+            .map(|m| m.values().filter_map(rubber_qty).sum())
             .unwrap_or(0);
         let carried_rubber: i64 = self
             .roster
@@ -2325,4 +2331,21 @@ fn prune_old_wo_files(inbox: &Path, done_dir: &Path, exams_dir: &Path) {
     prune_dir(inbox, 500, None);
     prune_dir(done_dir, 1000, Some(".json"));
     prune_dir(exams_dir, 500, Some(".q.json"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rubber_qty;
+    use serde_json::json;
+
+    // A warehouse reporting `12.0` must still count as stock: `Value::as_i64`
+    // alone returned `None` for it, silently dropping the entry from the sum.
+    #[test]
+    fn rubber_qty_counts_integral_floats() {
+        assert_eq!(rubber_qty(&json!(12)), Some(12));
+        assert_eq!(rubber_qty(&json!(12.0)), Some(12));
+        assert_eq!(rubber_qty(&json!(12.5)), Some(12));
+        assert_eq!(rubber_qty(&json!("12")), None);
+        assert_eq!(rubber_qty(&json!(null)), None);
+    }
 }

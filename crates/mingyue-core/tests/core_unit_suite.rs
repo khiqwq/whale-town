@@ -814,10 +814,11 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
                 r.status = "sleeping".to_string();
             }
         }
-        app.ctx.world.market.write().insert(
-            "6,4".to_string(),
-            json!({ "our_listings": cached.clone() }),
-        );
+        app.ctx
+            .world
+            .market
+            .write()
+            .insert("6,4".to_string(), json!({ "our_listings": cached.clone() }));
         let fallback = app.ctx.fetch_our_listings_in_block("6,4").await;
         assert_eq!(
             json!(fallback),
@@ -860,10 +861,11 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
             r.lane = "farm".to_string();
         }
         app.ctx.world.active_sellers_by_block.write().clear();
-        app.ctx.world.market.write().insert(
-            "9,9".to_string(),
-            json!({ "our_listings": cached.clone() }),
-        );
+        app.ctx
+            .world
+            .market
+            .write()
+            .insert("9,9".to_string(), json!({ "our_listings": cached.clone() }));
         let fallback = app.ctx.fetch_our_listings_in_block("9,9").await;
         assert_eq!(
             json!(fallback),
@@ -889,11 +891,10 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
             "9,9".to_string(),
             json!({ "our_listings": stale, "updated_at": 1.0 }),
         );
-        app.ctx
-            .world
-            .active_sellers_by_block
-            .write()
-            .insert("9,9".to_string(), [target_slug.clone()].into_iter().collect());
+        app.ctx.world.active_sellers_by_block.write().insert(
+            "9,9".to_string(),
+            [target_slug.clone()].into_iter().collect(),
+        );
         let live = app.ctx.fetch_our_listings_in_block("9,9").await;
         assert!(
             live.is_empty(),
@@ -1035,19 +1036,27 @@ async fn playbook_block_feeds_codeflow_advice_into_lane_prompt() {
 
     let dir = state_dir.join("mingyue");
     fs::create_dir_all(&dir).unwrap();
-    let mut body = String::from("# 团队顾问建议\n<!-- ts=1 unique=2 -->\n- [code] 把 WorldCache 键改为 u64 哈希\n");
+    let mut body = String::from(
+        "# 团队顾问建议\n<!-- ts=1 unique=2 -->\n- [code] 把 WorldCache 键改为 u64 哈希\n",
+    );
     for i in 0..20 {
         body.push_str(&format!("- [lint] 建议 {i}\n"));
     }
     fs::write(dir.join("playbook.md"), body).unwrap();
 
     let block = mingyue_core::tools::playbook_block(&app.ctx, 10);
-    assert!(block.contains("[code] 把 WorldCache 键改为 u64 哈希"), "{block}");
+    assert!(
+        block.contains("[code] 把 WorldCache 键改为 u64 哈希"),
+        "{block}"
+    );
     assert!(!block.contains("<!--"), "{block}");
     assert_eq!(block.lines().count(), 10, "{block}");
 
     let prompt = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
-    assert!(prompt.contains("顾问建议"), "lane prompt lost the CodeFlow block");
+    assert!(
+        prompt.contains("顾问建议"),
+        "lane prompt lost the CodeFlow block"
+    );
     assert!(prompt.contains("u64 哈希"));
 }
 
@@ -1089,13 +1098,22 @@ async fn playbook_injection_is_deduped_per_lane() {
 
     // 1) The real lane prompt path injects the advice once...
     let prompt = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
-    assert!(prompt.contains("顾问建议"), "lane prompt lost the CodeFlow block");
-    assert!(prompt.contains("第一条建议") && prompt.contains("第二条建议"), "{prompt}");
+    assert!(
+        prompt.contains("顾问建议"),
+        "lane prompt lost the CodeFlow block"
+    );
+    assert!(
+        prompt.contains("第一条建议") && prompt.contains("第二条建议"),
+        "{prompt}"
+    );
     // ...and not again on the next turn (the playbook is rewritten every tick
     // and every turn rebuilds the prompt; re-sending costs prompt tokens for
     // advice the lane already saw).
     let prompt2 = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
-    assert!(!prompt2.contains("第一条建议"), "seen line re-injected into prompt");
+    assert!(
+        !prompt2.contains("第一条建议"),
+        "seen line re-injected into prompt"
+    );
     // 2) Another lane has not seen them yet.
     let other = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "farm", 10);
     assert!(other.contains("第一条建议"), "{other}");
@@ -1106,7 +1124,10 @@ async fn playbook_injection_is_deduped_per_lane() {
     )
     .unwrap();
     let prompt3 = mingyue_core::tools::system_prompt_for(&app.ctx, "hub");
-    assert!(prompt3.contains("第三条新建议"), "fresh line missing from prompt");
+    assert!(
+        prompt3.contains("第三条新建议"),
+        "fresh line missing from prompt"
+    );
     assert!(!prompt3.contains("第一条建议"), "{prompt3}");
     // Already shown via the prompt path: nothing left for this lane.
     let third = mingyue_core::tools::playbook_block_new_for_lane(&app.ctx, "hub", 10);
@@ -1245,7 +1266,9 @@ async fn tool_argument_validation_failure_returns_error_code() {
         .await;
     assert_eq!(out["ok"], json!(false), "{out}");
     assert!(
-        out["error"].as_str().is_some_and(|e| e.contains("无效的考试类型")),
+        out["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("无效的考试类型")),
         "{out}"
     );
 
