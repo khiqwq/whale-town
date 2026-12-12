@@ -144,7 +144,10 @@ impl HubContext {
     }
 
     pub fn llm_for(&self, lane: &str) -> Option<LlmClient> {
-        self.llm_for_fn.read().as_ref().and_then(|cb| cb(lane))
+        // Clone the Arc handle out before invoking the callback so the read
+        // lock is not held while user code runs (it may re-enter or set_llm_for).
+        let cb = self.llm_for_fn.read().clone()?;
+        cb(lane)
     }
 
     pub fn notify_agent_created(&self, lid: &str) {
