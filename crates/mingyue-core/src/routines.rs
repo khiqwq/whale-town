@@ -1148,23 +1148,10 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
                             "POTATO" | "WHEAT" | "CORN" | "SUGARCANE"
                         )
                 })
-                // Prefer staple crops (`POTATO`, `WHEAT`, `CORN`, `SUGARCANE`) with `quantity >= 3` (or `>= 2`)
-                .or_else(|| {
-                    r.seeds
-                        .iter()
-                        .filter(|sd| sd.get("quantity").and_then(Value::as_i64).unwrap_or(0) >= 2)
-                        .max_by_key(|sd| {
-                            let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
-                            let c = sd.get("crop").and_then(Value::as_str).unwrap_or("");
-                            let staple_bonus =
-                                if matches!(c, "POTATO" | "WHEAT" | "CORN" | "SUGARCANE") {
-                                    100
-                                } else {
-                                    0
-                                };
-                            q + staple_bonus
-                        })
-                });
+                // Prefer seeds with `quantity >= 3` first (staple crops win ties), so a planting
+                // never drops a stock below the `>= 2` anti-extinction bar; `>= 2` is only a fallback.
+                .or_else(|| best_plantable_seed(&r.seeds, 3))
+                .or_else(|| best_plantable_seed(&r.seeds, 2));
 
             if let Some(sd) = best_seed {
                 let crop = sd.get("crop").and_then(Value::as_str).unwrap_or("");
@@ -1191,6 +1178,23 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
     }
 
     false
+}
+
+/// Pick the best seed with `quantity >= min_qty`; staple crops break ties via a bonus.
+fn best_plantable_seed(seeds: &[Value], min_qty: i64) -> Option<&Value> {
+    seeds
+        .iter()
+        .filter(|sd| sd.get("quantity").and_then(Value::as_i64).unwrap_or(0) >= min_qty)
+        .max_by_key(|sd| {
+            let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
+            let c = sd.get("crop").and_then(Value::as_str).unwrap_or("");
+            let staple_bonus = if matches!(c, "POTATO" | "WHEAT" | "CORN" | "SUGARCANE") {
+                100
+            } else {
+                0
+            };
+            q + staple_bonus
+        })
 }
 
 fn team_staple_dish_stocks(
