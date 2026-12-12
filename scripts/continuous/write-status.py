@@ -175,10 +175,6 @@ if W.exists():
             if pid_matches(pid, 'git-sync-loop.sh'):
                 gitp = pid
 
-rpm_stats = {}
-rpm = None
-rpm_usable = 0
-rpm_waste_share = 0.0
 try:
     rpm_stats = json.loads((R / 'rpm-stats.json').read_text())
     if not isinstance(rpm_stats, dict):
@@ -186,52 +182,65 @@ try:
 except Exception:
     rpm_stats = {}
 
-try:
+
+def parse_rpm_stats(snapshot):
+    """Derive the rpm/usable/waste fields from one immutable stats snapshot.
+
+    The caller passes a dict copy so every first_num() below reads the same
+    values even if the hammer replaces rpm-stats.json mid-run (read once).
+    """
+    rpm_stats = snapshot if isinstance(snapshot, dict) else {}
     rpm = rpm_stats.get('approx_rpm')
-except Exception:
-    rpm = None
 
-# Key names must match build_stats_payload() in rpm-hammer.py exactly; the
-# older aliases are kept last so an older stats file still reads.
-used = first_num(rpm_stats, ('useful', 'used_responses'))
-ok = first_num(rpm_stats, ('ok',))
-err = first_num(rpm_stats, ('err',))
-unique_outputs = first_num(rpm_stats, ('unique', 'unique_outputs'))
-discarded = first_num(rpm_stats, ('discarded', 'discarded_responses'))
-empty = first_num(rpm_stats, ('empty', 'empty_responses', 'empty_content'))
-length_share = first_num(rpm_stats, ('finish_length_share',))
-if length_share is None:
-    stop_share = first_num(rpm_stats, ('finish_stop_share',))
-    if stop_share is not None:
-        length_share = max(0.0, 1.0 - stop_share)
-    # stdout is the JSON payload (callers redirect it to /dev/null); note the
-    # inferred waste share on stderr so a missing rpm_stats key is visible.
-    print('write-status: rpm_stats lacks finish_length_share, '
-          'inferring waste share from finish_stop_share', file=sys.stderr)
+    # Key names must match build_stats_payload() in rpm-hammer.py exactly; the
+    # older aliases are kept last so an older stats file still reads.
+    used = first_num(rpm_stats, ('useful', 'used_responses'))
+    ok = first_num(rpm_stats, ('ok',))
+    err = first_num(rpm_stats, ('err',))
+    unique_outputs = first_num(rpm_stats, ('unique', 'unique_outputs'))
+    discarded = first_num(rpm_stats, ('discarded', 'discarded_responses'))
+    empty = first_num(rpm_stats, ('empty', 'empty_responses', 'empty_content'))
+    length_share = first_num(rpm_stats, ('finish_length_share',))
+    if length_share is None:
+        stop_share = first_num(rpm_stats, ('finish_stop_share',))
+        if stop_share is not None:
+            length_share = max(0.0, 1.0 - stop_share)
+        # stdout is the JSON payload (callers redirect it to /dev/null); note the
+        # inferred waste share on stderr so a missing rpm_stats key is visible.
+        print('write-status: rpm_stats lacks finish_length_share, '
+              'inferring waste share from finish_stop_share', file=sys.stderr)
 
-usable_value = used
-if usable_value is None:
-    usable_value = ok
-if usable_value is None:
-    usable_value = unique_outputs
-if usable_value is None:
-    usable_value = rpm
-rpm_usable = as_count(usable_value)
+    usable_value = used
+    if usable_value is None:
+        usable_value = ok
+    if usable_value is None:
+        usable_value = unique_outputs
+    if usable_value is None:
+        usable_value = rpm
+    rpm_usable = as_count(usable_value)
 
-waste = None
-if used is not None and discarded is not None and used + discarded > 0:
-    waste = discarded / (used + discarded)
-elif empty is not None and ok is not None and ok > 0:
-    waste = empty / ok
-elif length_share is not None:
-    waste = length_share
-elif err is not None and ok is not None and ok + err > 0:
-    waste = err / (ok + err)
-if waste is None:
-    waste = 0.0
-if err is not None and ok is not None and ok + err > 0:
-    waste = max(waste, err / (ok + err))
-rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
+    waste = None
+    if used is not None and discarded is not None and used + discarded > 0:
+        waste = discarded / (used + discarded)
+    elif empty is not None and ok is not None and ok > 0:
+        waste = empty / ok
+    elif length_share is not None:
+        waste = length_share
+    elif err is not None and ok is not None and ok + err > 0:
+        waste = err / (ok + err)
+    if waste is None:
+        waste = 0.0
+    if err is not None and ok is not None and ok + err > 0:
+        waste = max(waste, err / (ok + err))
+    rpm_waste_share = round(max(0.0, min(1.0, waste)), 4)
+    return rpm, rpm_usable, rpm_waste_share
+
+
+# One copy: the hammer swaps the file atomically, but a second read (or a
+# dict mutated in place) would let approx_rpm and the counts disagree.
+rpm_stats = dict(rpm_stats)
+rpm, rpm_usable, rpm_waste_share = parse_rpm_stats(rpm_stats)
+
 
 def advisories_on_disk():
     """Count usable answers in the hammer's durable work queue."""

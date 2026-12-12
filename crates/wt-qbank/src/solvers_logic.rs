@@ -908,10 +908,12 @@ fn eval_person_stmt(
     };
 
     // 1. Implication: `如果 A 是..., 那么 B 是...`
-    let imp_re = Regex::new(
+    // Compiled once per process: `eval_person_stmt` is on the recursive hot path.
+    static IMP_RE: OnceLock<Regex> = OnceLock::new();
+    let imp_re = crate::solvers_math::cached_regex(
+        &IMP_RE,
         r"^如果(\d+号|小[\u{4e00}-\u{9fff}]|[甲乙丙丁戊我])(?:是|在)(骑士|诚实者|无赖|说谎者|骗子|说真话|说谎|说假话)[，,]那么(\d+号|小[\u{4e00}-\u{9fff}]|[甲乙丙丁戊我])(?:是|在)(骑士|诚实者|无赖|说谎者|骗子|说真话|说谎|说假话)$",
-    )
-    .unwrap();
+    );
     if let Some(c) = imp_re.captures(&st) {
         let va = resolve_name(c.get(1)?.as_str())?;
         let cond_a = if is_liar_term(c.get(2)?.as_str()) { !va } else { va };

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// the matching itself. Cached in a `OnceLock` so the regexes are compiled once
 /// per process. Panics only if a pattern is malformed (a programming error that
 /// the tests pin down).
-fn cached_regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+pub(crate) fn cached_regex(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pattern).unwrap())
 }
 
