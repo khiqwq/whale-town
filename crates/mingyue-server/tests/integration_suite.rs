@@ -1215,3 +1215,65 @@ async fn test_oobe_config_hot_reload_secret_masking_vault_and_backup() {
 
     app.shutdown();
 }
+
+/// Regression: `launch_and_run_server`'s `tokio::select!` arms (lib.rs:164-167) both funnel into
+/// `server.shutdown()`. Either arm must resolve when the server stops, so the select cannot hang.
+#[tokio::test]
+async fn test_shutdown_select_arms_resolve() {
+    let tmp = TempTestDir::new("shutdown_select");
+    let srv = boot_demo_server(&tmp.path, None, None).await;
+    let base = srv.url().trim_end_matches('/').to_string();
+
+    // Arm 2: `wait_until_stopped()` (browser `server_shutdown` path) wins the select.
+    let srv_ref = &srv;
+    let base_c = base.clone();
+    let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        let post = async {
+            let _ = raw_http_client()
+                .post(format!("{base_c}/team/control"))
+                .header("X-Mingyue", "1")
+                .json(&json!({"action": "server_shutdown"}))
+                .send()
+                .await;
+        };
+        tokio::select! {
+            _ = srv_ref.wait_until_stopped() => {}
+            _ = post => {
+                srv_ref.wait_until_stopped().await;
+            }
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "wait_until_stopped did not resolve after shutdown");
+    // Idempotent `shutdown()` after the arm fired must not hang.
+    tokio::time::timeout(Duration::from_secs(10), srv.shutdown())
+        .await
+        .expect("shutdown() hung after wait_until_stopped");
+
+    // Arm 1: `ctrl_c()` + `wait_until_stopped()`. Note `ctrl_c()` cannot be delivered in-process,
+    // so `wait_until_stopped()` is what actually resolves the select here.
+    let tmp2 = TempTestDir::new("shutdown_select_ok");
+    let srv2 = boot_demo_server(&tmp2.path, None, None).await;
+    let base2 = srv2.url().trim_end_matches('/').to_string();
+    // Stop it first, then run the exact select shape from `launch_and_run_server`.
+    let _ = raw_http_client()
+        .post(format!("{base2}/team/control"))
+        .header("X-Mingyue", "1")
+        .json(&json!({"action": "server_shutdown"}))
+        .send()
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = srv2.wait_until_stopped() => {}
+        }
+    })
+    .await
+    .expect("select on ctrl_c/wait_until_stopped hung");
+    // `launch_and_run_server` calls `server.shutdown()` right after the select; that must be
+    // safe (non-blocking) once `wait_until_stopped()` already took the join handle.
+    tokio::time::timeout(Duration::from_secs(10), srv2.shutdown())
+        .await
+        .expect("shutdown() hung after ctrl_c arm");
+}
