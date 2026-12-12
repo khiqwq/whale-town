@@ -796,6 +796,85 @@ fn test_guards_eat_recovery_multihop_toll_vehicle_max_toll_coin_budget_and_custo
     let _ = fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn test_guard_pipeline_reexports_empty_single_and_aggregated_guards() {
+    let store = sample_cred_store();
+    let tmp = temp_test_dir("guards_pipeline");
+    let cfg = WoConfig::from_env()
+        .with_state_dir(tmp.join("state"))
+        .with_cred_dir(tmp.join("creds"));
+    let snap = Snapshot::from_me_json(&json!({
+        "resident_id": "res_aa0000000001",
+        "current_block": "6,4",
+        "hunger": 300,
+    }));
+    let w = make_order(
+        "WO-G-pipe",
+        "mfarm",
+        json!([{"gather": {}}]),
+        json!([r#"me.block == "6,4""#]),
+        json!(["delta(inv.ore) >= 0"]),
+        "守卫流水线导出 tape:1",
+        None,
+    );
+    let lint = lint_json(&w, None, &store, &cfg.lint_options);
+    assert!(lint.is_ok(), "{:?}", lint.errors);
+
+    // 1. 无守卫：空 registry 不拦截。
+    let empty_reg = GuardRegistry::empty();
+    assert!(empty_reg.is_empty());
+    assert!(GuardPipeline::run_with_registry(&empty_reg, &lint, &snap, &cfg, &store).is_empty());
+
+    // 2. 单守卫拦截：唯一一条失败即为该守卫的消息。
+    struct AlwaysReject;
+    impl GuardRule for AlwaysReject {
+        fn name(&self) -> &'static str {
+            "always_reject"
+        }
+        fn check(&self, _ctx: &mut GuardContext<'_>) -> Result<(), String> {
+            Err("单守卫拦截".to_string())
+        }
+    }
+    let single_reg = GuardRegistry::empty();
+    single_reg.register_custom_guard(AlwaysReject);
+    assert_eq!(single_reg.len(), 1);
+    assert_eq!(
+        GuardPipeline::run_with_registry(&single_reg, &lint, &snap, &cfg, &store),
+        vec!["单守卫拦截".to_string()]
+    );
+
+    // 3. 流水线不短路：首个守卫失败后，后续守卫仍执行且失败信息全部聚合。
+    struct RejectAndRecord;
+    impl GuardRule for RejectAndRecord {
+        fn name(&self) -> &'static str {
+            "reject_and_record"
+        }
+        fn check(&self, ctx: &mut GuardContext<'_>) -> Result<(), String> {
+            ctx.push_failure("附加失败");
+            Err("主失败".to_string())
+        }
+    }
+    let multi_reg = GuardRegistry::empty();
+    multi_reg.register_custom_guard(AlwaysReject);
+    multi_reg.register_custom_guard(RejectAndRecord);
+    multi_reg.register_custom_guard(RejectAndRecord); // 同名替换，不重复追加
+    assert_eq!(multi_reg.len(), 2);
+    assert_eq!(
+        GuardPipeline::run_with_registry(&multi_reg, &lint, &snap, &cfg, &store),
+        vec![
+            "单守卫拦截".to_string(),
+            "主失败".to_string(),
+            "附加失败".to_string()
+        ]
+    );
+
+    // 导出的 `global_guard_registry` 注册了 6 条内置守卫，且 `GuardPipeline::run` 可执行。
+    assert_eq!(global_guard_registry().len(), 6);
+    let _ = GuardPipeline::run(&lint, &snap, &cfg, &store);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
 // ============================================================================
 // 5. Unit Tests: `lock.rs` Cross-Platform Lock, PID Liveness & Stale Cleanup
 // ============================================================================

@@ -753,10 +753,13 @@ impl Accounts {
     }
 
     pub fn allocate_next_slug(&self) -> String {
-        self.next_slug()
+        self.try_next_slug()
+            .unwrap_or_else(|| {
+                format!("{}{:02}", sanitize_slug_prefix(&self.org_meta.read().1), u32::MAX)
+            })
     }
 
-    fn next_slug(&self) -> String {
+    fn try_next_slug(&self) -> Option<String> {
         let (_, prefix, start) = self.org_meta.read().clone();
         // Defensive second pass: `org_meta` may have been populated before sanitization was
         // introduced, and the resulting slug is used directly as a credential filename.
@@ -778,13 +781,20 @@ impl Accounts {
             }
         }
         let mut n = start;
-        loop {
+        // Bounded scan: at most every number in `start..=CAP`. Returning `None` instead of
+        // wrapping prevents an infinite loop if the space is exhausted or `start` is corrupt.
+        const CAP: usize = u32::MAX as usize;
+        while n <= CAP {
             let cand = format!("{prefix}{n:02}");
             if !used.contains(&cand) && !used.contains(&format!("{prefix}{n}")) {
-                return cand;
+                return Some(cand);
             }
-            n += 1;
+            match n.checked_add(1) {
+                Some(next) => n = next,
+                None => break,
+            }
         }
+        None
     }
 
     /// `wt_qbank::solve` behind a one-entry memo keyed by the raw prompt.
@@ -1127,7 +1137,14 @@ impl Accounts {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        let slug = self.next_slug();
+        let slug = match self.try_next_slug() {
+            Some(slug) => slug,
+            None => {
+                return Err(RegisterError::Fatal(
+                    "账号 slug 空间已耗尽（u32::MAX 内无可用编号）".to_string(),
+                ))
+            }
+        };
         let _ = fs::create_dir_all(&self.cred_dir);
         let cred_path = self.cred_dir.join(format!("{slug}.json"));
         if cred_path.exists() {
