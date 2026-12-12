@@ -128,10 +128,25 @@ restart_daemon() {
     return 1
   fi
   log "restarting tailscaled via $bin"
-  run_priv pkill -TERM -x tailscaled 2>/dev/null || true
-  sleep 2
-  run_priv pkill -KILL -x tailscaled 2>/dev/null || true
-  sleep 1
+  # Only signal the instance we saw; if it is already gone there is nothing to
+  # kill, and a blind pkill could hit a fresh instance started by a supervisor.
+  local pids
+  pids=$(pgrep -x tailscaled 2>/dev/null || true)
+  if [[ -z "$pids" ]]; then
+    log "tailscaled not running; starting fresh"
+  else
+    run_priv pkill -TERM -x tailscaled 2>/dev/null || true
+    local i
+    for i in $(seq 1 20); do
+      pgrep -x tailscaled >/dev/null 2>&1 || break
+      sleep 0.5
+    done
+    if pgrep -x tailscaled >/dev/null 2>&1; then
+      log "tailscaled still alive after TERM; sending KILL"
+      run_priv pkill -KILL -x tailscaled 2>/dev/null || true
+      sleep 1
+    fi
+  fi
   run_priv mkdir -p /var/run/tailscale /var/lib/tailscale 2>/dev/null || true
   if [[ "$(id -u)" -eq 0 ]]; then
     nohup env TS_DEBUG_FIREWALL_MODE=off "$bin" \
