@@ -152,13 +152,32 @@ whale_load_env() {
   RUNTIME="${RUNTIME:-$root/.runtime}"
   export WHALE_ROOT RUNTIME
   # shellcheck disable=SC2034
-  local _had_u=0
+  local _had_u=0 _had_e=0
   [[ -o nounset ]] && _had_u=1
+  [[ -o errexit ]] && _had_e=1
 
+  # Serialise concurrent loaders against a writer that replaces "$RUNTIME/env"
+  # mid-read.  The lock MUST be taken in this shell (fd 9): a `flock ... source`
+  # subshell would only export the variables into that subshell.  Bounded wait;
+  # a missing flock or a timed-out lock just proceeds unlocked.
+  local _locked=0
+  if command -v flock >/dev/null 2>&1 && mkdir -p "$RUNTIME" 2>/dev/null &&
+    : >>"$RUNTIME/env.lock" 2>/dev/null; then
+    exec 9>>"$RUNTIME/env.lock"
+    if flock -w 2 9; then _locked=1; fi
+  fi
+  # Load in-process (a subshell would lose the variables; `flock ... source`
+  # subshells never work), but shield the lock release and the rest of the
+  # caller from whatever mode bits "$RUNTIME/env" leaves behind: the file may
+  # legitimately carry `set +e`/`set +u`, and `set +e` would make the release
+  # below fail and a `set -e` caller skip everything after whale_load_env.
   _whale_source_env_file "$RUNTIME/env"
-
   # A failed default is reported (and counted) but never aborts the caller.
   _whale_apply_defaults || true
+  if (( _had_u )); then set -u; else set +u; fi
+  if (( _had_e )); then set -e; else set +e; fi
+  if (( _locked )); then flock -u 9; fi
+  exec 9>&- 2>/dev/null || true
 
   # --- reasoning waste guard -----------------------------------------------
   # CodeFlow DeepSeek-V4.1-Flash treats an omitted reasoning_effort (and
