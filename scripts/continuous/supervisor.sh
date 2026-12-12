@@ -412,6 +412,32 @@ start_bg() {
   fi
   nohup "$@" >>"$target" 2>&1 8>&- 9>&- &
   pid=$!
+  # Immediate liveness check: a launch that failed in nohup itself (bad
+  # interpreter, unreadable script, exec failure) must roll back the pidfile
+  # and count as a failure so backoff applies instead of recording a bogus
+  # healthy start.  A child that actually ran and exited quickly (incl. the
+  # deliberate .idle exit) is left to next cycle's quick-exit/idle logic.
+  # nohup's exec-failure child is reaped by the parent's SIGCHLD trap within
+  # the same command, so /proc/<pid> is already gone; "Z" covers the rest.
+  local dead=0 rc=0
+  if [[ ! -d "/proc/$pid" ]] || ! kill -0 "$pid" 2>/dev/null; then
+    dead=1
+  else
+    local pstate
+    pstate=$(awk '{print $3}' "/proc/$pid/stat" 2>/dev/null || true)
+    if [[ -z "$pstate" || "$pstate" == Z || "$pstate" == X ]]; then dead=1; fi
+  fi
+  if (( dead )); then wait "$pid" 2>/dev/null || rc=$?; fi
+  if (( dead )); then
+    rm -f "$pidfile" 2>/dev/null || true
+    failures=$(( failures + 1 ))
+    if (( failures > 10 )); then failures=10; fi
+    delay=$(backoff_delay "$failures" 30)
+    next_start=$(( now + delay ))
+    state_put "$state" "failures=$failures" "last_start=$last_start" "next_start=$next_start"
+    logf "[supervisor] $name failed to start (pid=$pid); backoff ${delay}s (failures=$failures)"
+    return 0
+  fi
   echo "$pid" >"$pidfile"
   state_put "$state" "failures=$failures" "last_start=$now" "next_start=0"
   return 0
