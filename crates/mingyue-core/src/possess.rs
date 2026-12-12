@@ -686,3 +686,91 @@ impl Possession {
         idle
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(1);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "mingyue-possess-{}-{}-{}",
+                std::process::id(),
+                tag,
+                n
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Malformed `possess_leases.json` entries (bad field types / missing required fields) must be
+    /// skipped by `Possession::new` instead of panicking, and must not evict the valid lease.
+    #[test]
+    fn new_skips_malformed_lease_and_session_entries() {
+        let tmp = TempDir::new("malformed");
+        let state_dir = tmp.0.as_path();
+        let now = now_sec();
+
+        let doc = json!({
+            "updated_at": now,
+            "sessions": {
+                // Missing required `id` / `created` / `last`.
+                "s-bad": { "client": "x" },
+                // Wrong type for `full`.
+                "s-bad2": { "id": "s-bad2", "client": "x", "created": now, "last": now, "full": "nope" },
+                "s-ok": { "id": "s-ok", "client": "c", "created": now, "last": now }
+            },
+            "leases": {
+                // Not an object at all.
+                "lane-a": "garbage",
+                // Missing required `client`.
+                "lane-b": { "session": "s1", "since": now, "last": now, "note": "" },
+                // Wrong type for `session`.
+                "lane-c": { "session": 7, "client": "c", "since": now, "last": now, "note": "" },
+                "lane-ok": {
+                    "session": "s-ok", "client": "c", "since": now, "last": now, "note": ""
+                }
+            }
+        });
+        std::fs::write(
+            state_dir.join("possess_leases.json"),
+            serde_json::to_vec(&doc).unwrap(),
+        )
+        .unwrap();
+
+        let dirty = Arc::new(DirtyTracker::new());
+        let bus = Arc::new(Bus::new(None, 16));
+        let cfg = json!({
+            "lanes": [
+                { "id": "lane-a" },
+                { "id": "lane-b" },
+                { "id": "lane-c" },
+                { "id": "lane-ok" }
+            ]
+        });
+        let roster = Arc::new(Roster::new(cfg, &[], state_dir, dirty.clone()));
+        let policy = Arc::new(Policy::new(state_dir, dirty.clone()));
+
+        // Must not panic on any malformed entry.
+        let possess = Possession::new(state_dir, bus, roster, policy, dirty, 45.0);
+
+        // Only the well-formed lease survives.
+        assert!(possess.holder("lane-ok").is_some());
+        assert!(possess.holder("lane-a").is_none());
+        assert!(possess.holder("lane-b").is_none());
+        assert!(possess.holder("lane-c").is_none());
+    }
+}
