@@ -197,19 +197,13 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
 
     let server = MingyueServer::start(app, srv_cfg).await?;
 
-    if !opts.quiet {
-        println!("溟月中枢看板已就绪: {}", server.url());
-        println!("MCP Streamable HTTP: {}", server.mcp_url());
-        println!(
-            "运行模式: {}{}",
-            server.app().ctx.engine.mode(),
-            if opts.demo {
-                " (离线演示沙盒)"
-            } else {
-                ""
-            }
-        );
-    }
+    print_startup_banner(
+        opts.quiet,
+        server.url(),
+        server.mcp_url(),
+        &server.app().ctx.engine.mode(),
+        opts.demo,
+    );
 
     if !opts.no_browser && (open_cfg || opts.app_window) {
         let _ = open_dashboard_window(server.url(), opts.app_window);
@@ -253,6 +247,25 @@ fn build_app_options(
     }
 }
 
+/// Render the post-start banner; `quiet` suppresses it entirely (nothing is printed).
+fn startup_banner(quiet: bool, url: &str, mcp_url: &str, mode: &str, demo: bool) -> String {
+    if quiet {
+        return String::new();
+    }
+    format!(
+        "溟月中枢看板已就绪: {url}\nMCP Streamable HTTP: {mcp_url}\n运行模式: {mode}{}\n",
+        if demo { " (离线演示沙盒)" } else { "" }
+    )
+}
+
+/// Print the startup banner unless `quiet`; a no-op when the banner is empty.
+fn print_startup_banner(quiet: bool, url: &str, mcp_url: &str, mode: &str, demo: bool) {
+    let banner = startup_banner(quiet, url, mcp_url, mode, demo);
+    if !banner.is_empty() {
+        print!("{banner}");
+    }
+}
+
 /// One-shot `metadata` probe: `true` only for an existing directory.
 fn is_dir_cached(path: &std::path::Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
@@ -280,5 +293,40 @@ mod tests {
         };
         let demo_opts = build_app_options(&demo, root, "127.0.0.1", 8787);
         assert!(demo_opts.mode_override.is_none());
+    }
+
+    #[test]
+    fn startup_banner_respects_quiet_and_echoes_urls() {
+        let quiet = startup_banner(
+            true,
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/mcp",
+            "demo",
+            true,
+        );
+        assert!(
+            quiet.is_empty(),
+            "quiet=true must print nothing, got {quiet:?}"
+        );
+
+        let loud = startup_banner(
+            false,
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/mcp",
+            "demo",
+            true,
+        );
+        assert!(
+            loud.contains("http://127.0.0.1:8787"),
+            "missing server.url(): {loud:?}"
+        );
+        assert!(
+            loud.contains("http://127.0.0.1:8787/mcp"),
+            "missing mcp_url(): {loud:?}"
+        );
+        assert!(
+            loud.contains("离线演示沙盒"),
+            "missing demo marker: {loud:?}"
+        );
     }
 }
