@@ -53,9 +53,15 @@ start_tailscale_keepalive() {
     echo "[start-all] tailscale present but sudo -n unavailable; keepalive not started"
     return 0
   fi
+  mkdir -p "$(dirname "$pidfile")" 2>/dev/null || true
+  local tmp_pidfile="${pidfile}.tmp.$$"
   nohup bash "$ts_script" >>"$RUNTIME/logs/tailscale-keepalive.out" 2>&1 &
-  echo $! >"$pidfile"
-  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile")"
+  if echo $! >"$tmp_pidfile" 2>/dev/null; then
+    mv -f "$tmp_pidfile" "$pidfile" 2>/dev/null || rm -f "$tmp_pidfile" 2>/dev/null || true
+  else
+    rm -f "$tmp_pidfile" 2>/dev/null || true
+  fi
+  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile" 2>/dev/null || true)"
 }
 
 # build mingyue if missing

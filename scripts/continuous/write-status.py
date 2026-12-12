@@ -277,3 +277,28 @@ except Exception:
         pass
     raise
 print(json.dumps(out))
+
+# Machine-readable metrics snapshot for external collectors.  Best effort:
+# never let an unwritable RPM_ADVISORY_DIR break status.json (already written).
+try:
+    advisory = pathlib.Path(
+        os.environ.get('RPM_ADVISORY_DIR', '').strip() or (R / 'rpm')
+    )
+    metrics = {
+        'ts': out['ts'],
+        'local_time': local,
+        'approx_rpm': rpm,
+        'rpm_usable': rpm_usable,
+        'rpm_waste_share': rpm_waste_share,
+        'rpm_insights_unique': rpm_insights_unique,
+        'target_rpm': target_rpm,
+        'dsh_workers_alive': dsh_n,
+        'dsh_workers_stale': dsh_stale,
+        'rpm_hammer_alive': bool(hammer),
+    }
+    advisory.mkdir(parents=True, exist_ok=True)
+    mt = advisory / f'.rpm-metrics.json.tmp.{os.getpid()}'
+    mt.write_text(json.dumps(metrics, ensure_ascii=False) + '\n')
+    os.replace(mt, advisory / 'rpm-metrics.json')
+except Exception:
+    pass

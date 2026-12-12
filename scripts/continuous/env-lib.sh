@@ -254,10 +254,12 @@ whale_has_credential() {
 # protected .runtime/env, so resuming must be possible without editing it.
 whale_rpm_paused() {
   local rt="${RUNTIME:-/workspace/whale-town/.runtime}"
-  local why
-  [[ -e "$rt/RPM_RESUME" ]] && why="resume-sentinel" && paused=0
-  [[ -z "${why:-}" && -e "$rt/RPM_PAUSED" ]] && why="pause-sentinel" && paused=1
-  if [[ -z "${why:-}" ]]; then
+  local why paused
+  if [[ -e "$rt/RPM_RESUME" ]]; then
+    why="resume-sentinel"; paused=0
+  elif [[ -e "$rt/RPM_PAUSED" ]]; then
+    why="pause-sentinel"; paused=1
+  else
     case "${RPM_PAUSED:-}" in
       1|true|TRUE|yes|YES|on|ON) why="env:RPM_PAUSED=${RPM_PAUSED:-}"; paused=0 ;;
       *) why="default"; paused=1 ;;
