@@ -10,6 +10,7 @@ import { controlActions } from '../api.js';
 import {
   store,
   subscribe,
+  publish,
   getOrg,
   getLanes,
   getLane,
@@ -1734,10 +1735,30 @@ export function initWorkbenchShell(engine) {
     }
 
     if (kind === 'brain_set') {
-      await runControl(
-        controlActions.setBrainLimits(num('parallel_thinkers', 0), num('max_cycles_per_hour', 120)),
-        '已更新全局思考并发与配额',
-      );
+      if (form.dataset.busy === '1') return;
+      form.dataset.busy = '1';
+      const prevBrain = store.team?.brain;
+      const pt = num('parallel_thinkers', 0);
+      const mc = num('max_cycles_per_hour', 120);
+      if (store.team && prevBrain) {
+        store.team.brain = { ...prevBrain, parallel_thinkers: pt, max_cycles_per_hour: mc };
+      }
+      try {
+        const res = await runControl(
+          controlActions.setBrainLimits(pt, mc),
+          '已更新全局思考并发与配额',
+        );
+        if (res?.ok === false) {
+          if (store.team && prevBrain) {
+            store.team.brain = prevBrain;
+            publish('team', store.team);
+          }
+          return;
+        }
+        await syncTeamStateNow();
+      } finally {
+        delete form.dataset.busy;
+      }
       return;
     }
 
