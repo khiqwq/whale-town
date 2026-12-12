@@ -36,12 +36,16 @@ kill_pidfile() {
   if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
     kill_tree "$pid"
     local i
+    # Graceful-exit window: exit as soon as the pid is gone, never sleep out
+    # the full 2s when the process already died on SIGTERM.
     for i in 1 2 3 4 5 6 7 8 9 10; do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.2
     done
     # Only SIGKILL if the loop timed out and the pid is still alive.
-    kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -9 "$pid" 2>/dev/null || true
+    fi
   fi
   rm -f "$f"
 }
