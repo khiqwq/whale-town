@@ -3,13 +3,13 @@
 
 use crate::expr::{as_i64_or_zero, as_opt_i64, SeedSnapshot, Snapshot};
 use crate::lint::{LintReport, LintStep};
-use crate::types::{append_jsonl_line, WoConfig};
+use crate::types::{atomic_write_str, WoConfig};
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use wt_protocol::{
     estimate_eat_recovery, lookup_building_cost, BlockCoord, CredentialStore, QualityTier,
     MAX_HUNGER, MIN_SAFE_HUNGER_AFTER_MOVES, MOVE_HUNGER_COST,
@@ -547,7 +547,22 @@ pub fn record_grid_sale(
         "payment_event": ev_id_val,
         "at": crate::types::now_epoch_f64() as i64,
     });
-    append_jsonl_line(sales_file, &rec);
+    // Durability-first: this ledger is the anti-replay guard for real coin payments, so it must be
+    // on disk before the next step runs. A detached channel/try_send writer could drop the record
+    // (dropped guard => replayable payment), and a plain `O_APPEND` write can leave a torn line if
+    // the process dies mid-write; readers would then skip that payment as "unused". Use the
+    // tmp+rename atomic writer and serialize in-process writers instead.
+    static SALES_LEDGER_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SALES_LEDGER_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = fs::read_to_string(sales_file).unwrap_or_default();
+    let line = serde_json::to_string(&rec).unwrap_or_default();
+    let mut next = existing;
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&line);
+    next.push('\n');
+    let _ = atomic_write_str(sales_file, &next);
 }
 
 // ============================================================================
