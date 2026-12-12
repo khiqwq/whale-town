@@ -639,7 +639,14 @@ impl Accounts {
                 }
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(30)) => {},
-                    _ = shutdown.changed() => return,
+                    _ = shutdown.changed() => {
+                        // Put the held job back and persist before exiting so the `held` marker
+                        // (already written by save_locked above) is not lost on restart.
+                        let mut g = self.inner.lock();
+                        g.jobs.push_back(item_id);
+                        self.save_locked(&g);
+                        return;
+                    },
                 }
                 self.inner.lock().jobs.push_back(item_id);
                 continue;
