@@ -105,6 +105,7 @@ worktree_guard() {
 case "$ROOT" in */.runtime/worktrees/*) worktree_guard "script dir $HERE" ;; esac
 case "${WHALE_ROOT:-}" in */.runtime/worktrees/*) worktree_guard "WHALE_ROOT=$WHALE_ROOT" ;; esac
 ROOT="${WHALE_ROOT:-$ROOT}"
+[[ -d "$ROOT" ]] || { echo "[start-all] WHALE_ROOT not found: $ROOT" >&2; exit 1; }
 RUNTIME="$ROOT/.runtime"
 export WHALE_ROOT="$ROOT"
 cd "$ROOT"
