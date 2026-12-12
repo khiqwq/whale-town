@@ -286,17 +286,31 @@ impl MingyueApp {
             }
         }
 
-        // Write `mingyue.json` to a temp check or directly validate merged configuration
-        if let Ok(txt) = serde_json::to_string_pretty(&merged_disk) {
+        // Validate the merged config BEFORE touching disk: an invalid patch must leave
+        // both `mingyue.json` and the in-memory config untouched (no half-updated state).
+        let (validated, cfg_txt) = match serde_json::to_string_pretty(&merged_disk) {
+            Ok(txt) => {
+                let tmp_cfg = std::env::temp_dir()
+                    .join(format!(".mingyue_validate_{}.json", std::process::id()));
+                let probe = match atomic_write_str(&tmp_cfg, &txt) {
+                    Ok(()) => load_config(&tmp_cfg, &sec_path),
+                    Err(e) => Err(format!("写入配置文件失败：{e}")),
+                };
+                let _ = fs::remove_file(&tmp_cfg);
+                match probe {
+                    Ok(v) => (v, Some(txt)),
+                    Err(e) => return json!({"ok": false, "error": format!("配置校验未通过：{e}")}),
+                }
+            }
+            Err(e) => return json!({"ok": false, "error": format!("写入配置文件失败：{e}")}),
+        };
+
+        // Commit: single disk write, then one in-memory swap + LLM reload.
+        if let Some(txt) = cfg_txt {
             if let Err(e) = atomic_write_str(&cfg_path, &txt) {
                 return json!({"ok": false, "error": format!("写入配置文件失败：{e}")});
             }
         }
-
-        let validated = match load_config(&cfg_path, &sec_path) {
-            Ok(v) => v,
-            Err(e) => return json!({"ok": false, "error": format!("配置校验未通过：{e}")}),
-        };
 
         // Hot-apply in memory!
         if let Some(new_url) = validated
@@ -309,8 +323,14 @@ impl MingyueApp {
         *self.ctx.cfg.write() = validated.clone();
 
         if let Some(org) = validated.get("org").and_then(Value::as_object) {
-            let name = org.get("name").and_then(Value::as_str).unwrap_or("星港商会");
-            let prefix = org.get("slug_prefix").and_then(Value::as_str).unwrap_or("wt");
+            let name = org
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("星港商会");
+            let prefix = org
+                .get("slug_prefix")
+                .and_then(Value::as_str)
+                .unwrap_or("wt");
             let start = org.get("slug_start").and_then(Value::as_u64).unwrap_or(1) as usize;
             self.ctx.accounts.update_org(name, prefix, start);
         }
@@ -328,7 +348,11 @@ impl MingyueApp {
             "control",
             format!(
                 "⚙️ 系统配置已热更新落盘{}",
-                if updated_secret { "（含 API 密钥更新）" } else { "" }
+                if updated_secret {
+                    "（含 API 密钥更新）"
+                } else {
+                    ""
+                }
             ),
             None,
             Some("user"),
@@ -371,7 +395,12 @@ impl MingyueApp {
 
         let t0 = Instant::now();
         let url = format!("{base}/api/spectator/overview");
-        match http.get(&url).header("Accept", "application/json").send().await {
+        match http
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let latency_ms = t0.elapsed().as_millis() as u64;
                 let status = resp.status().as_u16();
@@ -428,7 +457,10 @@ impl MingyueApp {
         }
     }
 
-    fn resolve_llm_probe_credentials(&self, payload: &Map<String, Value>) -> (String, String, String) {
+    fn resolve_llm_probe_credentials(
+        &self,
+        payload: &Map<String, Value>,
+    ) -> (String, String, String) {
         let cfg_llm = self
             .ctx
             .cfg
@@ -474,7 +506,8 @@ impl MingyueApp {
     /// Live connectivity test for an OpenAI-compatible LLM endpoint (`POST /chat/completions`).
     pub async fn llm_test(&self, payload: &Map<String, Value>) -> Value {
         let (base_url, model, api_key) = self.resolve_llm_probe_credentials(payload);
-        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost") {
+        if api_key.is_empty() && !base_url.contains("127.0.0.1") && !base_url.contains("localhost")
+        {
             return json!({"ok": false, "error": "请先填写 API Key（本地 Ollama 除外）"});
         }
         let eff_key = if api_key.is_empty() {
@@ -588,12 +621,12 @@ impl MingyueApp {
             .filter(|s| !s.is_empty())
             .unwrap_or("park");
 
-        let raw_items: Vec<Value> = if let Some(arr) = payload.get("items").and_then(Value::as_array)
-        {
-            arr.clone()
-        } else {
-            vec![Value::Object(payload.clone())]
-        };
+        let raw_items: Vec<Value> =
+            if let Some(arr) = payload.get("items").and_then(Value::as_array) {
+                arr.clone()
+            } else {
+                vec![Value::Object(payload.clone())]
+            };
 
         let cred_dir = self.ctx.accounts.cred_dir();
         let _ = fs::create_dir_all(cred_dir);
@@ -843,7 +876,8 @@ impl MingyueApp {
                         .into_iter()
                         .filter(|(gid, gw)| {
                             !gid.starts_with("starter:")
-                                && gw.get("owner_slug").and_then(Value::as_str) == Some(r.slug.as_str())
+                                && gw.get("owner_slug").and_then(Value::as_str)
+                                    == Some(r.slug.as_str())
                                 && !matches!(
                                     gw.get("tax_status")
                                         .and_then(Value::as_str)
@@ -879,7 +913,9 @@ impl MingyueApp {
             }
         };
 
-        self.ctx.engine.submit(&spec, &r.lane, "user", true, Some(0))
+        self.ctx
+            .engine
+            .submit(&spec, &r.lane, "user", true, Some(0))
     }
 
     /// Export either a sanitized community tactic `"template"` (0 secrets/tokens) or a `"full"` cross-device migration bundle.
@@ -935,8 +971,8 @@ impl MingyueApp {
             memories.insert(lid.clone(), self.ctx.memory.get(&lid));
         }
         let secrets_doc = read_json_file(&self.secrets_file_path()).unwrap_or_else(|| json!({}));
-        let assign_doc =
-            read_json_file(&self.ctx.state_dir.join("assignments.json")).unwrap_or_else(|| json!({}));
+        let assign_doc = read_json_file(&self.ctx.state_dir.join("assignments.json"))
+            .unwrap_or_else(|| json!({}));
         let agents_doc =
             read_json_file(&self.ctx.state_dir.join("agents.json")).unwrap_or_else(|| json!({}));
 
@@ -999,7 +1035,8 @@ impl MingyueApp {
                     if let Some(slug) = c.get("slug").and_then(Value::as_str) {
                         if CredentialStore::validate_slug(slug).is_ok() {
                             if let Ok(txt) = serde_json::to_string_pretty(c) {
-                                let _ = atomic_write_str(&cred_dir.join(format!("{slug}.json")), &txt);
+                                let _ =
+                                    atomic_write_str(&cred_dir.join(format!("{slug}.json")), &txt);
                             }
                         }
                     }
@@ -1012,7 +1049,8 @@ impl MingyueApp {
                     self.ctx.world.sweep_soon(&s, true);
                 }
             }
-            if let Ok(validated) = load_config(&self.config_file_path(), &self.secrets_file_path()) {
+            if let Ok(validated) = load_config(&self.config_file_path(), &self.secrets_file_path())
+            {
                 if let Some(new_url) = validated
                     .get("town")
                     .and_then(|t| t.get("base_url"))
@@ -1066,7 +1104,13 @@ mod tests {
         let base = std::env::temp_dir().join(format!("moon_settings_sort_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
-        let names = ["zeta.json", "alpha.json", "mike.json", "bravo.json", "yankee.json"];
+        let names = [
+            "zeta.json",
+            "alpha.json",
+            "mike.json",
+            "bravo.json",
+            "yankee.json",
+        ];
         for n in names {
             std::fs::write(base.join(n), "{}").unwrap();
         }

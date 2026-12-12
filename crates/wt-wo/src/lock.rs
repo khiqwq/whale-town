@@ -351,11 +351,13 @@ pub fn reap_stale_locks(locks_dir: &Path, reap_foreign_local_wt_wo: bool) -> usi
         };
         let expired = holder.since > 0.0 && (now - holder.since) > ttl;
         let same_host = holder.host.is_empty() || holder.host.eq_ignore_ascii_case(my_host);
-        let dead_or_foreign = same_host
+        // Live same-host holders of another pid are kept unless they are foreign `wt-wo` workers
+        // being reaped on boot; probing liveness for them only costs time on the startup path.
+        let may_reap = same_host
             && holder.pid != my_pid
-            && ((reap_foreign_local_wt_wo && holder.by.starts_with("wt-wo"))
-                || holder.pid == 0
-                || !is_lock_holder_alive(&holder));
+            && (reap_foreign_local_wt_wo && holder.by.starts_with("wt-wo"));
+        let dead_or_foreign =
+            may_reap && (holder.pid == 0 || !is_lock_holder_alive(&holder));
 
         if expired || dead_or_foreign {
             remove_file_with_retry(&path);

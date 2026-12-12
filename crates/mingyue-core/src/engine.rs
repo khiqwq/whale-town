@@ -29,6 +29,9 @@ use wt_wo::{
     Verdict, WoExecutor, WoRunResult,
 };
 
+/// 单张工单 `do` 的硬上限（入队背压）：超过直接拒单，避免超长 steps 拖死校验/执行。
+pub const MAX_SUBMIT_STEPS: usize = 32;
+
 pub const RAW_STAPLES: &[&str] = &[
     "POTATO",
     "CORN",
@@ -1303,6 +1306,15 @@ impl Engine {
             global_registry(),
         );
         errors.extend(lint_rep.errors);
+
+        // 入口有界：`wt-wo` lint 不限制 `do` 步数，超长 steps 会拖慢 submit 的逐条校验。
+        // 显式给硬上限（满则拒单，返回背压错误），而不是静默截断。
+        if steps.len() > MAX_SUBMIT_STEPS {
+            errors.push(format!(
+                "do 共 {} 步，超过单张工单上限 {MAX_SUBMIT_STEPS} 步：请拆成多张工单",
+                steps.len()
+            ));
+        }
 
         if let Some(ref r) = res_opt {
             let veh = r
