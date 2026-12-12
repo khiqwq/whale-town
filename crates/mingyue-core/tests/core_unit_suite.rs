@@ -12,7 +12,7 @@ use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -105,6 +105,84 @@ impl AgentTool for TimedReadOnlyTool {
             json!({"idx": idx, "delay_ms": d})
         })
     }
+}
+
+#[test]
+fn test_tool_registry_concurrent_register_and_read_is_thread_safe() {
+    // Concurrent `register_tool` (replacing an existing tool) + `get` / `all_tools` from many
+    // OS threads: must not deadlock, must never observe an `order` id missing from `tools`
+    // (`all_tools` length stays fixed), and `get` must always return the replaced tool.
+    const NAMES: [&str; 6] = ["c0", "c1", "c2", "c3", "c4", "c5"];
+
+    let reg = Arc::new(ToolRegistry::new_with_builtins());
+    let builtin_len = reg.len();
+    for (i, n) in NAMES.iter().enumerate() {
+        reg.register_tool(Arc::new(TimedReadOnlyTool {
+            name: n,
+            delay_ms: 0,
+            idx: i,
+        }));
+    }
+    let expected_len = builtin_len + NAMES.len();
+    assert_eq!(reg.len(), expected_len);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let errors = Arc::new(AtomicU64::new(0));
+    let writers: Vec<_> = (0..4)
+        .map(|w| {
+            let reg = reg.clone();
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut round = 0usize;
+                while !stop.load(Ordering::Relaxed) {
+                    let i = (round + w) % NAMES.len();
+                    reg.register_tool(Arc::new(TimedReadOnlyTool {
+                        name: NAMES[i],
+                        delay_ms: 0,
+                        idx: i,
+                    }));
+                    round += 1;
+                }
+            })
+        })
+        .collect();
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let reg = reg.clone();
+            let stop = stop.clone();
+            let errors = errors.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if reg.all_tools().len() != expected_len {
+                        errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    for n in NAMES.iter() {
+                        match reg.get(n) {
+                            Some(t) if t.name() == *n && t.is_read_only() => {}
+                            _ => {
+                                errors.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+            })
+        })
+        .collect();
+
+    std::thread::sleep(Duration::from_millis(200));
+    stop.store(true, Ordering::Relaxed);
+    for h in writers.into_iter().chain(readers) {
+        h.join()
+            .expect("registry worker panicked (poisoned/lock issue)");
+    }
+
+    assert_eq!(
+        errors.load(Ordering::Relaxed),
+        0,
+        "observed inconsistent registry state"
+    );
+    assert_eq!(reg.all_tools().len(), expected_len);
+    assert_eq!(reg.len(), expected_len);
 }
 
 #[tokio::test]
