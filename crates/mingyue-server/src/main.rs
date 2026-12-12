@@ -231,10 +231,25 @@ fn to_launch_opts(a: ServeArgs) -> Result<ServeLaunchOptions, String> {
     })
 }
 
+/// Install the global tracing subscriber: `RUST_LOG` env-filter, JSON when `MINGYUE_LOG_JSON=1`.
+fn init_tracing() {
+    use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let json = std::env::var("MINGYUE_LOG_JSON").map(|v| v == "1").unwrap_or(false);
+    let registry = tracing_subscriber::registry().with(filter);
+    if json {
+        registry.with(fmt::layer().json()).init();
+    } else {
+        registry.with(fmt::layer()).init();
+    }
+}
+
 #[tokio::main]
 async fn main() {
+    init_tracing();
     let cli = Cli::parse();
     if let Err(e) = validate_serve_args(cli.serve_flags_ref()) {
+        tracing::error!(error = %e, "invalid serve arguments");
         eprintln!("error: {e}");
         std::process::exit(2);
     }
@@ -293,6 +308,7 @@ async fn main() {
     };
 
     if code != 0 {
+        tracing::error!(code, "command failed");
         std::process::exit(code);
     }
 }

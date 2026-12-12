@@ -124,7 +124,12 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         advertised_mcp_url: format!("http://{host}:{port}/mcp"),
     };
 
-    let app = MingyueApp::start(app_opts).await?;
+    let app = MingyueApp::start(app_opts)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "MingyueApp::start failed");
+            e
+        })?;
 
     let disk_dash = opts.repo_root.join("mingyue").join("dashboard");
     let alt_dash = data_root.join("mingyue").join("dashboard");
@@ -145,7 +150,17 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         gzip_enabled,
     };
 
-    let server = MingyueServer::start(app, srv_cfg).await?;
+    let server = MingyueServer::start(app, srv_cfg).await.map_err(|e| {
+        tracing::error!(error = %e, "MingyueServer::start failed");
+        e
+    })?;
+    tracing::info!(
+        url = %server.url(),
+        mcp_url = %server.mcp_url(),
+        mode = %server.app().ctx.engine.mode(),
+        demo = opts.demo,
+        "mingyue server ready"
+    );
 
     if !opts.quiet {
         println!("溟月中枢看板已就绪: {}", server.url());
@@ -168,6 +183,8 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
     if !opts.quiet {
         println!("\n正在平滑关闭溟月中枢...");
     }
+    tracing::info!("shutting down mingyue server");
     server.shutdown().await;
+    tracing::info!("mingyue server stopped");
     Ok(())
 }
