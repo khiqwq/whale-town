@@ -17,6 +17,13 @@ const THREAD_FAIL_TTL_SEC: f64 = 30.0;
 /// 慢盘/上游卡住时整条会拖到 40s+ 并一直占着调用方，这里加一层总超时兜底。
 const THREAD_QUERY_BUDGET_SEC: u64 = 25;
 
+/// 缓存条目是否仍然新鲜：`fetched_at` 必须落在 `(now - max_age, now]` 内。
+/// 显式要求 `now >= fetched_at`，避免系统时钟回拨后 `now - fetched_at` 变成负数、
+/// 恒小于 `max_age` 导致缓存永不过期（回拨瞬间写入的条目尤其容易命中）。
+fn cache_is_fresh(now: f64, fetched_at: f64, max_age: f64) -> bool {
+    now >= fetched_at && now - fetched_at < max_age
+}
+
 pub struct Inbox {
     client: WhaleClient,
     cred_store: Arc<CredentialStore>,
@@ -49,7 +56,7 @@ impl Inbox {
         if !fresh {
             if let Some(ref hit) = cached_hit {
                 let fetched_at = hit.get("fetched_at").and_then(Value::as_f64).unwrap_or(0.0);
-                if now - fetched_at < max_age {
+                if cache_is_fresh(now, fetched_at, max_age) {
                     let mut c = hit.clone();
                     c.insert("cached".to_string(), json!(true));
                     return Self::slice_out(c, lim);
@@ -204,7 +211,7 @@ impl Inbox {
         }
         if let Some(hit) = self.threads.lock().get(&key).cloned() {
             let fetched_at = hit.get("fetched_at").and_then(Value::as_f64).unwrap_or(0.0);
-            if now - fetched_at < max_age {
+            if cache_is_fresh(now, fetched_at, max_age) {
                 let mut c = hit.clone();
                 c.insert("cached".into(), json!(true));
                 return Value::Object(c);
@@ -349,5 +356,23 @@ impl Inbox {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_is_fresh;
+
+    #[test]
+    fn cache_fresh_within_window() {
+        assert!(cache_is_fresh(1000.0, 990.0, 30.0));
+        assert!(cache_is_fresh(1000.0, 1000.0, 30.0));
+        assert!(!cache_is_fresh(1000.0, 900.0, 30.0));
+    }
+
+    #[test]
+    fn cache_stale_when_clock_rewound() {
+        // 时钟回拨：fetched_at 落在未来，`now - fetched_at` 为负，旧逻辑会永远判定新鲜。
+        assert!(!cache_is_fresh(1000.0, 1060.0, 30.0));
     }
 }
