@@ -60,9 +60,10 @@ done
 reap_orphan_dsh() {
   local pid ppid cwd
   for pid in $(pgrep -f 'dsh --profile whale' 2>/dev/null || true); do
-    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
+    # Filter on cwd before touching stat: most dsh processes are unrelated.
     cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
     [[ -n "$cwd" && "$cwd" == "$ROOT"* ]] || continue
+    ppid=$(awk '{print $4}' "/proc/$pid/stat" 2>/dev/null || true)
     # Never kill a child of a still-live loop (handled by kill_pidfile).
     if [[ -n "$ppid" && "$ppid" != "1" ]] && kill -0 "$ppid" 2>/dev/null; then continue; fi
     kill_tree "$pid"

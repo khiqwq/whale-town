@@ -18,6 +18,15 @@ PAUSED_FILE="$RUNTIME/RPM_PAUSED"
 
 case "$CMD" in
   pause)
+    # Atomic mutual exclusion: mkdir(2) succeeds for exactly one racer, so two
+    # concurrent pauses cannot interleave rm(RPM_RESUME) with the sentinel
+    # write.  Readers only os.path.exists() the sentinel, so a directory works.
+    PAUSE_LOCK="$PAUSED_FILE.lock"
+    if ! mkdir "$PAUSE_LOCK" 2>/dev/null; then
+      echo "[rpm-ctl] pause already in progress ($PAUSE_LOCK); not racing" >&2
+      exit 1
+    fi
+    trap 'rmdir "$PAUSE_LOCK" 2>/dev/null || true' EXIT
     rm -f "$RUNTIME/RPM_RESUME"
     printf 'paused_at=%s reason=%s\n' "$(date -Is)" "${2:-manual}" >"$PAUSED_FILE"
     echo "[rpm-ctl] paused ($PAUSED_FILE)"
