@@ -1816,6 +1816,8 @@ impl HubContext {
                     "answers": answers,
                     "solved_by": solvers,
                     "question": q_short,
+                    "src": exam_src.clone(),
+                    "submit_crops": exam_crops.clone(),
                     "verdict": step_out.get("verdict"),
                     "detail": step_out.get("detail"),
                     "response": step_out.get("response"),
