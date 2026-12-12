@@ -516,6 +516,10 @@ mod tests {
 
         let self_ref = "骑士永远说真话，无赖永远说假话。岛民A说：“如果我是骑士，那么今天下雨。”请问今天下雨吗？";
         assert_eq!(solve_truth(self_ref).as_deref(), Some("是"));
+
+        // Ask-side whitespace/punctuation must not break the consequent match.
+        let self_ref_ws = "骑士永远说真话，无赖永远说假话。岛民A说：“如果我是骑士，那么今天下雨。”请问今天 下雨？";
+        assert_eq!(solve_truth(self_ref_ws).as_deref(), Some("是"));
     }
 
     #[test]

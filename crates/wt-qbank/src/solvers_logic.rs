@@ -497,13 +497,23 @@ fn solve_self_referential_conditional(body: &str) -> Option<String> {
     if ask.is_empty() {
         return None;
     }
-    // Check if consequent directly affirms or negates `ask`
-    if consequent == ask {
+    // Check if consequent directly affirms or negates `ask`. Normalize both sides
+    // (whitespace + trailing punctuation) so `今天下雨。` / `今天 下雨` still match `今天下雨`.
+    let norm = |s: &str| -> String {
+        s.trim()
+            .trim_end_matches(['。', '！', '.', '？', '?', '，', ','])
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    let consequent_norm = norm(consequent);
+    let ask_norm = norm(ask);
+    if consequent_norm == ask_norm {
         return Some("是".to_string());
     }
     if consequent.contains("不") || consequent.contains("没") {
-        let stripped = consequent.replace("不", "").replace("没", "");
-        if stripped == ask.replace("不", "").replace("没", "") {
+        let stripped = consequent_norm.replace(['不', '没'], "");
+        if stripped == ask_norm.replace(['不', '没'], "") {
             return Some("否".to_string());
         }
     }
