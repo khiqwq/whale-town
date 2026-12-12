@@ -26,6 +26,39 @@ pub const NEWS_KINDS: &[&str] = &[
     "intent",
 ];
 
+// Compile-time guard: `NEWS_KINDS` must be non-empty and duplicate-free so that
+// downstream kind lookups never alias two different events.
+const _: () = {
+    assert!(!NEWS_KINDS.is_empty(), "NEWS_KINDS must not be empty");
+    let mut i = 0;
+    while i < NEWS_KINDS.len() {
+        let mut j = i + 1;
+        while j < NEWS_KINDS.len() {
+            assert!(
+                !const_eq_str(NEWS_KINDS[i], NEWS_KINDS[j]),
+                "NEWS_KINDS contains a duplicate entry"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
+
+const fn const_eq_str(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < a.len() {
+        if a[k] != b[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
 pub fn is_news_event_for_lane(ev: &Value, lane: &str) -> bool {
     let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
     if !NEWS_KINDS.contains(&kind) {

@@ -47,15 +47,20 @@ pub fn configure_no_window_tokio(cmd: &mut tokio::process::Command) {
 pub fn ensure_windows_env() {
     #[cfg(target_os = "windows")]
     {
-        if std::env::var_os("SYSTEMROOT").is_none() {
-            let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
-            std::env::set_var("SYSTEMROOT", windir);
-        }
-        if std::env::var_os("USERPROFILE").is_none() {
-            if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
-                std::env::set_var("USERPROFILE", format!("{drive}{path}"));
+        // Run the `set_var` repair exactly once per process: concurrent `home_dir()` calls
+        // from multiple threads must not race on `std::env`.
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            if std::env::var_os("SYSTEMROOT").is_none() {
+                let windir = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".to_string());
+                std::env::set_var("SYSTEMROOT", windir);
             }
-        }
+            if std::env::var_os("USERPROFILE").is_none() {
+                if let (Ok(drive), Ok(path)) = (std::env::var("HOMEDRIVE"), std::env::var("HOMEPATH")) {
+                    std::env::set_var("USERPROFILE", format!("{drive}{path}"));
+                }
+            }
+        });
     }
 }
 

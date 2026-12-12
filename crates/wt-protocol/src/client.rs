@@ -994,6 +994,29 @@ impl WhaleClient {
 
         for attempt in 0..max_attempts {
             let tries = attempt + 1;
+            // Re-check before every retry: a sibling worker (or this loop's own failure) may have
+            // tripped the breaker, so don't keep burning HTTP round-trips while it is Open.
+            if attempt > 0 {
+                if let Err(rem) = self.breaker.check_allow() {
+                    let wait_sec = (rem.as_secs_f64() * 10.0).round() / 10.0;
+                    let parsed = ParsedApiError {
+                        status: 503,
+                        code: "CIRCUIT_OPEN".to_string(),
+                        message: format!(
+                            "上游连续故障熔断保护中（约 {wait_sec:.1}s 后探测恢复），已停止重试"
+                        ),
+                        retry_after_sec: Some(wait_sec),
+                        class: ErrorClass::Transient,
+                    };
+                    return RawHttpOutcome {
+                        ok: false,
+                        status: 503,
+                        tries: attempt,
+                        body: json!({"error": {"code": "CIRCUIT_OPEN", "message": parsed.message, "retry_after_sec": wait_sec}}),
+                        error: Some(parsed),
+                    };
+                }
+            }
             let mut req = self
                 .http
                 .request(method.clone(), &url)
@@ -1465,6 +1488,67 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(!err.message.contains(secret));
         assert!(err.message.contains("<REDACTED_TOKEN>"));
+    }
+
+    #[tokio::test]
+    async fn test_open_circuit_short_circuits_retries_mid_loop() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = hits_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let Ok(n) = sock.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let body = r#"{"error":{"code":"SERVER_BUSY","message":"busy","retry_after_sec":0.01}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // Threshold 1: the first 503 opens the breaker, so the retry loop must stop immediately.
+        let cfg = ClientConfig::default()
+            .with_base_url(format!("http://{addr}"))
+            .with_backoff_scale(0.001)
+            .with_max_attempts(4)
+            .with_circuit_breaker(1, Duration::from_secs(30));
+        let client = WhaleClient::new(cfg).unwrap();
+
+        let err = client
+            .post_json("/gather", "wt_secret_tok_123456", &json!({}), Some("wo-cb/1"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.class, ErrorClass::Transient);
+        assert_eq!(
+            err.tries, 1,
+            "an Open circuit must short-circuit the retry loop"
+        );
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "no extra HTTP round-trip once the circuit is Open"
+        );
+        assert!(matches!(
+            client.circuit_state(),
+            CircuitState::Open { .. }
+        ));
     }
 
     #[test]
