@@ -378,6 +378,58 @@ mod tests {
     }
 
     #[test]
+    fn fatal_business_error_returns_immediately() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hits2 = hits.clone();
+            tokio::spawn(async move {
+                loop {
+                    let (mut sock, _) = match listener.accept().await {
+                        Ok(v) => v,
+                        Err(_) => return,
+                    };
+                    hits2.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 8192];
+                    let _ = sock.read(&mut buf).await;
+                    let body = r#"{"error":{"code":"INVALID_TOKEN","message":"bad key"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+            let cfg = json!({
+                "base_url": format!("http://{addr}"),
+                "model": "m",
+                "api_key": "k",
+                "reasoning_effort": "none",
+            });
+            let client = LlmClient::from_config(&cfg);
+            let err = client
+                .chat(&[json!({"role": "user", "content": "hi"})], &[], None, None, None)
+                .await
+                .expect_err("401 must be an error");
+            assert!(err.0.contains("401"), "err must carry status: {}", err.0);
+            assert!(
+                err.0.contains("bad key"),
+                "401 message must be passed through, not swallowed by retry: {}",
+                err.0
+            );
+            assert_eq!(hits.load(Ordering::SeqCst), 1, "401 must not be retried");
+        });
+    }
+
+    #[test]
     fn empty_content_detection_keeps_tool_calls_usable() {
         let mut msg = Map::new();
         msg.insert("content".into(), json!("  "));
