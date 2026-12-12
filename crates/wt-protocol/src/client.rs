@@ -504,13 +504,22 @@ pub enum OpClass {
 impl OpClass {
     /// Infer the tier from the HTTP method and request path.
     pub fn classify(method: &Method, path: &str) -> Self {
-        let p = path.to_ascii_lowercase();
-        if p.contains("_start")
-            || p.contains("exam")
-            || p.contains("onboard")
-            || p.contains("register")
-            || p.contains("migrate")
-        {
+        // Match whole path segments (not raw substrings) so that e.g. `/restart` or
+        // `/foobar_start` are not misclassified as long-running operations.
+        let is_long = path
+            .split('?')
+            .next()
+            .unwrap_or("")
+            .split('/')
+            .filter(|seg| !seg.is_empty())
+            .any(|seg| {
+                let seg = seg.to_ascii_lowercase();
+                matches!(
+                    seg.as_str(),
+                    "start" | "exam" | "onboard" | "register" | "migrate"
+                )
+            });
+        if is_long {
             OpClass::Long
         } else if *method == Method::GET || *method == Method::HEAD {
             OpClass::Read
@@ -1487,13 +1496,38 @@ mod tests {
         assert_eq!(OpClass::classify(&Method::GET, "/status"), OpClass::Read);
         assert_eq!(OpClass::classify(&Method::POST, "/gather"), OpClass::Write);
         assert_eq!(
-            OpClass::classify(&Method::POST, "/skills/exam_start"),
+            OpClass::classify(&Method::POST, "/skills/learn/start"),
             OpClass::Long
         );
-        assert_eq!(
-            OpClass::classify(&Method::POST, "/merchant/exam_verify"),
-            OpClass::Long
-        );
+        // Real verb paths (`crates/wt-protocol/src/verbs.rs`) stay Long.
+        for path in [
+            "/auth/reconnect/start",
+            "/expedition/start",
+            "/gather/batch/start",
+            "/gather/start",
+            "/merchant/exam/start",
+            "/merchant/exam/verify",
+            "/skills/learn/start",
+        ] {
+            assert_eq!(OpClass::classify(&Method::POST, path), OpClass::Long, "{path}");
+        }
+        // Substring-only matches must NOT be classified as Long.
+        // (`/gather/batch/submit` and `/skills/learn/submit` were already `Write` before.)
+        for path in [
+            "/restart",
+            "/foobar_start",
+            "/examine",
+            "/gather/batch/submit",
+            "/skills/learn/submit",
+            "/gather",
+            "/status",
+        ] {
+            assert_eq!(
+                OpClass::classify(&Method::POST, path),
+                OpClass::Write,
+                "{path}"
+            );
+        }
         let tiers = TimeoutTiers {
             connect: Duration::from_secs(5),
             read: Duration::from_secs(10),
