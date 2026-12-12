@@ -152,6 +152,35 @@ pub async fn launch_and_run_server(opts: ServeLaunchOptions) -> Result<(), Strin
         None
     };
 
+    // Exam snapshots (`state/exams/<wo>.q.json`) carry a `sha256` of their own body and a
+    // `.q.prev.json` fallback; verify + roll back before anything reads them.  Best-effort:
+    // a broken state dir must not block the dashboard from starting.
+    let exams_dir = data_root.join("state").join("exams");
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if let Ok(stats) = tokio::task::spawn_blocking(move || {
+        wt_wo::recover_at_startup(&exams_dir, now_epoch)
+    })
+    .await
+    {
+        if stats.dir_unreadable
+            || stats.unreadable > 0
+            || stats.rolled_back > 0
+            || stats.quarantined > 0
+        {
+            eprintln!(
+                "警告: 题库快照校验: 扫描 {}，回滚 {}，隔离 {}，不可读 {}，目录不可读 {}",
+                stats.scanned,
+                stats.rolled_back,
+                stats.quarantined,
+                stats.unreadable,
+                stats.dir_unreadable
+            );
+        }
+    }
+
     let app_opts = build_app_options(&opts, &data_root, &host, port);
 
     let app = MingyueApp::start(app_opts).await?;
