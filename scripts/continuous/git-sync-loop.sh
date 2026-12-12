@@ -180,16 +180,24 @@ merge_edit_branches() {
   # and the loop then committed + pushed *without* the branch (57 merge
   # attempts, 50 of them failed this way).  Stage+commit main's own edits
   # first (the caller does that) -- here, simply skip until it is clean.
+  # Counters so a cycle that silently drops branches is visible: skipped (dirty
+  # main), already-merged, merged, and failed (with the branch named).
+  local n_done=0 n_merged=0 n_failed=0
   if ! git diff --quiet || ! git diff --cached --quiet; then
     echo "main worktree dirty; skipping wha1/* merges this cycle"
+    echo "merge-summary: skipped_dirty=1 merged=0 failed=0"
     return 0
   fi
   while IFS= read -r br; do
     [[ -n "$br" ]] || continue
-    git merge-base --is-ancestor "$br" HEAD 2>/dev/null && continue
+    if git merge-base --is-ancestor "$br" HEAD 2>/dev/null; then
+      n_done=$((n_done + 1))
+      continue
+    fi
     echo "merge $br"
     if git -c user.email=whale-bot@local -c user.name=WhaleBot \
       merge --no-edit --no-ff "$br"; then
+      n_merged=$((n_merged + 1))
       continue
     fi
     # Auto-resolve the scripts/continuous/ tooling conflicts by keeping BOTH
@@ -214,12 +222,15 @@ merge_edit_branches() {
       if git -c user.email=whale-bot@local -c user.name=WhaleBot \
         commit --no-edit >/dev/null 2>&1; then
         echo "resolved scripts/continuous conflicts for $br (union: both sides kept)"
+        n_merged=$((n_merged + 1))
         continue
       fi
     fi
     echo "conflict merging $br; aborting"
+    n_failed=$((n_failed + 1))
     git merge --abort 2>/dev/null || true
   done < <(git for-each-ref --format='%(refname:short)' refs/heads/wha1 2>/dev/null || true)
+  echo "merge-summary: skipped_dirty=0 merged=$n_merged failed=$n_failed already=$n_done"
 }
 
 # A merge result must be safe before it is pushed to main: no secret/runtime
