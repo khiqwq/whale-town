@@ -4,7 +4,7 @@
 use crate::context::{extract_list, HubContext};
 use crate::exams::normalize_exam_kind;
 use crate::inbox::UNTRUSTED_WARNING;
-use crate::roster::Resident;
+use crate::roster::{Resident, Roster};
 use crate::util::{fmt_hhmm, fmt_mmdd_hhmm, fmt_ymdhm_now, now_sec};
 use crate::world_cache::WorldCache;
 use parking_lot::RwLock;
@@ -666,7 +666,10 @@ pub fn render_context(ctx: &HubContext, lane: &str, reason: &str) -> String {
 
     let (peers, intents, unknown, other_lanes_res, low_hunger) = {
         let rg = ctx.roster.read();
-        let park_id = ctx.roster.park_lane();
+        // Compute the park lane from the guard we already hold: `park_lane()` takes the
+        // same `RwLock` again, and a concurrent writer can then deadlock against the
+        // read-recursive re-acquire instead of just queueing.
+        let park_id = Roster::find_park_lane(&rg.lane_order, &rg.lanes);
         let peers = rg
             .lane_order
             .iter()
