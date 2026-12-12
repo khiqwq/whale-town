@@ -224,7 +224,10 @@ mod tests {
     fn parse_mcp_cli(args: &[&str]) -> (Option<String>, Option<String>, McpCliAction) {
         let mut argv = vec!["mingyue", "mcp-cli"];
         argv.extend_from_slice(args);
-        match Cli::try_parse_from(argv).expect("mcp-cli args should parse").command {
+        match Cli::try_parse_from(argv)
+            .expect("mcp-cli args should parse")
+            .command
+        {
             Some(Commands::McpCli { lane, url, action }) => (lane, url, action),
             other => panic!("expected McpCli, got {other:?}"),
         }
@@ -282,7 +285,13 @@ mod tests {
     #[test]
     fn mcp_cli_wait_and_act_and_release() {
         let (lane, url, action) = parse_mcp_cli(&[
-            "--as", "hub", "--url", "http://127.0.0.1:9999/mcp", "wait", "--timeout", "3.5",
+            "--as",
+            "hub",
+            "--url",
+            "http://127.0.0.1:9999/mcp",
+            "wait",
+            "--timeout",
+            "3.5",
         ]);
         assert_eq!(lane.as_deref(), Some("hub"));
         assert_eq!(url.as_deref(), Some("http://127.0.0.1:9999/mcp"));
@@ -292,7 +301,13 @@ mod tests {
         }
 
         let (_, _, action) = parse_mcp_cli(&[
-            "--as", "hub", "act", "send_message", r#"{"to":"boss"}"#, "--wait-sec", "7",
+            "--as",
+            "hub",
+            "act",
+            "send_message",
+            r#"{"to":"boss"}"#,
+            "--wait-sec",
+            "7",
         ]);
         match action {
             McpCliAction::Act {
