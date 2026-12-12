@@ -251,8 +251,14 @@ impl Accounts {
     }
 
     pub fn registered_today(&self) -> usize {
-        let today = fmt_ymd_now();
         let g = self.inner.lock();
+        Self::registered_today_locked(&g)
+    }
+
+    /// Count of accounts finished today. Caller holds `inner`, so the daily-cap check and the
+    /// enqueue that consumes the quota happen in one critical section.
+    fn registered_today_locked(g: &AccountsInner) -> usize {
+        let today = fmt_ymd_now();
         g.items
             .iter()
             .filter(|x| {
@@ -299,7 +305,6 @@ impl Accounts {
         let reason_clip: String = reason.chars().take(400).collect();
 
         let auto = by != "user" && self.policy.get_bool("auto_accounts");
-        let reg_today = self.registered_today();
         let cap_cfg = self.policy.get_i64("accounts_per_day") as usize;
         let gap_min = self.policy.get_i64("account_gap_min");
 
@@ -327,6 +332,7 @@ impl Accounts {
             });
 
             if auto {
+                let reg_today = Self::registered_today_locked(&g);
                 let queued = g
                     .items
                     .iter()
