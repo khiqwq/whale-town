@@ -468,14 +468,32 @@ echo "==== $(date -Is) worker=$WID mode=$MODE cwd=$WORKDIR pid=$$ profile=$PROFI
 # continues immediately instead of sleeping; when the gate was already closed
 # (nothing new for the reviewer either) it exits so the supervisor owns the
 # wait -- no process, no timer, no log churn.
+#
+# The peek is not cheap (~13s on a 48k-job store: it re-derives select() for
+# every worker), so a positive answer is cached for JOB_AVAIL_TTL seconds and
+# reused without another peek.  Only a yes is cached: a no can flip at any
+# moment (another worker releases/settles), so it always re-peeks.
+JOB_AVAIL_TTL="${DSH_JOB_AVAIL_TTL_SEC:-3}"
+JOB_AVAIL_TS=0
+JOB_AVAIL_OK=0
 job_available() {
-  python3 "$CONSUMER" --peek --wid "$WID" 2>/dev/null | python3 -c 'import json,sys
+  local now
+  now=$(date +%s)
+  if (( JOB_AVAIL_OK == 1 )) && (( now - JOB_AVAIL_TS < JOB_AVAIL_TTL )); then
+    return 0
+  fi
+  JOB_AVAIL_OK=0
+  if python3 "$CONSUMER" --peek --wid "$WID" 2>/dev/null | python3 -c 'import json,sys
 try:
     d=json.load(sys.stdin)
 except Exception:
     sys.exit(1)
 n=d.get("worker_claimable", d.get("claimable", 0))
-sys.exit(0 if isinstance(n,(int,float)) and n>0 else 1)' 2>/dev/null
+sys.exit(0 if isinstance(n,(int,float)) and n>0 else 1)' 2>/dev/null; then
+    JOB_AVAIL_OK=1
+    JOB_AVAIL_TS=$(date +%s)
+  fi
+  (( JOB_AVAIL_OK == 1 ))
 }
 
 runs=0
