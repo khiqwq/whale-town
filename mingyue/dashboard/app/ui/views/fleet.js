@@ -320,17 +320,18 @@ function renderResidentDossier(slug, uiState) {
   const hPct = res.hunger != null ? Math.max(0, Math.min(100, Math.round((res.hunger / 500) * 100))) : 0;
   const wPct = res.max_weight ? Math.min(100, Math.round(((res.weight || 0) / res.max_weight) * 100)) : 0;
   const { plazaId } = getGridMeta();
+  const ctl = canOperate();
 
   let html = `
     <div class="row-between" style="margin-bottom:10px">
       <button type="button" class="btn" data-close-dossier="1">← 返回舰队总览</button>
       <div class="row-wrap">
-        ${canOperate() && res.status === 'sleeping' ? `<button type="button" class="btn primary" data-ctl-only="1" data-quick-wo="wake" data-wo-slug="${esc(res.slug)}">☀ 立即唤醒</button>` : ''}
-        ${canOperate() && res.status === 'awake' ? `<button type="button" class="btn" data-ctl-only="1" data-quick-wo="sleep" data-wo-slug="${esc(res.slug)}">🌙 主动休眠</button>` : ''}
-        ${canOperate() ? `<button type="button" class="btn" data-ctl-only="1" data-quick-wo="pay_tax" data-wo-slug="${esc(res.slug)}" title="提交紧急缴税工单">🏛️ 缴清欠税</button>` : ''}
-        <button type="button" class="btn" data-ctl-only="1" data-sweep-slug="${esc(res.slug)}">单号快扫</button>
+        ${ctl && res.status === 'sleeping' ? `<button type="button" class="btn primary" data-ctl-only="1" data-quick-wo="wake" data-wo-slug="${esc(res.slug)}">☀ 立即唤醒</button>` : ''}
+        ${ctl && res.status === 'awake' ? `<button type="button" class="btn" data-ctl-only="1" data-quick-wo="sleep" data-wo-slug="${esc(res.slug)}">🌙 主动休眠</button>` : ''}
+        ${ctl ? `<button type="button" class="btn" data-ctl-only="1" data-quick-wo="pay_tax" data-wo-slug="${esc(res.slug)}" title="提交紧急缴税工单">🏛️ 缴清欠税</button>` : ''}
+        ${ctl ? `<button type="button" class="btn" data-ctl-only="1" data-sweep-slug="${esc(res.slug)}">单号快扫</button>` : ''}
         ${res.block ? `<button type="button" class="btn" data-locate-slug="${esc(res.slug)}">定位 @${esc(res.block)}</button>` : ''}
-        ${res.status === 'starved' ? `<button type="button" class="btn danger" data-ctl-only="1" data-revive-slug="${esc(res.slug)}" data-plaza="${esc(plazaId)}">答题复活</button>` : ''}
+        ${ctl && res.status === 'starved' ? `<button type="button" class="btn danger" data-ctl-only="1" data-revive-slug="${esc(res.slug)}" data-plaza="${esc(plazaId)}">答题复活</button>` : ''}
       </div>
     </div>
 
