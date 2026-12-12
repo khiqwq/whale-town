@@ -38,6 +38,19 @@ case "$CMD" in
     : >"$RUNTIME/RPM_RESUME"
     rm -f "$PAUSED_FILE"
     echo "[rpm-ctl] resumed (RPM_RESUME sentinel); supervisor starts the hammer within 20s"
+    # Unconsumed answers -> no claimable job.  The supervisor's ingest gate then
+    # never opens, so the resume starts an idle loop.  One bounded ingest right
+    # here makes the answers claimable before the hammer resumes (it reads
+    # advisories.jsonl, not responses.jsonl; responses.jsonl is taskboard's
+    # fallback log).  Best-effort: a failure must not undo the resume.
+    consumer="$ROOT/scripts/continuous/rpm-consumer.py"
+    if [[ -f "$consumer" ]]; then
+      if out=$(timeout 30 env WHALE_ROOT="$ROOT" python3 "$consumer" --ingest 2>&1); then
+        echo "[rpm-ctl] ingest ok: $out"
+      else
+        echo "[rpm-ctl] WARNING: ingest failed (workers may idle until the next ingest): $(printf '%s' "$out" | tail -n 1)" >&2
+      fi
+    fi
     ;;
   status)
     python3 - "$RUNTIME" <<'PY'
