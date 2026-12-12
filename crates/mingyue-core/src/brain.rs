@@ -1185,33 +1185,45 @@ impl Brains {
         let summary = match lane {
             "hub" => {
                 if turn == 1 {
-                    let _ = self
-                        .tools
-                        .call(
-                            &self.ctx,
-                            "hub",
-                            "set_lane_focus",
-                            json!({
-                                "lane": "farm",
-                                "focus": "优先收获成熟土豆与小麦，保种≥3粒，余粮送厨长烤制盐烤土豆。"
-                            }),
-                            &actor,
+                    // `set_lane_focus` overwrites (and persists to assignments.json), so the
+                    // demo script must not clobber a focus that business lanes already have.
+                    let demo_focus = [
+                        ("farm", "优先收获成熟土豆与小麦，保种≥3粒，余粮送厨长烤制盐烤土豆。"),
+                        ("shop", "盯紧 3,3 挂单亭求购与本区行商单，保持商业考核有效。"),
+                    ];
+                    let mut set_lanes = Vec::new();
+                    let mut kept_lanes = Vec::new();
+                    for (lane_id, focus) in demo_focus {
+                        let existing = self
+                            .ctx
+                            .roster
+                            .focus_of(lane_id)
+                            .is_some_and(|f| !f.trim().is_empty());
+                        if existing {
+                            kept_lanes.push(lane_id);
+                            continue;
+                        }
+                        let _ = self
+                            .tools
+                            .call(
+                                &self.ctx,
+                                "hub",
+                                "set_lane_focus",
+                                json!({ "lane": lane_id, "focus": focus }),
+                                &actor,
+                            )
+                            .await;
+                        set_lanes.push(lane_id);
+                    }
+                    if kept_lanes.is_empty() {
+                        "演示中枢首轮巡盘完成：已为农长与掌柜下发本阶段经营重点。".to_string()
+                    } else {
+                        format!(
+                            "演示中枢首轮巡盘完成：已下发重点 {}；{} 已有业务线重点，保留未覆盖。",
+                            if set_lanes.is_empty() { "（无）".to_string() } else { set_lanes.join("、") },
+                            kept_lanes.join("、")
                         )
-                        .await;
-                    let _ = self
-                        .tools
-                        .call(
-                            &self.ctx,
-                            "hub",
-                            "set_lane_focus",
-                            json!({
-                                "lane": "shop",
-                                "focus": "盯紧 3,3 挂单亭求购与本区行商单，保持商业考核有效。"
-                            }),
-                            &actor,
-                        )
-                        .await;
-                    "演示中枢首轮巡盘完成：已为农长与掌柜下发本阶段经营重点。".to_string()
+                    }
                 } else {
                     let _ = self
                         .tools

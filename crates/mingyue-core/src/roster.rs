@@ -1046,6 +1046,11 @@ impl Roster {
         Ok(old)
     }
 
+    /// Current focus text for `lane`, if any (persisted in `assignments.json`).
+    pub fn focus_of(&self, lane: &str) -> Option<String> {
+        self.inner.read().focus.get(lane).cloned()
+    }
+
     pub fn set_focus(&self, lane: &str, text: &str) -> Result<(), String> {
         let mut g = self.inner.write();
         if !g.lanes.contains_key(lane) {
