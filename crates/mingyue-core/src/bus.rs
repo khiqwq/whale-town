@@ -105,7 +105,13 @@ impl Bus {
             if meta.len() > MAX_LOG_BYTES {
                 *fh = None;
                 let bak = path.with_extension("jsonl.1");
-                let _ = fs::rename(path, bak);
+                // Not silent: a failed rename leaves the oversized log in place, so surface it.
+                // `eprintln!` because no tracing subscriber is installed in this workspace (see util.rs).
+                if let Err(e) = fs::rename(path, &bak) {
+                    eprintln!(
+                        "mingyue: bus log rotation failed, renaming {path:?} -> {bak:?}: {e}; retrying next cycle"
+                    );
+                }
             }
         }
     }
