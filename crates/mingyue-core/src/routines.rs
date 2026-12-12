@@ -687,8 +687,8 @@ impl RoutineTask for ResidentTickRoutine {
                 .and_then(|h| h.get("eat_below"))
                 .and_then(Value::as_f64)
                 .unwrap_or(150.0);
-            // Raise eat threshold when team food is plentiful!
-            let effective_eat_below = if total_food >= 120 {
+            // Raise eat threshold when team food is plentiful (daily turnover +50%)
+            let effective_eat_below = if total_food >= 180 {
                 base_eat_below.max(320.0)
             } else {
                 base_eat_below
@@ -938,7 +938,7 @@ impl RoutineTask for ResidentTickRoutine {
             }
 
             // (J) Plentiful-food sleeper mobilization (every 3rd tick = 15s)
-            if seq % 3 == 1 && ctx.engine.mode() == "live" && total_food >= 160 {
+            if seq % 3 == 1 && ctx.engine.mode() == "live" && total_food >= 240 {
                 try_mobilize_sleepers(ctx, &residents, &wh_products, &freshest);
             }
 
@@ -1223,11 +1223,11 @@ fn try_auto_cook_staples(
     if !has_basic && !has_adv {
         return false;
     }
-    // Pre-produce T1/T2 staple dishes when team food < 200, or resident is on `cook` lane with < 24 carried food,
+    // Pre-produce T1/T2 staple dishes when team food < 300, or resident is on `cook` lane with < 36 carried food,
     // or T2 (`HEARTY_STEW` / `VOYAGER_BENTO`) team reserve is below 12 while resident can craft T2.
     let t2_low = dish_stock.get("HEARTY_STEW").copied().unwrap_or(0) < 12
         || dish_stock.get("VOYAGER_BENTO").copied().unwrap_or(0) < 12;
-    if total_food >= 200 && !(has_adv && t2_low) && (r.lane != "cook" || r.food_count() >= 24) {
+    if total_food >= 300 && !(has_adv && t2_low) && (r.lane != "cook" || r.food_count() >= 36) {
         return false;
     }
     let wood = r.inv.get("wood").copied().unwrap_or(0);
@@ -1296,7 +1296,7 @@ fn try_auto_cook_staples(
         }
     }
 
-    if has_basic && (total_food < 180 || (r.lane == "cook" && r.food_count() < 20)) {
+    if has_basic && (total_food < 270 || (r.lane == "cook" && r.food_count() < 30)) {
         if goods_qty("POTATO") >= 2 && salt >= 1 {
             let b = (goods_qty("POTATO") / 2).min(salt).min(wood).min(5);
             if b > 0 {

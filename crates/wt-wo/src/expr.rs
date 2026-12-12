@@ -1035,11 +1035,15 @@ impl Snapshot {
                 }
             } else if let Some(eq_arr) = eq_val.as_array() {
                 for item in eq_arr {
-                    if let Some(it_obj) = item.as_object() {
-                        if let Some(slot) = it_obj.get("slot").and_then(Value::as_str) {
-                            eq_by_slot.insert(slot.to_string(), it_obj.clone());
-                        }
-                    }
+                    let Some(it_obj) = item.as_object() else {
+                        tracing::warn!(target: "wt_wo::expr", item = %item, "equipped 数组条目不是对象，已跳过");
+                        continue;
+                    };
+                    let Some(slot) = it_obj.get("slot").and_then(Value::as_str) else {
+                        tracing::warn!(target: "wt_wo::expr", item = %item, "equipped 数组条目缺少字符串 slot 字段，已跳过");
+                        continue;
+                    };
+                    eq_by_slot.insert(slot.to_string(), it_obj.clone());
                 }
             }
         }

@@ -16,7 +16,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use wt_protocol::global_registry;
+use wt_protocol::{global_registry, VerbSpec};
 
 /// Visibility scope of an [`AgentTool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,30 +245,42 @@ pub const HUB_ROLE: &str = "你是集团大脑：不下工单、不碰账号。�
 停放线（park）里的号没人管：老板要用人时，按各线职责和号所在的位置、身上的货把它们分出去。\n\
 开号、建 agent 要看实况里的【老板授权】：授权了就按需去做，没授权就提申请或请老板拍板。新号只当干活的人手，不许用来给别的号输血、刷单或绕游戏的限制。\n";
 
+/// Allowlist membership test for `verb_table_for`: `None` means "no allowlist,
+/// everything passes"; `Some(set)` keeps only verbs named in the set.
+fn allowed_verb(allow_set: Option<&HashSet<&str>>, name: &str) -> bool {
+    match allow_set {
+        None => true,
+        Some(s) => s.contains(name),
+    }
+}
+
+/// One `- name(arg, opt*)：doc` line; required params get a `*` suffix.
+fn verb_row(spec: &VerbSpec) -> String {
+    let args_str = spec
+        .params
+        .iter()
+        .map(|p| {
+            if p.required {
+                format!("{}*", p.name)
+            } else {
+                p.name.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("- {}({args_str})：{}", spec.name, spec.doc)
+}
+
 pub fn verb_table_for(allowed: Option<&[String]>) -> String {
     let reg = global_registry();
     let allow_set: Option<HashSet<&str>> =
         allowed.map(|arr| arr.iter().map(String::as_str).collect());
     let mut rows = Vec::new();
     for spec in reg.all() {
-        if let Some(ref s) = allow_set {
-            if !s.contains(spec.name.as_str()) {
-                continue;
-            }
+        if !allowed_verb(allow_set.as_ref(), spec.name.as_str()) {
+            continue;
         }
-        let args_str = spec
-            .params
-            .iter()
-            .map(|p| {
-                if p.required {
-                    format!("{}*", p.name)
-                } else {
-                    p.name.clone()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        rows.push(format!("- {}({args_str})：{}", spec.name, spec.doc));
+        rows.push(verb_row(&spec));
     }
     rows.join("\n")
 }
@@ -4340,6 +4352,42 @@ mod tests {
         assert_eq!(fresh_focus_pointers(&ctx, 2).len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp.path);
+    }
+
+    // Verb table (lane prompt "启动/恢复" path): allowlist hit keeps only listed verbs.
+    #[test]
+    fn verb_table_for_allowlist_hit_keeps_only_listed() {
+        let mut names: Vec<String> = global_registry()
+            .all()
+            .into_iter()
+            .map(|s| s.name)
+            .take(3)
+            .collect();
+        assert_eq!(names.len(), 3, "builtin registry must have verbs");
+        let table = verb_table_for(Some(&names));
+        let lines: Vec<&str> = table.lines().collect();
+        assert_eq!(lines.len(), 3, "only allowlisted verbs rendered: {table}");
+        for (line, name) in lines.iter().zip(names.iter()) {
+            assert!(
+                line.starts_with(&format!("- {name}(")),
+                "row for {name}: {line}"
+            );
+        }
+        names.clear();
+        assert_eq!(verb_table_for(Some(&names)), "", "empty allowlist -> empty table");
+    }
+
+    // Allowlist miss: a verb not listed must not leak into the lane's verb table.
+    #[test]
+    fn verb_table_for_allowlist_miss_filters_unknown() {
+        let mut set: HashSet<&str> = HashSet::new();
+        set.insert("__no_such_verb__");
+        assert!(!allowed_verb(Some(&set), "gather"));
+        assert!(!allowed_verb(Some(&set), "__no_such_verb_2__"));
+        assert!(allowed_verb(None, "gather"), "None allowlist passes everything");
+        let miss = vec!["__no_such_verb__".to_string()];
+        assert_eq!(verb_table_for(Some(&miss)), "", "miss-only allowlist -> empty");
+        assert!(!verb_table_for(None).is_empty(), "None allowlist -> full table");
     }
 
     // 3. mark_focus_done -> focus_done_ids roundtrip with distinct ids.
