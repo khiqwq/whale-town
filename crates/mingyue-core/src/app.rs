@@ -669,16 +669,31 @@ impl MingyueApp {
     }
 
     pub fn blocks(&self) -> Value {
+        // Reuse the roster map `freshest_grids()` already builds under one lock read,
+        // instead of a second `all_residents()` lock + full resident clone.
         let mut ours_rid: HashMap<String, String> = HashMap::new();
-        for r in self.ctx.roster.all_residents() {
-            if let Some(rid) = r.rid {
-                ours_rid.insert(rid, r.slug);
+        let grids = self.ctx.roster.freshest_grids();
+        for gw in grids.values() {
+            if let (Some(rid), Some(slug)) = (
+                gw.get("owner").and_then(Value::as_str),
+                gw.get("owner_slug").and_then(Value::as_str),
+            ) {
+                ours_rid
+                    .entry(rid.to_string())
+                    .or_insert_with(|| slug.to_string());
+            }
+        }
+        if ours_rid.is_empty() {
+            for r in self.ctx.roster.all_residents() {
+                if let Some(rid) = r.rid {
+                    ours_rid.insert(rid, r.slug);
+                }
             }
         }
 
         let mut out: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
 
-        for gw in self.ctx.roster.freshest_grids().into_values() {
+        for gw in grids.into_values() {
             if gw.get("relation").and_then(Value::as_str) == Some("starter") {
                 continue;
             }
