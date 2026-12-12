@@ -101,10 +101,15 @@ commit_dirty_worktrees() {
     [[ -d "$wt/.git" || -f "$wt/.git" ]] || continue
     br=$(git -C "$wt" symbolic-ref --short HEAD 2>/dev/null || true)
     [[ "$br" == wha1/* ]] || continue
-    if find "$wt" \( -name target -o -name .git -o -name node_modules \) -prune -o \
-      -type f -mmin -1 -print -quit 2>/dev/null | grep -q .; then
-      echo "skip busy worktree $wt"
-      continue
+    # An already-uncommitted change is never a partial write we would lose by
+    # waiting: snapshot it even if the mtime window says "busy", so recovery
+    # after a restart cannot silently drop it.
+    if [[ -z "$(git -C "$wt" status --porcelain 2>/dev/null)" ]]; then
+      if find "$wt" \( -name target -o -name .git -o -name node_modules \) -prune -o \
+        -type f -mmin -1 -print -quit 2>/dev/null | grep -q .; then
+        echo "skip busy worktree $wt"
+        continue
+      fi
     fi
     git -C "$wt" add -A scripts crates docs platforms magpie-agent-mingyue mingyue 2>/dev/null || true
     git -C "$wt" reset -q -- .runtime mingyue.secrets.json mingyue.json credentials state 2>/dev/null || true
