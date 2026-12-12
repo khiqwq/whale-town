@@ -962,7 +962,14 @@ enum Tok {
     GtE,
 }
 
+/// 目标表达式最长字符数。表达式来自用户/agent 输入，解析器是递归下降
+/// （`parse_primary` 对每个 `(` 递归），超长或深度嵌套的链式表达式会耗尽栈。
+const MAX_GOAL_EXPR_CHARS: usize = 4096;
+
 fn tokenize_goal(src: &str) -> Result<Vec<Tok>, String> {
+    if src.chars().count() > MAX_GOAL_EXPR_CHARS {
+        return Err(format!("表达式过长（上限 {MAX_GOAL_EXPR_CHARS} 字符）"));
+    }
     let chars: Vec<char> = src.chars().collect();
     let mut i = 0;
     let mut out = Vec::new();
