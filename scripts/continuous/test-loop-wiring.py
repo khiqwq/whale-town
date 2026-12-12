@@ -191,6 +191,51 @@ def test_status_json():
             assert row["reason"] in ("no_log", "age_exceeded")
 
 
+def test_stop_all_status_assertion():
+    """stop-all must publish phase=stopped/health=stopped and fail loudly
+    instead of `|| true`-ing a broken write (a truncated file could still
+    claim stopped)."""
+    src = read("stop-all.sh")
+    assert "status_rc" in src and '"health": "stopped"' in src, "no status assertion"
+    assert not re.search(r'status\.json" \|\| true', src), "write errors are swallowed again"
+    # Behavioural: extract the write + assert + install block and run it in a
+    # temp root with a fake python3.  Probes are separate executables so this
+    # test never depends on how `python3` is shadowed in $PATH.
+    m = re.search(r"^status_tmp=.*?^mv -f .*?\n\}\n", src, re.S | re.M)
+    assert m, "status block not found"
+    block = "set -euo pipefail\nRUNTIME=$1\nROOT=$RUNTIME\n" + m.group(0)
+
+    def shim(bin: Path, name: str, body: str) -> None:
+        (bin / name).write_text("#!/bin/sh\n" + body)
+        (bin / name).chmod(0o755)
+
+    with tempfile.TemporaryDirectory(prefix="whale-stopall-") as tmp:
+        ok = subprocess.run(["bash", "-c", block, "x", tmp], capture_output=True, text=True)
+        assert ok.returncode == 0, ok.stderr[-400:]
+        data = json.loads((Path(tmp) / "status.json").read_text())
+        assert data["phase"] == "stopped" and data["health"] == "stopped", data
+        assert not list(Path(tmp).glob(".status.json.stop-all.*")), "tmp file left behind"
+        good = (Path(tmp) / "status.json").read_text()
+        bin = Path(tmp) / "bin"
+        bin.mkdir()
+        env = dict(os.environ, PATH=f"{bin}:{os.environ.get('PATH', '')}")
+        # 1) writer fails: exit 1, loud error, old status.json untouched.
+        shim(bin, "python3", "exit 1\n")
+        bad = subprocess.run(["bash", "-c", block, "x", tmp], env=env,
+                             capture_output=True, text=True)
+        assert bad.returncode == 1, (bad.returncode, bad.stderr[-400:])
+        assert "status.json write failed" in bad.stderr, bad.stderr[-400:]
+        assert (Path(tmp) / "status.json").read_text() == good
+        # 2) writer succeeds but publishes the wrong phase: still exit 1.
+        shim(bin, "python3", "echo '{\"phase\": \"running\"}'; exit 0\n")
+        bad = subprocess.run(["bash", "-c", block, "x", tmp], env=env,
+                             capture_output=True, text=True)
+        assert bad.returncode == 1, (bad.returncode, bad.stdout[-400:])
+        assert "not phase=stopped" in bad.stderr, bad.stderr[-400:]
+        assert (Path(tmp) / "status.json").read_text() == good
+        assert not list(Path(tmp).glob(".status.json.stop-all.*")), "tmp file left behind"
+
+
 def test_status_rpm_stats_fallbacks():
     """rpm-stats.json absent / non-dict / missing fields must not crash or leak
     a stale number: approx_rpm -> null, counts -> 0, consumed_share -> 0.0."""
@@ -244,6 +289,8 @@ def main() -> int:
     print("PASS worktree guard in sync-runtime/start-all")
     test_status_json()
     print("PASS write-status JSON")
+    test_stop_all_status_assertion()
+    print("PASS stop-all asserts status.json phase/health=stopped")
     test_status_rpm_stats_fallbacks()
     print("PASS write-status rpm-stats fallbacks (absent/non-dict/missing)")
     return 0
