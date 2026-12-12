@@ -65,6 +65,18 @@ pub struct MockResident {
 struct OnboardingSession {
     nickname: String,
     stage: u8,
+    expires_at: f64,
+}
+
+/// Onboarding temp tokens expire after this many seconds (matches the "已过期" error wording).
+const ONBOARDING_TTL_SECS: f64 = 30.0 * 60.0;
+
+/// Insert an onboarding session, first pruning expired entries so abandoned
+/// onboarding flows can't accumulate without bound.
+fn insert_onboarding(g: &mut MockState, tmp: String, sess: OnboardingSession) {
+    let now = now_sec();
+    g.onboarding.retain(|_, s| s.expires_at > now);
+    g.onboarding.insert(tmp, sess);
 }
 
 struct MockState {
@@ -923,11 +935,13 @@ async fn h_auth_apply(State(w): State<Arc<MockWorld>>, Json(body): Json<Value>) 
         .to_string();
     let n = w.next_seq();
     let temp = format!("tmp_demo_{n}");
-    w.state.write().onboarding.insert(
+    insert_onboarding(
+        &mut w.state.write(),
         temp.clone(),
         OnboardingSession {
             nickname: nick,
             stage: 1,
+            expires_at: now_sec() + ONBOARDING_TTL_SECS,
         },
     );
     Json(json!({
@@ -952,11 +966,15 @@ async fn h_auth_verify(State(w): State<Arc<MockWorld>>, Json(body): Json<Value>)
     let Some(mut sess) = g.onboarding.remove(&temp) else {
         return api_err(400, "INVALID_TEMP_TOKEN", "temp_token 无效或已过期");
     };
+    if sess.expires_at <= now_sec() {
+        return api_err(400, "INVALID_TEMP_TOKEN", "temp_token 无效或已过期");
+    }
 
     if sess.stage == 1 {
         sess.stage = 2;
+        sess.expires_at = now_sec() + ONBOARDING_TTL_SECS;
         let next_tmp = format!("tmp_demo_{n}");
-        g.onboarding.insert(next_tmp.clone(), sess);
+        insert_onboarding(&mut g, next_tmp.clone(), sess);
         return Json(json!({
             "ok": true,
             "passed_stage": 1,
@@ -972,8 +990,9 @@ async fn h_auth_verify(State(w): State<Arc<MockWorld>>, Json(body): Json<Value>)
 
     if sess.stage == 2 {
         sess.stage = 3;
+        sess.expires_at = now_sec() + ONBOARDING_TTL_SECS;
         let next_tmp = format!("tmp_demo_{n}");
-        g.onboarding.insert(next_tmp.clone(), sess);
+        insert_onboarding(&mut g, next_tmp.clone(), sess);
         return Json(json!({
             "ok": true,
             "passed_stage": 2,
