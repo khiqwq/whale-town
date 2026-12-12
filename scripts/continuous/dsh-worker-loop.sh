@@ -547,7 +547,8 @@ except Exception: print("")' 2>/dev/null || true)
     continue
   fi
   JOB="${KEYS%%,*}"
-  echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null || true
+  CURRENT_RUN_OK=""
+  if echo "$runs $(date +%s)" >"$CURRENT_RUN" 2>/dev/null; then CURRENT_RUN_OK=1; fi
 
   # Worktree snapshot baseline (edit runs only).  HEAD_BEFORE pins the commit,
   # so an edit that git commits itself (or that only touches an ignored-looking
@@ -685,6 +686,14 @@ PY
   fi
   rm -f "$SUM_TMP" "$MY_SECTION" 2>/dev/null || true
   rm -f "$CURRENT_RUN" 2>/dev/null || true
+  if [[ -z "$CURRENT_RUN_OK" ]]; then
+    # CURRENT_RUN could not be written, so the supervisor cannot attribute
+    # this run (and a stale marker from the previous run may linger).  Skip
+    # the settle and re-claim next iteration; an uncommitted claim is
+    # re-claimable by this worker, so no job is lost.
+    echo "$(date -Is) worker $WID CURRENT_RUN not written; skipping settle for $JOB" >>"$LOG"
+    continue
+  fi
 
   if [[ "$quick" == "1" ]]; then
     sleep "$QUICK_EXIT_BACKOFF"

@@ -191,9 +191,27 @@ const DEBUG_RENDER = (() => {
   try { return localStorage.getItem('mingyue.v4.debug') === '1'; } catch { return false; }
 })();
 
+// `store.team` is replaced by a fresh object on each poll (store.js syncTeamState),
+// so caching keyed on its residents array stays valid only until the next sync and
+// avoids re-filtering all residents for every lane card within one render pass.
+let laneMembersCache = { residents: null, byLane: new Map() };
+function membersByLane(laneId) {
+  const residents = store.team?.residents || [];
+  if (laneMembersCache.residents !== residents) {
+    const byLane = new Map();
+    for (const r of residents) {
+      const list = byLane.get(r.lane);
+      if (list) list.push(r);
+      else byLane.set(r.lane, [r]);
+    }
+    laneMembersCache = { residents, byLane };
+  }
+  return laneMembersCache.byLane.get(laneId) || [];
+}
+
 function renderLaneCard(lane, uiState, hasActiveFilter) {
   const bst = lane.brain_state || {};
-  const allMembers = (store.team?.residents || []).filter((r) => r.lane === lane.id);
+  const allMembers = membersByLane(lane.id);
   const query = (uiState.fleetQuery || '').trim().toLowerCase();
   const visibleMembers = hasActiveFilter
     ? allMembers.filter((r) => filterResident(r, uiState.fleetStatus || '', query))
