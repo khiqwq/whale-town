@@ -348,7 +348,16 @@ export function initWorkbenchShell(engine) {
 
   // Cache last rendered markup: store events fire per-topic and often carry unchanged data,
   // so skip re-assigning innerHTML when the derived HTML is identical (avoids tearing & redundant DOM writes).
-  const hudMarkupCache = { kpis: null, controls: null };
+  const hudMarkupCache = { kpis: null, controls: null, fogSig: null };
+
+  // Opt-in diagnostics switch; off by default so production consoles stay quiet.
+  function isDebugEnabled() {
+    try {
+      return globalThis.localStorage?.getItem('whaleDebug') === '1';
+    } catch {
+      return false;
+    }
+  }
 
   function renderHudTelemetry() {
     const org = getOrg();
@@ -466,8 +475,23 @@ export function initWorkbenchShell(engine) {
     // Map Dock dynamic buttons
     const fogBtn = document.getElementById('dock-fog-btn');
     if (fogBtn) {
-      fogBtn.hidden = !store.redacted;
-      fogBtn.classList.toggle('is-active', Boolean(engine.fogEnabled));
+      const fogHidden = !store.redacted;
+      const fogActive = Boolean(engine.fogEnabled);
+      fogBtn.hidden = fogHidden;
+      fogBtn.classList.toggle('is-active', fogActive);
+      // Diagnostics: only on real value changes, opt-in via `localStorage.whaleDebug = '1'`.
+      const fogSig = `${fogHidden}|${fogActive}`;
+      if (fogSig !== hudMarkupCache.fogSig) {
+        hudMarkupCache.fogSig = fogSig;
+        if (isDebugEnabled()) {
+          console.debug('[dock-fog]', {
+            redacted: store.redacted,
+            fogEnabled: engine.fogEnabled,
+            hidden: fogBtn.hidden,
+            active: fogBtn.classList.contains('is-active'),
+          });
+        }
+      }
     }
     const teamBtn = document.getElementById('dock-team-btn');
     if (teamBtn) {
