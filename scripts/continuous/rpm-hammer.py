@@ -528,12 +528,31 @@ def _excerpt_starts(path: str, count: int) -> list[int]:
     return starts
 
 
+def missing_repo_sources() -> list[str]:
+    """Repo sources named by the prompt pool that do not exist under ROOT."""
+    return [
+        path
+        for path in [p for p, _ in REPO_AREAS] + CODE_FILES
+        if not os.path.isfile(resolve_repo_path(path))
+    ]
+
+
 def build_builtin_pool() -> list[dict]:
     """Static prompts + expanded code/play axes.
 
     Every entry stays a short, self-contained question the model can answer
     from its own knowledge; the axes only make *which* question distinct.
+
+    Raises RuntimeError when a listed repo source is missing: otherwise every
+    prompt for it silently degrades to an ungrounded guess (file_excerpt -> "")
+    and the hammer burns the whole RPM budget on answers no worker can act on.
     """
+    missing = missing_repo_sources()
+    if missing:
+        raise RuntimeError(
+            "repo sources missing under ROOT=%s: %s"
+            % (ROOT, ", ".join(missing))
+        )
     pool: list[dict] = [dict(item) for item in PROMPTS]
     # Code review angles x repo areas (28 x 10 = 280 distinct prompts).
     for index, (path, area) in enumerate(REPO_AREAS):

@@ -68,7 +68,18 @@ PY
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
     echo "[rpm-ctl] selftest"
-    python3 "$ROOT/scripts/continuous/rpm-hammer.py" --selftest
+    # Bounded: a hung selftest must fail the smoke run, not wedge it.  124 is
+    # timeout(1)'s own exit code, so it cannot be confused with selftest's 0/1.
+    # set +e: inside `if ! cmd`, $? is the negated status (always 0), so the
+    # 124/1 distinction would be lost; capture the real code instead.
+    set +e
+    timeout 30 python3 "$ROOT/scripts/continuous/rpm-hammer.py" --selftest
+    rc=$?
+    set -e
+    if (( rc != 0 )); then
+      echo "[rpm-ctl] selftest failed (exit $rc)$( (( rc == 124 )) && echo ' — timed out after 30s')" >&2
+      exit "$rc"
+    fi
     echo "[rpm-ctl] dry-run payloads (no network)"
     RPM_FOCUS_PATH="$tmp/focus.md" RPM_ADVISORY_DIR="$tmp/rpm" python3 "$ROOT/scripts/continuous/rpm-hammer.py" --dry-run \
       | python3 -c 'import json,sys; d=json.load(sys.stdin); print("paused=%s pool=%s reasoning_effort=%s" % (d["paused"], d["prompt_pool_size"], d["requests"][0]["payload"].get("reasoning_effort")))'

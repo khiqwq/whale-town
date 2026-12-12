@@ -856,10 +856,15 @@ impl HubContext {
             return self.cached_our_listings(block);
         }
 
+        // Cap concurrent `?seller_id=` probes so a wide candidate set can't burst into a 429 storm.
+        const MAX_CONCURRENT_SELLER_PROBES: usize = 3;
+        let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_SELLER_PROBES));
         let futs = cand_pairs.into_iter().map(|(sl, rid)| {
             let client = self.client.clone();
             let tok = probe_token.clone();
+            let sem = sem.clone();
             async move {
+                let _permit = sem.acquire_owned().await.ok();
                 let q = [
                     ("seller_id", rid.as_str()),
                     ("limit", "100"),
