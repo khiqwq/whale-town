@@ -452,6 +452,20 @@ fn test_ast_parser_and_all_namespaces_including_subusers_and_custom() {
         .unwrap_err()
         .to_string()
         .contains("下标不能为空"));
+    // Pathologically nested input must be rejected, not overflow the stack.
+    let deep_parens = format!("{}me.coins{} == 1", "(".repeat(10_000), ")".repeat(10_000));
+    assert!(CompiledAssertion::compile(&deep_parens, false)
+        .unwrap_err()
+        .to_string()
+        .contains("嵌套层数超过上限"));
+    let deep_unary = format!("{}me.coins == 1", "-".repeat(10_000));
+    assert!(CompiledAssertion::compile(&deep_unary, false)
+        .unwrap_err()
+        .to_string()
+        .contains("嵌套层数超过上限"));
+    // Modest nesting still parses.
+    let ok_nesting = format!("{}me.coins{} == 1", "(".repeat(32), ")".repeat(32));
+    CompiledAssertion::compile(&ok_nesting, false).unwrap();
 }
 
 /// `ListingSnapshot::gone_default` must only set `status = "GONE"`; every other field stays
