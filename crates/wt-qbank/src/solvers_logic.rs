@@ -155,6 +155,12 @@ const NEG_WORDS: &[&str] = &[
 
 const NEGATION_PREFIXES: &[&str] = &["并未", "没有", "未曾", "毫无", "并非", "未", "没", "不", "零", "无"];
 
+/// Single-char members of `NEGATION_PREFIXES`: if a line contains none of them it can never be
+/// negated, so the per-keyword `has_negation_before` window scans can be skipped entirely.
+fn may_have_negation(t: &str) -> bool {
+    NEGATION_PREFIXES.iter().any(|neg| neg.chars().count() == 1 && t.contains(neg))
+}
+
 fn has_negation_before(text: &str, byte_idx: usize) -> bool {
     if byte_idx == 0 {
         return false;
@@ -189,13 +195,20 @@ fn classify_log_line(line: &str) -> LogPolarity {
 
     let mut pos_score = 0i32;
     let mut neg_score = 0i32;
+    // Bounded work per line: lines past this size are classified from the strong-phrase tables
+    // above only (avoids quadratic scan on pathological inputs).
+    const MAX_CLASSIFY_BYTES: usize = 8192;
+    if t.len() > MAX_CLASSIFY_BYTES {
+        return LogPolarity::Unknown;
+    }
+    let negatable = may_have_negation(t);
 
     for kw in POS_WORDS {
         for (idx, _) in t.match_indices(kw) {
             // Protect `"免费"` / `"免税"` vs `"未..."`
             if kw.starts_with('免') {
                 pos_score += 2;
-            } else if has_negation_before(t, idx) {
+            } else if negatable && has_negation_before(t, idx) {
                 // Negated positive word (e.g. `未成交`, `没赚`, `不盈利`, `零盈利`) -> negative/neutral!
                 if t[..idx].ends_with('零') || t[..idx].ends_with('无') {
                     // `零盈利` alone leans neutral/negative unless paired
@@ -211,7 +224,7 @@ fn classify_log_line(line: &str) -> LogPolarity {
 
     for kw in NEG_WORDS {
         for (idx, _) in t.match_indices(kw) {
-            if has_negation_before(t, idx) {
+            if negatable && has_negation_before(t, idx) {
                 // Negated negative word (e.g. `未受损`, `没亏损`, `零损耗`, `无破损`, `免罚款`)
                 if t[..idx].ends_with('免') {
                     pos_score += 2;

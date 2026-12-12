@@ -617,7 +617,7 @@ export function renderFleetView(uiState) {
           <form class="form-stack" data-ctl-form="brain_set" style="margin-top:8px">
             <div class="row-inline">
               <label class="grow">同时思考上限（0 = 全开并行）<input name="parallel_thinkers" type="number" min="0" max="32" value="${esc(team.brain?.parallel_thinkers ?? 0)}"></label>
-              <label class="grow">每小时总轮数上限（0 = 不限）<input name="max_cycles_per_hour" type="number" min="0" max="2000" value="${esc(team.brain?.max_cycles_per_hour ?? 120)}"></label>
+              <label class="grow">每小时总轮数上限（0 = 不限）<input name="max_cycles_per_hour" type="number" min="0" max="2000" value="${esc(team.brain?.max_cycles_per_hour ?? 0)}"></label>
             </div>
             <div class="row-inline">
               <button type="submit" class="btn primary">保存配额</button>
