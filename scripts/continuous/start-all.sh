@@ -177,7 +177,18 @@ write_deploy_fingerprint() {
     fp="$logged"
   fi
   if [[ ! "$fp" =~ ^[0-9a-f]{16}$ ]]; then
-    echo "[start-all] WARNING: could not determine deploy fingerprint; supervisor change-detection disabled" >&2
+    # Never persist an empty/garbage fingerprint: supervisor's deploy_changed()
+    # rejects it (no change detection) and an empty line would only look like a
+    # recorded deploy.  Write the explicit "unknown" marker instead so a missing
+    # fingerprint is visible in the file itself.
+    echo "[start-all] WARNING: could not determine deploy fingerprint; writing 'unknown' marker (supervisor change-detection disabled)" >&2
+    tmp="$RUNTIME/workers/deploy.fingerprint.tmp.$$"
+    if printf '%s\n' "unknown" >"$tmp" 2>/dev/null && mv -f "$tmp" "$RUNTIME/workers/deploy.fingerprint" 2>/dev/null; then
+      echo "[start-all] deploy_fingerprint=unknown"
+    else
+      rm -f "$tmp" 2>/dev/null || true
+      echo "[start-all] WARNING: could not write $RUNTIME/workers/deploy.fingerprint" >&2
+    fi
     return 0
   fi
   if [[ -n "$logged" && "$logged" != "$fp" ]]; then
