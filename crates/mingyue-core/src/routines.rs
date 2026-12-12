@@ -80,13 +80,12 @@ impl RoutineRunner {
     /// Register or replace a [`RoutineTask`] plugin.
     pub fn register_routine(&self, task: Arc<dyn RoutineTask>) {
         let id = task.id().to_string();
-        {
-            let mut ord = self.order.write();
-            if !ord.contains(&id) {
-                ord.push(id.clone());
-            }
+        // Insert into `tasks` before appending to `order`, so readers that see an id in
+        // `order` always find it in `tasks` (never a transient gap during registration).
+        let replaced = self.tasks.write().insert(id.clone(), task);
+        if replaced.is_none() {
+            self.order.write().push(id);
         }
-        self.tasks.write().insert(id, task);
     }
 
     pub fn is_initial_sweep_done(&self) -> bool {

@@ -18,6 +18,11 @@ pub const DEFAULT_BASE_URL: &str = "https://whaletown.gerdor.top";
 /// Maximum `retry_after_sec` eligible for automatic transient retry (`30.0` seconds).
 pub const MAX_TRANSIENT_WAIT_SEC: f64 = 30.0;
 
+/// Maximum declared `Content-Length` (bytes) accepted for a response body. Larger bodies are
+/// rejected as back-pressure *before* being read, so an oversized (or adversarial) error body
+/// never gets fully buffered, UTF-8 decoded, redacted, and JSON-parsed.
+pub const MAX_RESPONSE_BODY_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Benign error codes returned by `POST /auth/online` when the resident is already awake.
 pub const BENIGN_WAKE_CODES: &[&str] = &[
     "NOT_SLEEPING",
@@ -756,6 +761,30 @@ impl WhaleClient {
                         .and_then(|h| h.to_str().ok())
                         .map(str::to_string);
 
+                    // Back-pressure: reject an oversized body by its declared Content-Length
+                    // *before* buffering it, so we never `to_string()` / clip a huge error body.
+                    let declared_len = resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_LENGTH)
+                        .and_then(|h| h.to_str().ok());
+                    if let Some(parsed) =
+                        reject_oversized_body(declared_len, MAX_RESPONSE_BODY_BYTES, status)
+                    {
+                        self.breaker.record_upstream_failure();
+                        return RawHttpOutcome {
+                            ok: false,
+                            status,
+                            tries,
+                            body: json!({
+                                "error": {
+                                    "code": parsed.code,
+                                    "message": parsed.message,
+                                }
+                            }),
+                            error: Some(parsed),
+                        };
+                    }
+
                     let raw_bytes = match resp.bytes().await {
                         Ok(b) => b,
                         Err(read_err) => {
@@ -918,6 +947,31 @@ impl WhaleClient {
     }
 }
 
+/// Back-pressure guard: if the response advertises a `Content-Length` above `limit`, return a
+/// synthetic `RESPONSE_TOO_LARGE` error so the caller skips reading/parsing the body entirely.
+///
+/// `Content-Length` is advisory (chunked or gzip'd responses may omit it); when it is absent or
+/// unparseable this returns `None` and the body is read normally.
+fn reject_oversized_body(
+    content_length: Option<&str>,
+    limit: u64,
+    status: u16,
+) -> Option<ParsedApiError> {
+    let declared = content_length?.trim().parse::<u64>().ok()?;
+    if declared <= limit {
+        return None;
+    }
+    Some(ParsedApiError {
+        status,
+        code: "RESPONSE_TOO_LARGE".to_string(),
+        message: format!(
+            "响应体 Content-Length {declared} 超过上限 {limit}，已背压拒绝读取"
+        ),
+        retry_after_sec: None,
+        class: ErrorClass::Transient,
+    })
+}
+
 fn parse_json_or_text(text: &str, status: u16) -> Value {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -953,6 +1007,24 @@ mod tests {
         assert!(!scrubbed.contains(tok));
         assert!(!scrubbed.contains(&tok[..12]));
         assert!(scrubbed.contains("<REDACTED_TOKEN>"));
+    }
+
+    #[test]
+    fn test_reject_oversized_body_only_when_declared_too_large() {
+        // Declared over the limit -> back-pressure error, no body read.
+        let err = reject_oversized_body(Some("999999999"), 1024, 500).expect("should reject");
+        assert_eq!(err.code, "RESPONSE_TOO_LARGE");
+        assert_eq!(err.status, 500);
+        assert!(err.class.is_retryable());
+
+        // At or under the limit -> read normally.
+        assert!(reject_oversized_body(Some("1024"), 1024, 500).is_none());
+        assert!(reject_oversized_body(Some("12"), 1024, 500).is_none());
+
+        // Missing / non-numeric Content-Length (chunked, gzip) -> cannot judge, read normally.
+        assert!(reject_oversized_body(None, 1024, 500).is_none());
+        assert!(reject_oversized_body(Some(""), 1024, 500).is_none());
+        assert!(reject_oversized_body(Some("not-a-number"), 1024, 500).is_none());
     }
 
     #[test]

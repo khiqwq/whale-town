@@ -120,13 +120,12 @@ impl ToolRegistry {
     /// Register or replace an [`AgentTool`] at runtime without modifying core dispatch logic.
     pub fn register_tool(&self, tool: Arc<dyn AgentTool>) {
         let name = tool.name().to_string();
-        {
-            let mut ord = self.order.write();
-            if !ord.contains(&name) {
-                ord.push(name.clone());
-            }
+        // Insert into `tools` before appending to `order`, so readers that see an id in
+        // `order` always find it in `tools` (never a transient gap during registration).
+        let replaced = self.tools.write().insert(name.clone(), tool);
+        if replaced.is_none() {
+            self.order.write().push(name);
         }
-        self.tools.write().insert(name, tool);
     }
 
     pub fn get(&self, name: &str) -> Option<Arc<dyn AgentTool>> {
