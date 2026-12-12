@@ -419,6 +419,61 @@ impl Brains {
         !self.no_llm && self.ctx.demo && self.llm_for(lane).is_none()
     }
 
+    /// Non-blocking variant of [`Self::poke`] for HTTP request threads.
+    ///
+    /// `poke` takes `parking_lot` write locks (`inner`, `roster`, `possess`); under scheduler
+    /// back-pressure a handler thread could block on those. Here the locks are only *tried*, and
+    /// a contended call returns `false` immediately so the caller can degrade instead of stalling.
+    pub fn try_poke(&self, lane: &str, reason: &str, delay: f64) -> bool {
+        let ln = match self.ctx.roster.try_read() {
+            Some(rg) => rg.lanes.get(lane).cloned(),
+            None => return false,
+        };
+        let Some(ln) = ln else {
+            return false;
+        };
+        if !ln.get("brain").and_then(Value::as_bool).unwrap_or(false) {
+            // Not a brain lane: `poke` would no-op too, so report success.
+            return true;
+        }
+        if self.ctx.possess.is_possessed(lane) {
+            return self.ctx.possess.try_wake(lane, reason);
+        }
+
+        let due = now_sec() + delay.max(0.0);
+        let mut g = match self.inner.try_write() {
+            Some(g) => g,
+            None => return false,
+        };
+        let entry = g.schedules.entry(lane.to_string()).or_insert(LaneSchedule {
+            next_run: due,
+            wake_reasons: Vec::new(),
+            running: false,
+        });
+        if due < entry.next_run {
+            entry.next_run = due;
+        }
+        let r_trim = reason.trim();
+        if !r_trim.is_empty()
+            && entry.wake_reasons.len() < 12
+            && !entry.wake_reasons.iter().any(|x| x == r_trim)
+        {
+            entry.wake_reasons.push(r_trim.to_string());
+        }
+        drop(g);
+        match self.ctx.roster.try_write() {
+            Some(mut rg) => {
+                if let Some(st) = rg.brain_state.get_mut(lane) {
+                    st.insert("next_run".into(), json!(due));
+                }
+            }
+            None => return false,
+        }
+        self.ctx.dirty.bump_state();
+        self.sched_notify.notify_one();
+        true
+    }
+
     pub fn refresh_roster_brain_models(&self) {
         let lane_ids = self.ctx.roster.lane_ids();
         let mut updates: Vec<(String, String, Option<String>)> = Vec::with_capacity(lane_ids.len());
