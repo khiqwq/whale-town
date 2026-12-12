@@ -257,4 +257,47 @@ mod tests {
         assert_eq!(seqs(bus.after(0, 0, None, None)), vec![5]);
         assert!(bus.after(5, 10, None, None).is_empty());
     }
+
+    #[test]
+    fn after_resumes_from_persisted_log_after_restart() {
+        let dir = std::env::temp_dir().join(format!(
+            "mingyue-bus-test-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("events.jsonl");
+
+        {
+            let bus = Bus::new(Some(path.clone()), 100);
+            for i in 0..6 {
+                bus.emit("test", format!("e{i}"), Some("a"), None, Some("s1"), None);
+            }
+            assert_eq!(seqs(bus.after(4, 10, None, None)), vec![5, 6]);
+        } // dropped: file flushed by `emit`, nothing else held open
+
+        // Rebuild from the on-disk log: seq resumes past the persisted maximum and
+        // `after(cursor)` still yields the incremental events in ascending order.
+        let bus = Bus::new(Some(path.clone()), 100);
+        assert_eq!(bus.seq(), 6);
+        assert_eq!(seqs(bus.after(4, 10, None, None)), vec![5, 6]);
+        assert_eq!(seqs(bus.after(0, 10, None, None)), vec![1, 2, 3, 4, 5, 6]);
+
+        for _ in 0..3 {
+            bus.emit("test", "post-restart", Some("a"), None, Some("s1"), None);
+        }
+        let resumed = seqs(bus.after(4, 10, None, None));
+        assert_eq!(resumed, vec![5, 6, 7, 8, 9]);
+        assert!(resumed.windows(2).all(|w| w[1] == w[0] + 1));
+
+        // A second restart sees all nine persisted events with strictly increasing seq.
+        let bus2 = Bus::new(Some(path.clone()), 100);
+        let all = seqs(bus2.after(0, 100, None, None));
+        assert_eq!(all, (1..=9).collect::<Vec<u64>>());
+        assert!(all.windows(2).all(|w| w[1] > w[0]));
+
+        drop(bus2);
+        drop(bus);
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
