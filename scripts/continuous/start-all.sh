@@ -142,8 +142,24 @@ fi
 # can pin old code; a failed sync aborts the start instead of running mixed.
 if [[ -x "$ROOT/scripts/continuous/sync-runtime.sh" || -f "$ROOT/scripts/continuous/sync-runtime.sh" ]]; then
   sync_out="$RUNTIME/logs/sync-runtime.log"
-  if ! bash "$ROOT/scripts/continuous/sync-runtime.sh" >>"$sync_out" 2>&1; then
-    echo "[start-all] sync-runtime failed (see $sync_out); refusing start" >&2
+  # Retry with backoff before giving up: the copy loop is a chain of
+  # cp+mv under .runtime/, which can transiently fail on IO errors or a
+  # concurrent writer holding a lock, and a single hiccup should not
+  # abort the whole start.  The sync is idempotent (tmp+mv), so re-running
+  # it is safe.
+  sync_ok=0
+  for sync_try in 1 2 3; do
+    if bash "$ROOT/scripts/continuous/sync-runtime.sh" >>"$sync_out" 2>&1; then
+      sync_ok=1
+      break
+    fi
+    if (( sync_try < 3 )); then
+      echo "[start-all] sync-runtime attempt $sync_try/3 failed; retrying in 2s (see $sync_out)" >&2
+      sleep 2
+    fi
+  done
+  if (( sync_ok == 0 )); then
+    echo "[start-all] sync-runtime failed after 3 attempts (see $sync_out); refusing start" >&2
     exit 1
   fi
 fi

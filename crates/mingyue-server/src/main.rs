@@ -228,6 +228,8 @@ fn to_launch_opts(a: ServeArgs) -> Result<ServeLaunchOptions, String> {
         no_llm: a.no_llm,
         app_window: a.app,
         quiet: false,
+        request_timeout: None,
+        max_inflight: None,
     })
 }
 
