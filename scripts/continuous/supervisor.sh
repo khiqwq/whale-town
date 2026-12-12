@@ -359,6 +359,15 @@ start_bg() {
 
   rm -f "$pidfile" 2>/dev/null || true
 
+  # A loop that exited for lack of work leaves .idle; consume it exactly once,
+  # right before respawning.  The old code only cleared it on the backoff path,
+  # so a loop that re-claimed work on respawn kept a stale marker and a later
+  # real crash was swallowed as "idle" forever (no backoff).  Clearing it here
+  # is safe: the respawned loop rewrites it if it idles again.
+  local idle_file
+  idle_file="$RUNTIME/workers/dsh-worker-$(worker_wid_from_name "$name").idle"
+  rm -f "$idle_file" 2>/dev/null || true
+
   if (( next_start > 0 )); then
     if (( now < next_start )); then return 0; fi
     # Pending backoff elapsed; start with the accumulated failure count.
@@ -371,14 +380,12 @@ start_bg() {
     # A deliberate "nothing to do" exit (the loop writes an .idle marker) is
     # not a crash: retry on the next cycle without exponential backoff.  Only
     # a real quick exit (crash/MISSING_CREDENTIAL) backs off.
-    local idle_file idle_ts=0
-    idle_file="$RUNTIME/workers/dsh-worker-$(worker_wid_from_name "$name").idle"
+    local idle_ts=0
     if [[ -f "$idle_file" ]]; then
       idle_ts=$(cat "$idle_file" 2>/dev/null || echo 0)
       [[ "$idle_ts" =~ ^[0-9]+$ ]] || idle_ts=0
     fi
     if (( idle_ts > 0 && now - idle_ts < 300 )); then
-      rm -f "$idle_file" 2>/dev/null || true
       state_put "$state" "failures=0" "last_start=$(( now - 3600 ))" "next_start=0"
       if [[ "${DSH_IDLE_EXIT_LOGGED:-}" != "$name" ]]; then
         logf "[supervisor] $name idle (no claimable work); will retry when work appears"
@@ -403,7 +410,6 @@ start_bg() {
     logf "[supervisor] $name: no writable log ($target); not starting"
     return 0
   fi
-  rm -f "$RUNTIME/workers/dsh-worker-$(worker_wid_from_name "$name").idle" 2>/dev/null || true
   nohup "$@" >>"$target" 2>&1 8>&- 9>&- &
   pid=$!
   echo "$pid" >"$pidfile"

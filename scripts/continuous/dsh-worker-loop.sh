@@ -420,7 +420,8 @@ json_field() {
 try: d=json.loads(sys.argv[1])
 except Exception: d={}
 v=d.get(sys.argv[2], "")
-print(v if isinstance(v,(str,int,float)) else json.dumps(v,ensure_ascii=False))' "$json" "$key" 2>/dev/null || true
+# Callers parse this by line: keep the value on a single line.
+print(" ".join((v if isinstance(v,str) else json.dumps(v,ensure_ascii=False)).split()))' "$json" "$key" 2>/dev/null || true
 }
 
 run_cost_line() {
