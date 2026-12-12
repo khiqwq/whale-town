@@ -65,14 +65,19 @@ impl Default for RoadGraph {
 }
 
 impl RoadGraph {
-    /// Create a road graph for `grid_dim × grid_dim` using ring-based default tolls for unobserved roads.
-    pub fn new(grid_dim: u8) -> Self {
+    /// Shared constructor: validates `grid_dim` and builds a graph with no edges.
+    fn base(grid_dim: u8) -> Self {
         assert!(grid_dim >= 2, "grid_dim must be >= 2");
-        let mut g = Self {
+        Self {
             grid_dim,
             tolls: HashMap::new(),
             fallback_unobserved_toll: None,
-        };
+        }
+    }
+
+    /// Create a road graph for `grid_dim × grid_dim` using ring-based default tolls for unobserved roads.
+    pub fn new(grid_dim: u8) -> Self {
+        let mut g = Self::base(grid_dim);
         g.populate_ring_defaults();
         g
     }
@@ -80,12 +85,7 @@ impl RoadGraph {
     /// Create an empty road graph where ONLY explicitly inserted edges are traversable
     /// unless `with_fallback_toll` is configured.
     pub fn empty(grid_dim: u8) -> Self {
-        assert!(grid_dim >= 2, "grid_dim must be >= 2");
-        Self {
-            grid_dim,
-            tolls: HashMap::new(),
-            fallback_unobserved_toll: None,
-        }
+        Self::base(grid_dim)
     }
 
     pub fn with_fallback_toll(mut self, toll: Option<u32>) -> Self {
