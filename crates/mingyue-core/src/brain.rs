@@ -196,13 +196,21 @@ impl Brains {
         if !self.ctx.roster.has_lane(lane) {
             return false;
         }
-        self.inner.write().paused_lanes.remove(lane);
+        // Check the lane and write `brain_state` under one roster write lock so a
+        // concurrent `delete_agent` can't drop the lane between `has_lane` and
+        // `get_mut`; on failure, roll back the paused flag and report false.
         {
             let mut rg = self.ctx.roster.write();
-            if let Some(st) = rg.brain_state.get_mut(lane) {
-                st.insert("paused".into(), json!(false));
+            if !rg.lanes.contains_key(lane) {
+                return false;
             }
+            let st = rg
+                .brain_state
+                .entry(lane.to_string())
+                .or_insert_with(Map::new);
+            st.insert("paused".into(), json!(false));
         }
+        self.inner.write().paused_lanes.remove(lane);
         self.sched_notify.notify_one();
         self.ctx.dirty.bump_state();
         true
