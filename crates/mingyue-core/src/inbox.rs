@@ -207,30 +207,7 @@ impl Inbox {
                     .unwrap_or_default();
 
                 let me_rid = r.rid.as_deref().unwrap_or("");
-                let mut msgs: Vec<Value> = items
-                    .into_iter()
-                    .filter_map(|m| {
-                        let mo = m.as_object()?;
-                        let from_rid = mo.get("from_resident_id").and_then(Value::as_str).unwrap_or("");
-                        let mine = !me_rid.is_empty() && from_rid == me_rid;
-                        let frm = if mine {
-                            "我方".to_string()
-                        } else {
-                            mo.get("from_nickname")
-                                .and_then(Value::as_str)
-                                .unwrap_or(peer)
-                                .to_string()
-                        };
-                        Some(json!({
-                            "id": mo.get("id").or_else(|| mo.get("dm_id")),
-                            "mine": mine,
-                            "from": frm,
-                            "content": mo.get("content"),
-                            "created_at": mo.get("created_at"),
-                        }))
-                    })
-                    .collect();
-
+                let mut msgs = shape_thread_msgs(items, me_rid, peer);
                 msgs.sort_by_key(|x| x.get("created_at").and_then(Value::as_i64).unwrap_or(0));
                 let streak = trailing_mine_streak(&msgs);
                 let out = json!({
@@ -268,6 +245,38 @@ impl Inbox {
             }
         }
     }
+}
+
+/// 把私聊原始条目映射成精简消息；正文缺失/纯空白的条目直接丢弃，
+/// 避免无效消息进入 msgs、排序与 streak 计算。
+fn shape_thread_msgs(items: Vec<Value>, me_rid: &str, peer: &str) -> Vec<Value> {
+    items
+        .into_iter()
+        .filter_map(|m| {
+            let mo = m.as_object()?;
+            let content = mo.get("content").and_then(Value::as_str).unwrap_or("");
+            if content.trim().is_empty() {
+                return None;
+            }
+            let from_rid = mo.get("from_resident_id").and_then(Value::as_str).unwrap_or("");
+            let mine = !me_rid.is_empty() && from_rid == me_rid;
+            let frm = if mine {
+                "我方".to_string()
+            } else {
+                mo.get("from_nickname")
+                    .and_then(Value::as_str)
+                    .unwrap_or(peer)
+                    .to_string()
+            };
+            Some(json!({
+                "id": mo.get("id").or_else(|| mo.get("dm_id")),
+                "mine": mine,
+                "from": frm,
+                "content": content,
+                "created_at": mo.get("created_at"),
+            }))
+        })
+        .collect()
 }
 
 /// 从最新往回数连续「我方」消息的条数；遇到第一条非我方即归零。
@@ -317,5 +326,20 @@ mod tests {
     #[test]
     fn empty_thread_has_zero_streak() {
         assert_eq!(trailing_mine_streak(&[]), 0);
+    }
+
+    #[test]
+    fn blank_content_messages_are_dropped() {
+        let items = vec![
+            json!({"from_resident_id": "res_me", "content": "  \n\t "}),
+            json!({"from_resident_id": "res_me"}),
+            json!({"from_resident_id": "res_me", "content": null}),
+            json!({"from_resident_id": "res_me", "content": "在吗", "created_at": 1}),
+        ];
+        let msgs = shape_thread_msgs(items, "res_me", "res_peer");
+        assert_eq!(msgs.len(), 1, "空白/缺失正文的条目应被丢弃");
+        assert_eq!(msgs[0].get("content").and_then(Value::as_str), Some("在吗"));
+        // 空消息不应把尾部 streak 冲掉或抬高。
+        assert_eq!(trailing_mine_streak(&msgs), 1);
     }
 }
