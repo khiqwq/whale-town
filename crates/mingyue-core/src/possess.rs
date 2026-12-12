@@ -497,11 +497,52 @@ impl Possession {
     }
 
     pub fn release_all(&self, by: &str) -> usize {
-        let lanes: Vec<String> = self.inner.read().holders.keys().cloned().collect();
-        for lid in &lanes {
-            self.release(lid, None, "", by);
+        let (holders, on_rel) = {
+            let mut g = self.inner.write();
+            if g.holders.is_empty() {
+                return 0;
+            }
+            let holders = std::mem::take(&mut g.holders);
+            self.save_locked(&g);
+            (holders, g.on_release.clone())
+        };
+        let n = holders.len();
+        for (lid, holder) in &holders {
+            {
+                let mut rg = self.roster.write();
+                if let Some(st) = rg.brain_state.get_mut(lid.as_str()) {
+                    st.remove("possessed_by");
+                    let prev = st.remove("prev_status");
+                    let next_st = match prev.as_ref().and_then(Value::as_str) {
+                        Some("off") => "off",
+                        Some("no_llm") => "no_llm",
+                        _ => "idle",
+                    };
+                    st.insert("status".into(), json!(next_st));
+                }
+            }
+            self.notify_lane(lid);
+            let name = self.roster.lane_name(lid);
+            let mins = ((now_sec() - holder.since) / 60.0).max(0.0) as i64;
+            let who = if by.is_empty() { &holder.client } else { by };
+            self.bus.emit(
+                "control",
+                format!(
+                    "🎭 「{name}」交还给它自己的大脑（{who}，接管了 {mins} 分钟，替它调了 {} 次工具）",
+                    holder.actions
+                ),
+                Some(lid),
+                Some(&format!("外部·{}", holder.client)),
+                None,
+                Some(json!({"possess": false, "client": holder.client})),
+            );
+            if let Some(cb) = &on_rel {
+                let wakes: Vec<WakeEntry> = holder.wakes.iter().cloned().collect();
+                cb(lid, holder, "", &wakes);
+            }
         }
-        lanes.len()
+        self.dirty.bump_state();
+        n
     }
 
     pub fn wake(&self, lane: &str, reason: &str) {
