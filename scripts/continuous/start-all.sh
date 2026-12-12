@@ -61,7 +61,26 @@ start_tailscale_keepalive() {
   else
     rm -f "$tmp_pidfile" 2>/dev/null || true
   fi
-  echo "[start-all] tailscale_keepalive_pid=$(cat "$pidfile" 2>/dev/null || true)"
+  # A written pidfile is not proof of life: probe /proc for a bounded window and
+  # record the outcome so callers can tell "started" from "died immediately".
+  local health="$RUNTIME/logs/tailscale-keepalive.health"
+  local kpid
+  kpid=$(cat "$pidfile" 2>/dev/null || true)
+  local k_ok=0
+  for _ in $(seq 1 10); do
+    if pid_matches "$kpid" "tailscale-keepalive.sh"; then
+      k_ok=1
+      break
+    fi
+    sleep 0.3
+  done
+  if [[ "$k_ok" -eq 1 ]]; then
+    printf '%s alive pid=%s\n' "$(date -Is)" "$kpid" >"$health" 2>/dev/null || true
+  else
+    printf '%s dead pid=%s (see tailscale-keepalive.out)\n' "$(date -Is)" "${kpid:-none}" >"$health" 2>/dev/null || true
+    echo "[start-all] tailscale keepalive failed to stay up (pid=${kpid:-none}); see $RUNTIME/logs/tailscale-keepalive.out" >&2
+  fi
+  echo "[start-all] tailscale_keepalive_pid=$kpid"
 }
 
 # build mingyue if missing

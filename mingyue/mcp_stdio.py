@@ -27,7 +27,8 @@ def _windows_env() -> None:
         if not os.environ.get("SYSTEMROOT") and ctypes.windll.kernel32.GetWindowsDirectoryW(buf, 520):
             os.environ["SYSTEMROOT"] = buf.value
         if not os.environ.get("USERPROFILE") and ctypes.windll.shell32.SHGetFolderPathW(None, 0x28, None, 0, buf) == 0:
-            os.environ["USERPROFILE"] = buf.value                      # 0x28 = CSIDL_PROFILE
+            if buf.value:                                              # 空路径会覆盖成 ""，让 ~/.config 解析失败
+                os.environ["USERPROFILE"] = buf.value                  # 0x28 = CSIDL_PROFILE
     except Exception:  # noqa: BLE001 —— 补不上就照原样跑
         pass
     if not os.environ.get("SYSTEMROOT"):
