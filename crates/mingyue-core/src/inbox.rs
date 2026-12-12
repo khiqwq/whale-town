@@ -40,7 +40,14 @@ impl Inbox {
         max_age: f64,
         fresh: bool,
     ) -> Value {
+        // 入口留痕：`tracing` subscriber 只在 server 里装，单测/库调用方下 info! 会被静默丢弃，
+        // 所以和 bus.rs/possess.rs 一样用 `eprintln!` 保证这条诊断一定可见。
+        eprintln!(
+            "mingyue: inbox read slug={slug} limit={limit} max_age={max_age} fresh={fresh} resident={}",
+            self.roster.get_resident(slug).is_some()
+        );
         if self.roster.get_resident(slug).is_none() {
+            eprintln!("mingyue: inbox read slug={slug} miss=no_resident");
             return json!({"ok": false, "error": format!("没有居民 {slug}")});
         }
         let lim = limit.clamp(1, 50);
@@ -60,13 +67,17 @@ impl Inbox {
 
         let token = match self.cred_store.get(slug) {
             Ok(c) => c.permanent_token,
-            Err(e) => return json!({"ok": false, "slug": slug, "error": e.to_string()}),
+            Err(e) => {
+                eprintln!("mingyue: inbox read slug={slug} source=none miss=no_credential");
+                return json!({"ok": false, "slug": slug, "error": e.to_string()});
+            }
         };
 
         let query = [("peek", "true"), ("limit", "50"), ("dm_limit", "50")];
         match self.client.get_json("/inbox", &token, Some(&query)).await {
             Ok(raw) => {
                 let out = Self::shape(slug, &raw);
+                eprintln!("mingyue: inbox read slug={slug} source=network ok=true");
                 // 缓存只是加速：抢不到锁就跳过写入，不让读者卡在锁上。
                 if let Some(mut cache) = self.cache.try_lock() {
                     cache.insert(slug.to_string(), out.clone());
@@ -79,6 +90,7 @@ impl Inbox {
                 } else {
                     format!("读收件箱失败：{}", exc.code)
                 };
+                eprintln!("mingyue: inbox read slug={slug} source=network ok=false code={} stale={}", exc.code, cached_hit.is_some());
                 if let Some(mut hit) = cached_hit {
                     let fetched_at = hit.get("fetched_at").and_then(Value::as_f64).unwrap_or(0.0);
                     let mins = ((now - fetched_at) / 60.0).max(0.0) as i64;
