@@ -713,7 +713,9 @@ impl Roster {
         .unwrap_or_default()
     }
 
-    fn find_park_lane(
+    /// Pure lookup over a borrowed snapshot; callers that already hold the `inner` guard
+    /// must use this instead of [`Self::park_lane`] to avoid re-entering the lock.
+    pub(crate) fn find_park_lane(
         lane_order: &[String],
         lanes: &HashMap<String, Map<String, Value>>,
     ) -> String {
