@@ -191,6 +191,46 @@ def test_status_json():
             assert row["reason"] in ("no_log", "age_exceeded")
 
 
+def test_status_rpm_stats_fallbacks():
+    """rpm-stats.json absent / non-dict / missing fields must not crash or leak
+    a stale number: approx_rpm -> null, counts -> 0, consumed_share -> 0.0."""
+    cases = [
+        # (name, file content or None, fields that legitimately differ)
+        ("absent", None, {}),
+        ("list", "[1, 2, 3]", {}),
+        ("empty", "{}", {}),
+        # A present-but-partial dict keeps the fields it does have; only the
+        # missing ones fall back (received 4 with no persisted/duplicates).
+        ("no-fields", '{"received_total": 4}', {"rpm_received": 4}),
+    ]
+    for name, text, expect in cases:
+        with tempfile.TemporaryDirectory(prefix="whale-rpmstats-") as tmp:
+            runtime = Path(tmp) / ".runtime"
+            runtime.mkdir(parents=True, exist_ok=True)
+            if text is not None:
+                (runtime / "rpm-stats.json").write_text(text)
+            env = dict(os.environ, WHALE_ROOT=tmp)
+            env.pop("RUNTIME", None)
+            # Isolate the two other inputs that feed these fields.
+            env["RPM_ADVISORIES_PATH"] = str(Path(tmp) / "advisories.jsonl")
+            env["RPM_RESPONSES_PATH"] = str(Path(tmp) / "responses.jsonl")
+            proc = subprocess.run(
+                [sys.executable, str(HERE / "write-status.py")], env=env,
+                capture_output=True, text=True, timeout=60,
+            )
+            assert proc.returncode == 0, f"{name}: {proc.stderr[-400:]}"
+            data = json.loads((runtime / "status.json").read_text())
+            assert data["approx_rpm"] is None, (name, data["approx_rpm"])
+            for key in ("rpm_usable", "rpm_persisted", "rpm_duplicates",
+                        "rpm_discarded", "rpm_received", "rpm_reasoning_tokens"):
+                want = expect.get(key, 0)
+                assert data[key] == want, (name, key, data[key])
+            assert data["rpm_consumed_share"] == 0.0, (name, data["rpm_consumed_share"])
+            assert data["rpm_waste_share"] == 0.0, (name, data["rpm_waste_share"])
+            assert data["target_rpm"] == 5000.0, (name, data["target_rpm"])
+            assert data["rpm_reasoning_effort"] is None, (name, data["rpm_reasoning_effort"])
+
+
 def main() -> int:
     test_supervisor_gate()
     print("PASS supervisor gate (shared peek + freshness fallback)")
@@ -204,6 +244,8 @@ def main() -> int:
     print("PASS worktree guard in sync-runtime/start-all")
     test_status_json()
     print("PASS write-status JSON")
+    test_status_rpm_stats_fallbacks()
+    print("PASS write-status rpm-stats fallbacks (absent/non-dict/missing)")
     return 0
 
 
