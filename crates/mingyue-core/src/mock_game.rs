@@ -2363,3 +2363,68 @@ async fn h_ok_stub(State(w): State<Arc<MockWorld>>, headers: HeaderMap) -> Respo
     }
     Json(json!({ "ok": true })).into_response()
 }
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::body::to_bytes;
+
+    fn world() -> Arc<MockWorld> {
+        MockWorld::new(1.0)
+    }
+
+    fn hdrs(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                axum::http::HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    async fn body_json(resp: Response) -> (u16, Value) {
+        let status = resp.status().as_u16();
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    /// 缺 Bearer 与无效 Token 时 `auth_rid` 必须返回 401，且 `/notices`、`/block/info`
+    /// 都不得返回业务字段。
+    #[tokio::test]
+    async fn auth_failure_on_notices_and_block_info() {
+        let w = world();
+        for headers in [hdrs(&[]), hdrs(&[("authorization", "Bearer wt_bogus_tok")])] {
+            let (st, v) = body_json(h_notices(State(w.clone()), headers.clone()).await).await;
+            assert_eq!(st, 401, "h_notices must reject unauthenticated request");
+            assert_eq!(v.get("ok"), Some(&json!(false)));
+            assert!(v.get("notices").is_none(), "401 body must not leak notices");
+
+            let (st, v) = body_json(h_block_info(State(w.clone()), headers).await).await;
+            assert_eq!(st, 401, "h_block_info must reject unauthenticated request");
+            assert_eq!(v.get("ok"), Some(&json!(false)));
+            assert!(
+                v.get("block_id").is_none() && v.get("adjacent_roads").is_none(),
+                "401 body must not leak block info"
+            );
+        }
+    }
+
+    /// 正向对照：有效 Token 时同样两个 handler 返回 200 与业务字段，
+    /// 证明上面的 401 来自鉴权而非路由/构造错误。
+    #[tokio::test]
+    async fn valid_token_still_serves_notices_and_block_info() {
+        let w = world();
+        let (slug, _, _, _) = DEFAULT_DEMO_SLUGS[0];
+        let token = format!("wt_demo_tok_{slug}_{:04x}", 1);
+        let headers = hdrs(&[("authorization", &format!("Bearer {token}"))]);
+
+        let (st, v) = body_json(h_notices(State(w.clone()), headers.clone()).await).await;
+        assert_eq!(st, 200);
+        assert!(v.get("notices").is_some());
+
+        let (st, _) = body_json(h_block_info(State(w), headers).await).await;
+        assert_eq!(st, 200);
+    }
+}
