@@ -38,11 +38,13 @@ fn normalize_v1_url(raw: &str) -> String {
     if u.is_empty() {
         return String::new();
     }
-    if u.ends_with("/v1")
-        || u.rsplit('/').next().map_or(false, |seg| {
-            seg.starts_with('v') && seg[1..].chars().all(|c| c.is_ascii_digit())
+    // Any `/vN` or `/vN/xxx` path segment already carries the API version; appending
+    // another `/v1` would produce `.../v1/v1/models` and a needless 404 round-trip.
+    if u.split('/').any(|seg| {
+        seg.strip_prefix('v').map_or(false, |rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
         })
-    {
+    }) {
         u.to_string()
     } else {
         format!("{u}/v1")
@@ -1098,5 +1100,55 @@ impl MingyueApp {
             None,
         );
         res
+    }
+}
+
+#[cfg(test)]
+mod normalize_v1_url_tests {
+    use super::normalize_v1_url;
+
+    #[test]
+    fn appends_v1_to_bare_host() {
+        assert_eq!(
+            normalize_v1_url("https://api.deepseek.com/"),
+            "https://api.deepseek.com/v1"
+        );
+        assert_eq!(
+            normalize_v1_url(" http://127.0.0.1:11434 "),
+            "http://127.0.0.1:11434/v1"
+        );
+    }
+
+    #[test]
+    fn keeps_existing_version_segment() {
+        assert_eq!(
+            normalize_v1_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1"
+        );
+        assert_eq!(
+            normalize_v1_url("https://gw.example.com/v1/"),
+            "https://gw.example.com/v1"
+        );
+        assert_eq!(
+            normalize_v1_url("https://gw.example.com/v1/openai"),
+            "https://gw.example.com/v1/openai"
+        );
+        assert_eq!(
+            normalize_v1_url("https://gw.example.com/v2beta"),
+            "https://gw.example.com/v2beta/v1"
+        );
+    }
+
+    #[test]
+    fn ignores_non_version_v_segments() {
+        assert_eq!(
+            normalize_v1_url("https://gw.example.com/v1x"),
+            "https://gw.example.com/v1x/v1"
+        );
+        assert_eq!(
+            normalize_v1_url("https://gw.example.com/v"),
+            "https://gw.example.com/v/v1"
+        );
+        assert_eq!(normalize_v1_url(""), "");
     }
 }

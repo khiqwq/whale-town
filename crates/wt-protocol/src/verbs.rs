@@ -296,6 +296,11 @@ mod method_serde {
 impl VerbSpec {
     /// Start declaring a new `POST` verb with `LocatedRule::Never` by default.
     pub fn post(name: &str, path: &str, doc: &str) -> Self {
+        debug_assert!(!name.is_empty(), "VerbSpec::post: name must not be empty");
+        debug_assert!(
+            path.starts_with('/'),
+            "VerbSpec::post: path must start with '/', got {path:?}"
+        );
         Self {
             name: name.to_string(),
             method: Method::POST,
