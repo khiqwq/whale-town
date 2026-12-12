@@ -62,11 +62,13 @@ impl Brains {
     pub fn new(ctx: Arc<HubContext>, tools: Arc<ToolRegistry>, no_llm: bool) -> Arc<Self> {
         let brain_file = ctx.state_dir.join("brain.json");
         let saved = read_json_file(&brain_file).unwrap_or_else(|| json!({}));
+        // Negative / float / oversized values must not be silently read as the default:
+        // map them into the valid `0..=16` range (0 = unlimited) before clamping.
         let parallel_thinkers = saved
             .get("parallel_thinkers")
-            .and_then(Value::as_u64)
+            .and_then(|v| wt_wo::expr::as_opt_i64(Some(v)))
             .unwrap_or(3)
-            .clamp(1, 8) as usize;
+            .clamp(0, 16) as usize;
         let max_cycles_per_hour = saved
             .get("max_cycles_per_hour")
             .and_then(Value::as_u64)
