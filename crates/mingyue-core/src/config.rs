@@ -647,16 +647,64 @@ pub fn read_magpie(path: Option<&Path>) -> Option<MagpieOverlay> {
     })
 }
 
+/// The three keys [`read_magpie`] requires before it accepts an overlay as usable.
+const MAGPIE_REQUIRED_KEYS: [&str; 3] = ["base_url", "api_key", "model"];
+
+/// `true` when `path` parses as an object whose `llm` carries all three required keys.
+fn magpie_has_required_keys(path: &Path) -> bool {
+    read_json_file(path)
+        .as_ref()
+        .and_then(|d| d.get("llm"))
+        .map_or(false, |llm| {
+            MAGPIE_REQUIRED_KEYS
+                .iter()
+                .all(|k| llm.get(*k).is_some())
+        })
+}
+
 /// Ensure `~/.config/mingyue/magpie.json` exists so Magpie lists Mingyue on its Agents page.
+///
+/// Called from `MingyueApp::start` before `spawn_scheduler`, so the file is on disk before the
+/// 3s hot-reload poller (`brain.rs`) takes its first `(mtime, len)` signature. A missing file is
+/// written atomically (temp file + `rename`, falling back to a plain write) and then re-read to
+/// verify the `llm` section carries `base_url` / `api_key` / `model`. An existing file that
+/// already has all three keys is never rewritten, so user edits are preserved.
 pub fn ensure_magpie_file(path: Option<&Path>) {
     let Some(p) = path else { return };
     if p.exists() {
+        if magpie_has_required_keys(p) {
+            return;
+        }
+        eprintln!(
+            "mingyue: magpie config {} is missing llm.{}, leaving it untouched",
+            p.display(),
+            MAGPIE_REQUIRED_KEYS.join("/llm.")
+        );
         return;
     }
-    if let Some(parent) = p.parent() {
-        let _ = fs::create_dir_all(parent);
+    let doc = json!({
+        "llm": {
+            "base_url": "",
+            "api_key": "",
+            "model": "",
+        },
+    });
+    let Ok(txt) = serde_json::to_string_pretty(&doc) else {
+        return;
+    };
+    if let Err(e) = wt_wo::atomic_write_str(p, &txt) {
+        eprintln!(
+            "mingyue: failed to create magpie config {}: {e}",
+            p.display()
+        );
+        return;
     }
-    let _ = fs::write(p, "{}\n");
+    if !magpie_has_required_keys(p) {
+        eprintln!(
+            "mingyue: magpie config {} created but llm keys did not verify",
+            p.display()
+        );
+    }
 }
 
 /// Extract `org` dictionary from loaded config.

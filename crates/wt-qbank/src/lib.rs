@@ -431,6 +431,14 @@ mod tests {
         let three = "公会有 60 人，参加采矿的有 30 人，参加伐木的有 28 人，参加钓鱼的有 25 人，同时参加采矿和伐木的有 12 人，同时参加伐木和钓鱼的有 10 人，同时参加采矿和钓鱼的有 9 人，三项都参加的有 4 人。请问三项都不参加的有多少人？";
         // union = (30+28+25) - (12+10+9) + 4 = 83 - 31 + 4 = 56 => none = 4
         assert_eq!(solve_incl_excl(three).as_deref(), Some("4"));
+
+        // Inconsistent inputs (a set larger than the total) must bail out, not emit nonsense.
+        let bad_two = "商会有 30 名行商，其中 48 人经营鲸木料，24 人经营船帆布，还有 8 人既不经营鲸木料也不经营船帆布。请问同时经营这两种货物的有多少人？";
+        assert_eq!(solve_incl_excl(bad_two), None);
+        let bad_three = "公会有 20 人，参加采矿的有 30 人，参加伐木的有 28 人，参加钓鱼的有 25 人，同时参加采矿和伐木的有 12 人，同时参加伐木和钓鱼的有 10 人，同时参加采矿和钓鱼的有 9 人，三项都参加的有 4 人。请问三项都不参加的有多少人？";
+        assert_eq!(solve_incl_excl(bad_three), None);
+        let bad_neither = "共有 40 户居民，会捕鱼的有 22 户，会造船的有 19 户，同时会捕鱼和造船的有 50 户。请问两样都不会的有多少户？";
+        assert_eq!(solve_incl_excl(bad_neither), None);
     }
 
     #[test]

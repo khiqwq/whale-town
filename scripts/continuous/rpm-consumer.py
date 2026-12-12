@@ -99,6 +99,7 @@ TEXT_CAP = 400
 PROMPT_CAP = 240
 EVIDENCE_CAP = 300
 MAX_JOBS = 20000
+LOCK_TIMEOUT_SEC = max(0.1, float(os.environ.get("RPM_LOCK_TIMEOUT_SEC", "10")))
 VERDICTS = ("applied", "rejected", "no-work")
 # Tags whose answers are repo findings (they must name a location).
 CODE_TAGS = ("code", "lint", "core", "test")
@@ -298,8 +299,20 @@ class FileLock:
     def __enter__(self) -> "FileLock":
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         self.fh = open(self.path, "a+")
-        fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX)
-        return self
+        # Bounded acquisition: a stuck holder must not hang the consumer forever.
+        deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+        while True:
+            try:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    self.fh.close()
+                    self.fh = None
+                    raise TimeoutError(
+                        f"could not acquire {self.path} within {LOCK_TIMEOUT_SEC}s"
+                    )
+                time.sleep(0.05)
 
     def __exit__(self, *exc: Any) -> None:
         if self.fh is not None:

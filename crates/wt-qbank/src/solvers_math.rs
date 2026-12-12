@@ -892,6 +892,13 @@ fn solve_three_sets(body: &str) -> Option<String> {
     if singles.len() < 3 || pairs.len() < 3 {
         return None;
     }
+    // Sanity: counts must be non-negative and no set/intersection may exceed the total.
+    if total < 0 || singles[..3].iter().any(|&v| v < 0 || v > total) {
+        return None;
+    }
+    if pairs[..3].iter().any(|&v| v < 0 || v > total) {
+        return None;
+    }
     let s1: i64 = singles[..3].iter().sum();
     let s2: i64 = pairs[..3].iter().sum();
 
@@ -904,9 +911,12 @@ fn solve_three_sets(body: &str) -> Option<String> {
 
     if let Some(c3) = all3_re.captures(body) {
         let s3 = c3.get(1)?.as_str().parse::<i64>().ok()?;
+        if s3 < 0 || s3 > total {
+            return None;
+        }
         let union = s1 - s2 + s3;
         let none = total - union;
-        if none < 0 {
+        if none < 0 || union > total {
             return None;
         }
         if ask_clause.contains("都不") {
@@ -917,9 +927,12 @@ fn solve_three_sets(body: &str) -> Option<String> {
         }
     } else if let Some(cn) = none3_re.captures(body) {
         let none = cn.get(1)?.as_str().parse::<i64>().ok()?;
+        if none < 0 || none > total {
+            return None;
+        }
         let union = total - none;
         let s3 = union - s1 + s2;
-        if s3 >= 0 && (ask_clause.contains("三项都") || ask_clause.contains("三种都")) {
+        if s3 >= 0 && s3 <= total && (ask_clause.contains("三项都") || ask_clause.contains("三种都")) {
             return Some(s3.to_string());
         }
     }
@@ -1035,6 +1048,15 @@ fn solve_two_sets(body: &str) -> Option<String> {
         _ => return None,
     };
 
+    // Sanity: parsed inputs must be non-negative and fit inside the stated total.
+    if count_a < 0
+        || count_b < 0
+        || total.is_some_and(|t| count_a > t || count_b > t)
+        || given_both.is_some_and(|b| b < 0)
+        || given_neither.is_some_and(|n| n < 0)
+    {
+        return None;
+    }
     if both < 0 || both > count_a.min(count_b) || union < count_a.max(count_b) {
         return None;
     }
