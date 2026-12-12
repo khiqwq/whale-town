@@ -5,7 +5,8 @@
 
 use futures::future::join_all;
 use mingyue_core::{
-    AgentTool, AppOptions, DirtyTracker, HubContext, MingyueApp, ToolScope, WorldCache,
+    inbox::Inbox, mock_game::MockWorld, mock_game::DEFAULT_DEMO_SLUGS, AgentTool, AppOptions,
+    DirtyTracker, HubContext, MingyueApp, Roster, ToolScope, WorldCache,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -754,17 +755,118 @@ fn test_brain_settings_clamp_persisted_values() {
     // `0` means "unlimited" (the scheduler resolves it to `UNLIMITED_PARALLEL_THINKERS`),
     // so it must survive the clamp instead of collapsing to a single worker.
     assert_eq!(clamp_parallel_thinkers(0), 0);
-    assert_eq!(clamp_parallel_thinkers(UNLIMITED_PARALLEL_THINKERS + 1), UNLIMITED_PARALLEL_THINKERS);
-    assert_eq!(clamp_parallel_thinkers(MAX_PARALLEL_THINKERS), MAX_PARALLEL_THINKERS);
-    assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
+    assert_eq!(
+        clamp_parallel_thinkers(UNLIMITED_PARALLEL_THINKERS + 1),
+        UNLIMITED_PARALLEL_THINKERS
+    );
+    assert_eq!(
+        clamp_parallel_thinkers(MAX_PARALLEL_THINKERS),
+        MAX_PARALLEL_THINKERS
+    );
+    assert_eq!(
+        clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS),
+        DEFAULT_PARALLEL_THINKERS
+    );
 
     // Documented default must itself be a valid (non-unlimited) worker count, so the
     // doc comment and the clamp agree.
     assert!((1..=UNLIMITED_PARALLEL_THINKERS).contains(&DEFAULT_PARALLEL_THINKERS));
-    assert_eq!(clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS), DEFAULT_PARALLEL_THINKERS);
+    assert_eq!(
+        clamp_parallel_thinkers(DEFAULT_PARALLEL_THINKERS),
+        DEFAULT_PARALLEL_THINKERS
+    );
 
     // `0` means "unlimited" for the hourly cap, so it must survive the clamp.
     assert_eq!(clamp_max_cycles_per_hour(0), DEFAULT_MAX_CYCLES_PER_HOUR);
     assert_eq!(clamp_max_cycles_per_hour(10_000), MAX_CYCLES_PER_HOUR);
-    assert_eq!(clamp_max_cycles_per_hour(MAX_CYCLES_PER_HOUR), MAX_CYCLES_PER_HOUR);
+    assert_eq!(
+        clamp_max_cycles_per_hour(MAX_CYCLES_PER_HOUR),
+        MAX_CYCLES_PER_HOUR
+    );
+}
+
+#[tokio::test]
+async fn test_inbox_thread_expired_cache_entry_is_not_a_cache_hit() {
+    use mingyue_core::mock_game::MockServer;
+    use mingyue_core::util::now_sec;
+    use wt_protocol::{ClientConfig, CredentialStore, WhaleClient};
+
+    let world = MockWorld::new(1.0);
+    let server = MockServer::start(world.clone()).await.expect("mock server");
+    let state_dir = TempCoreDir::new("inbox_thread_cache");
+    world.write_creds(&state_dir.path);
+
+    let me_slug = DEFAULT_DEMO_SLUGS[0].0.to_string();
+    let peer_slug = DEFAULT_DEMO_SLUGS[1].0.to_string();
+    // `MockWorld` mints rids as `res_demo{idx+1:06x}` in `DEFAULT_DEMO_SLUGS` order.
+    let rid_of = |slug: &str| {
+        let idx = DEFAULT_DEMO_SLUGS
+            .iter()
+            .position(|(s, ..)| *s == slug)
+            .expect("demo slug");
+        format!("res_demo{:06x}", idx + 1)
+    };
+    let my_rid = rid_of(&me_slug);
+    let peer_rid = rid_of(&peer_slug);
+
+    // Persist a warm snapshot so the roster knows our rid.
+    fs::write(
+        state_dir.path.join("roster_snapshots.json"),
+        serde_json::to_string(&json!({"ts": 0, "residents": {me_slug.clone(): {"rid": my_rid}}}))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let roster = Arc::new(Roster::new(
+        json!({}),
+        &[me_slug.clone()],
+        &state_dir.path,
+        Arc::new(DirtyTracker::new()),
+    ));
+    assert_eq!(
+        roster.get_resident(&me_slug).and_then(|r| r.rid),
+        Some(my_rid.clone())
+    );
+
+    let cred_store = Arc::new(CredentialStore::new(&state_dir.path));
+    let client = WhaleClient::new(
+        ClientConfig::default()
+            .with_base_url(server.base_url.clone())
+            .with_max_attempts(1),
+    )
+    .expect("client");
+    let inbox = Inbox::new(client, cred_store, roster);
+
+    // Prime the thread cache through the real code path (fills `Inbox::threads`).
+    let first = inbox.thread(&me_slug, &peer_rid, 50, 60.0).await;
+    assert_eq!(first.get("ok"), Some(&json!(true)), "priming call: {first}");
+    assert_eq!(
+        first.get("cached"),
+        None,
+        "first call must not be cached: {first}"
+    );
+
+    // With `max_age = f64::MAX` every entry counts as fresh, so the same call must
+    // now be served straight from `threads` (the branch under test is reachable).
+    let fresh = inbox.thread(&me_slug, &peer_rid, 50, f64::MAX).await;
+    assert_eq!(
+        fresh.get("cached"),
+        Some(&json!(true)),
+        "in-window entry should be a cache hit: {fresh}"
+    );
+
+    // `max_age = 0` makes the cached entry expired: must refetch, not hit.
+    let out = inbox.thread(&me_slug, &peer_rid, 50, 0.0).await;
+    assert_eq!(out.get("ok"), Some(&json!(true)), "got: {out}");
+    assert_ne!(
+        out.get("cached"),
+        Some(&json!(true)),
+        "expired cache entry must not be served as a cache hit: {out}"
+    );
+    // It must have been refetched and re-stamped with a fresh `fetched_at`.
+    let fetched_at = out.get("fetched_at").and_then(Value::as_f64).unwrap_or(0.0);
+    assert!(
+        fetched_at > now_sec() - 60.0,
+        "expected a refetch with a fresh fetched_at, got: {out}"
+    );
 }
