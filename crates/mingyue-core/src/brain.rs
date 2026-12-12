@@ -1354,6 +1354,9 @@ impl Brains {
             "llm_configured": configured,
             "demo_script": demo_script,
             "via": via,
+            // Which config layer won the three-key merge: the `magpie.json` overlay shadows
+            // the `mingyue.json` `llm` section whenever it is usable (`read_magpie`).
+            "llm_config_layer": if g.magpie_cfg.is_some() { "magpie" } else { "mingyue.json" },
             "model": model,
             "models": magpie_opts,
             "magpie_models": magpie_opts,

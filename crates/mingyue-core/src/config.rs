@@ -636,7 +636,7 @@ pub fn read_magpie(path: Option<&Path>) -> Option<MagpieOverlay> {
         .filter(|s| VALID_EFFORTS.contains(s))
         .map(str::to_string);
 
-    Some(MagpieOverlay {
+    let overlay = MagpieOverlay {
         base_url,
         api_key,
         model,
@@ -644,7 +644,30 @@ pub fn read_magpie(path: Option<&Path>) -> Option<MagpieOverlay> {
         via: "magpie".to_string(),
         lanes,
         default_effort,
-    })
+    };
+    // `eprintln!` (not `tracing`) because no tracing subscriber is installed in this workspace.
+    // Each field logs which layer wins: the `magpie.json` overlay shadows the `mingyue.json`
+    // `llm` section, so the winning layer is always "magpie" here; the losing layer is noted too.
+    // The key is never printed in full -- only a short prefix plus its length.
+    eprintln!(
+        "mingyue: llm.base_url: layer=magpie (shadows mingyue.json llm) value={}",
+        overlay.base_url
+    );
+    eprintln!(
+        "mingyue: llm.api_key: layer=magpie (shadows mingyue.json llm) value={}",
+        mask_api_key(&overlay.api_key)
+    );
+    eprintln!(
+        "mingyue: llm.model: layer=magpie (shadows mingyue.json llm) value={}",
+        overlay.model
+    );
+    Some(overlay)
+}
+
+/// Short, non-reversible fingerprint of an API key for logs: first 4 chars + length.
+fn mask_api_key(key: &str) -> String {
+    let prefix: String = key.chars().take(4).collect();
+    format!("{prefix}…(len={})", key.chars().count())
 }
 
 /// The three keys [`read_magpie`] requires before it accepts an overlay as usable.
