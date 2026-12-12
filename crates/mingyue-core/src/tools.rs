@@ -1593,6 +1593,11 @@ fn may_read_inbox(ctx: &HubContext, lane: &str, slug: &str) -> Option<String> {
     };
     if !matches!(lane, "hub" | "dip" | "ledger") && r.lane != lane {
         let lname = ctx.roster.lane_name(&r.lane);
+        // 越线读邮箱被拒：留痕便于排查越权/误配
+        eprintln!(
+            "[may_read_inbox] 拒绝越线读取 slug={slug} 请求lane={lane} 所属lane={}",
+            r.lane
+        );
         return Some(format!("{slug} 归「{lname}」管：请那条线、外交或总账去看"));
     }
     None
