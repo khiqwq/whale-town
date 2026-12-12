@@ -696,10 +696,7 @@ impl HubContext {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter(|c| {
-                        c.get("is_public").and_then(Value::as_bool) == Some(true)
-                            || c.get("is_owner").and_then(Value::as_bool) == Some(true)
-                    })
+                    .filter(|c| is_visible_or_owned(c))
                     .cloned()
                     .collect()
             })
@@ -710,10 +707,7 @@ impl HubContext {
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
-                    .filter(|w| {
-                        w.get("is_public").and_then(Value::as_bool) == Some(true)
-                            || w.get("is_owner").and_then(Value::as_bool) == Some(true)
-                    })
+                    .filter(|w| is_visible_or_owned(w))
                     .cloned()
                     .collect()
             })
@@ -1896,6 +1890,12 @@ impl HubContext {
             "response": last_step.as_ref().and_then(|s| s.get("response")),
         })
     }
+}
+
+/// 公共可见或归本队所有：用于船队/沉船等条目的可见性过滤。
+pub fn is_visible_or_owned(v: &Value) -> bool {
+    v.get("is_public").and_then(Value::as_bool) == Some(true)
+        || v.get("is_owner").and_then(Value::as_bool) == Some(true)
 }
 
 pub fn extract_list(val: &Value, keys: &[&str]) -> Vec<Value> {
