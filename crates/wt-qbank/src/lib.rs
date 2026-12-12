@@ -99,14 +99,18 @@ impl SolverRegistry {
 
     /// Register a custom deterministic solver evaluated before built-in solvers.
     pub fn register(&self, name: impl Into<String>, func: SolverFn) {
+        let name = name.into();
         let mut guard = self
             .custom_high_priority
             .write()
             .unwrap_or_else(|e| e.into_inner());
-        guard.push(RegisteredSolver {
-            name: name.into(),
-            func,
-        });
+        // Reject duplicate names: `solve_with_kind` runs every entry in order, so a
+        // second registration under the same name would burn cycles for no gain.
+        if guard.iter().any(|s| s.name == name) {
+            eprintln!("wt-qbank: duplicate solver name {name:?} ignored");
+            return;
+        }
+        guard.push(RegisteredSolver { name, func });
     }
 
     /// Attempt to deterministically solve `prompt`, returning `(answer, solver_kind)` on hit.
