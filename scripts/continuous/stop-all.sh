@@ -107,8 +107,10 @@ pkill -f "$RUNTIME/git-sync-loop.sh" 2>/dev/null || true
 pkill -f "$ROOT/scripts/continuous/git-sync-loop.sh" 2>/dev/null || true
 pkill -f "$RUNTIME/tailscale-keepalive.sh" 2>/dev/null || true
 pkill -f "$ROOT/scripts/continuous/tailscale-keepalive.sh" 2>/dev/null || true
-# Catch relative invocations such as `sudo bash .runtime/tailscale-keepalive.sh`.
-pkill -f 'tailscale-keepalive\.sh' 2>/dev/null || true
+# Catch relative invocations such as `sudo bash .runtime/tailscale-keepalive.sh`
+# without matching an unrelated same-named script elsewhere on the host.
+pkill -f "\.runtime/tailscale-keepalive\.sh" 2>/dev/null || true
+pkill -f "scripts/continuous/tailscale-keepalive\.sh" 2>/dev/null || true
 pkill -f 'target/release/mingyue' 2>/dev/null || true
 
 # Publish status.json atomically (tmp + rename): a failed or timed-out write
