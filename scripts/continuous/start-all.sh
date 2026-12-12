@@ -82,9 +82,28 @@ if [[ -f "$RUNTIME/supervisor.pid" ]]; then
 fi
 
 nohup "$RUNTIME/supervisor.sh" >>"$RUNTIME/logs/supervisor.log" 2>&1 &
-echo $! >"$RUNTIME/supervisor.pid"
-sleep 2
-echo "[start-all] supervisor_pid=$(cat "$RUNTIME/supervisor.pid")"
+launch_pid=$!
+echo "$launch_pid" >"$RUNTIME/supervisor.pid"
+# supervisor.sh rewrites supervisor.pid with its own $$ after taking the lock
+# (line 24).  Wait until that happens and the pid is alive; a pid that equals
+# our $! may be a launcher still starting up, so don't report success on it.
+ok=0
+for _ in $(seq 1 20); do
+  sup_pid=$(cat "$RUNTIME/supervisor.pid" 2>/dev/null || true)
+  if [[ -n "$sup_pid" && "$sup_pid" != "$launch_pid" ]] && alive "$sup_pid" "supervisor.sh"; then
+    ok=1
+    break
+  fi
+  if ! kill -0 "$launch_pid" 2>/dev/null && [[ -z "$sup_pid" || "$sup_pid" == "$launch_pid" ]]; then
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$ok" -ne 1 ]]; then
+  echo "[start-all] supervisor failed to start (see $RUNTIME/logs/supervisor.log)" >&2
+  exit 1
+fi
+echo "[start-all] supervisor_pid=$sup_pid"
 # nudge status
 python3 - <<'PY' >"$RUNTIME/status.json" || true
 import json,time,pathlib
