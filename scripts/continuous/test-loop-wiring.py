@@ -176,8 +176,19 @@ def test_status_json():
         )
         assert proc.returncode == 0, proc.stderr[-400:]
         data = json.loads((Path(tmp) / ".runtime" / "status.json").read_text())
-        for key in ("ok", "rpm_paused", "dsh_workers_alive", "focus_age_sec"):
+        for key in ("ok", "rpm_paused", "dsh_workers_alive", "focus_age_sec",
+                    "dsh_workers_stale", "dsh_workers_stale_threshold_sec",
+                    "dsh_workers_stale_detail"):
             assert key in data, key
+        # Stale detection must be observable: the threshold is published and the
+        # detail list is always a list whose length matches the counter.
+        assert data["dsh_workers_stale_threshold_sec"] == 20 * 60
+        assert isinstance(data["dsh_workers_stale_detail"], list)
+        assert len(data["dsh_workers_stale_detail"]) == data["dsh_workers_stale"]
+        for row in data["dsh_workers_stale_detail"]:
+            for key in ("name", "pid", "logp", "age_sec", "threshold_sec", "reason"):
+                assert key in row, key
+            assert row["reason"] in ("no_log", "age_exceeded")
 
 
 def main() -> int:
