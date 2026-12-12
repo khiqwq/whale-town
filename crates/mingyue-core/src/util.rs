@@ -254,7 +254,11 @@ pub fn json_compact_bytes<T: serde::Serialize + ?Sized>(value: &T) -> Vec<u8> {
 pub fn lock_file(path: &Path, exclusive: bool) -> Option<File> {
     use std::os::unix::io::AsRawFd;
     let file = File::open(path).ok()?;
-    let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+    let op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
     // SAFETY: `fd` is owned by `file`, kept alive until the returned handle is dropped.
     if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
         Some(file)

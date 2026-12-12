@@ -145,11 +145,7 @@ impl Drop for LaneCycleGuard {
 }
 
 impl Brains {
-    pub fn new(
-        ctx: Arc<HubContext>,
-        tools: Arc<ToolRegistry>,
-        no_llm: bool,
-    ) -> Arc<Self> {
+    pub fn new(ctx: Arc<HubContext>, tools: Arc<ToolRegistry>, no_llm: bool) -> Arc<Self> {
         let brain_file = ctx.state_dir.join("brain.json");
         let saved = read_json_file(&brain_file).unwrap_or_else(|| json!({}));
         let parallel_thinkers = saved
@@ -383,9 +379,7 @@ impl Brains {
             } else {
                 g.base_llm.clone()
             };
-            let eff = Some(
-                crate::llm::wire_reasoning_effort(lane_effort.as_deref()).to_string(),
-            );
+            let eff = Some(crate::llm::wire_reasoning_effort(lane_effort.as_deref()).to_string());
             return (Some(client), eff);
         }
 
@@ -540,7 +534,10 @@ impl Brains {
                 entry.next_run = due;
             }
             let r_trim = reason.trim();
-            if !r_trim.is_empty() && entry.wake_reasons.len() < 12 && !entry.wake_reasons.iter().any(|x| x == r_trim) {
+            if !r_trim.is_empty()
+                && entry.wake_reasons.len() < 12
+                && !entry.wake_reasons.iter().any(|x| x == r_trim)
+            {
                 entry.wake_reasons.push(r_trim.to_string());
             }
         }
@@ -1034,7 +1031,13 @@ impl Brains {
             };
 
             let (mut assistant_msg, call_usage) = llm
-                .chat(&messages, pass_tools, choice_mode, effort, Some(&session_tag))
+                .chat(
+                    &messages,
+                    pass_tools,
+                    choice_mode,
+                    effort,
+                    Some(&session_tag),
+                )
                 .await
                 .map_err(|e| e.0)?;
 
@@ -1111,8 +1114,7 @@ impl Brains {
                     let slice = &parsed_calls[i..j];
                     if slice.len() >= 2 {
                         let futs = slice.iter().map(|(_, name, args, _)| {
-                            self.tools
-                                .call(&self.ctx, lane, name, args.clone(), &actor)
+                            self.tools.call(&self.ctx, lane, name, args.clone(), &actor)
                         });
                         let outputs = join_all(futs).await;
                         for ((call_id, _, _, _), out) in slice.iter().zip(outputs) {
@@ -1169,12 +1171,7 @@ impl Brains {
     }
 
     /// Deterministic offline `DemoScript` when running `mingyue --demo` without an LLM key.
-    async fn run_demo_script_turn(
-        &self,
-        lane: &str,
-        lname: &str,
-        wake_reason: &str,
-    ) -> String {
+    async fn run_demo_script_turn(&self, lane: &str, lname: &str, wake_reason: &str) -> String {
         let turn = {
             let mut g = self.inner.write();
             let c = g.demo_turn_counts.entry(lane.to_string()).or_insert(0);
@@ -1188,8 +1185,14 @@ impl Brains {
                     // `set_lane_focus` overwrites (and persists to assignments.json), so the
                     // demo script must not clobber a focus that business lanes already have.
                     let demo_focus = [
-                        ("farm", "优先收获成熟土豆与小麦，保种≥3粒，余粮送厨长烤制盐烤土豆。"),
-                        ("shop", "盯紧 3,3 挂单亭求购与本区行商单，保持商业考核有效。"),
+                        (
+                            "farm",
+                            "优先收获成熟土豆与小麦，保种≥3粒，余粮送厨长烤制盐烤土豆。",
+                        ),
+                        (
+                            "shop",
+                            "盯紧 3,3 挂单亭求购与本区行商单，保持商业考核有效。",
+                        ),
                     ];
                     let mut set_lanes = Vec::new();
                     let mut kept_lanes = Vec::new();
@@ -1220,7 +1223,11 @@ impl Brains {
                     } else {
                         format!(
                             "演示中枢首轮巡盘完成：已下发重点 {}；{} 已有业务线重点，保留未覆盖。",
-                            if set_lanes.is_empty() { "（无）".to_string() } else { set_lanes.join("、") },
+                            if set_lanes.is_empty() {
+                                "（无）".to_string()
+                            } else {
+                                set_lanes.join("、")
+                            },
                             kept_lanes.join("、")
                         )
                     }
@@ -1258,7 +1265,9 @@ impl Brains {
                         )
                         .await;
                 }
-                format!("演示「{lname}」第 {turn} 轮例行值守与意图更新完成（原因：{wake_reason}）。")
+                format!(
+                    "演示「{lname}」第 {turn} 轮例行值守与意图更新完成（原因：{wake_reason}）。"
+                )
             }
             _ => format!("演示「{lname}」巡检正常（原因：{wake_reason}）。"),
         };
@@ -1285,11 +1294,7 @@ impl Brains {
             .and_then(Value::as_u64)
             .unwrap_or(8);
         let g = self.inner.read();
-        let cycles_last_hour = g
-            .cycle_log
-            .iter()
-            .filter(|&&ts| now - ts <= 3600.0)
-            .count();
+        let cycles_last_hour = g.cycle_log.iter().filter(|&&ts| now - ts <= 3600.0).count();
 
         let (via, model, base_url, configured, magpie_opts, magpie_def_eff) =
             if let Some(ref mg) = g.magpie_cfg {
@@ -1402,7 +1407,16 @@ async fn compress_journal_with_llm(
         json!({"role": "system", "content": "你是简练的团队档案员，只输出合并后的摘要正文。"}),
         json!({"role": "user", "content": prompt}),
     ];
-    let (resp, _) = llm.chat(&msgs, &[], None, Some(crate::llm::DEFAULT_REASONING_EFFORT), None).await.ok()?;
+    let (resp, _) = llm
+        .chat(
+            &msgs,
+            &[],
+            None,
+            Some(crate::llm::DEFAULT_REASONING_EFFORT),
+            None,
+        )
+        .await
+        .ok()?;
     resp.get("content")
         .and_then(Value::as_str)
         .map(|s| s.trim().to_string())
@@ -1479,7 +1493,10 @@ mod tests {
         {
             let g = app.brains.inner.read();
             let entry = g.schedules.get(lane).expect("farm schedule");
-            assert!(!entry.running, "aborted cycle must release the running flag");
+            assert!(
+                !entry.running,
+                "aborted cycle must release the running flag"
+            );
             assert!(
                 entry.next_run > now_sec(),
                 "aborted cycle must move a stale due time out of the hot path"

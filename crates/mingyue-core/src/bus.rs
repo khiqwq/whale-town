@@ -41,9 +41,7 @@ pub struct Bus {
 
 impl std::fmt::Debug for Bus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Bus")
-            .field("seq", &self.seq())
-            .finish()
+        f.debug_struct("Bus").field("seq", &self.seq()).finish()
     }
 }
 
@@ -175,7 +173,11 @@ impl Bus {
                     if let Some(parent) = path.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    g.fh = OpenOptions::new().create(true).append(true).open(&path).ok();
+                    g.fh = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&path)
+                        .ok();
                 }
                 if let Some(ref mut f) = g.fh {
                     if let Ok(line) = serde_json::to_string(&ev) {
@@ -311,13 +313,23 @@ mod tests {
         bus.emit("wo.done", "fresh", Some("hub"), None, None, None);
 
         let fresh = fs::read_to_string(&path).unwrap();
-        assert!(fresh.contains("fresh"), "new emit must land in events.jsonl, got {fresh:?}");
+        assert!(
+            fresh.contains("fresh"),
+            "new emit must land in events.jsonl, got {fresh:?}"
+        );
         let rotated = fs::read_to_string(path.with_extension("jsonl.1")).unwrap();
-        assert!(!rotated.contains("fresh"), "new emit must not land in rotated log");
+        assert!(
+            !rotated.contains("fresh"),
+            "new emit must not land in rotated log"
+        );
         // The restored tail is the single new event: the old line is outside the
         // 4MB window, so it is neither resurrected nor duplicated.
         let evs = bus.after(0, 10, None, None);
-        assert_eq!(evs.len(), 1, "restored tail must not be duplicated: {evs:?}");
+        assert_eq!(
+            evs.len(),
+            1,
+            "restored tail must not be duplicated: {evs:?}"
+        );
         assert_eq!(evs[0]["text"], "fresh");
     }
 
