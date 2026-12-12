@@ -32,7 +32,14 @@ pub struct Memory {
 impl Memory {
     pub fn new(state_dir: &Path, dirty: Arc<DirtyTracker>) -> Self {
         let dir = state_dir.join("memory");
-        let _ = fs::create_dir_all(&dir);
+        // Don't swallow this: a missing/unwritable directory is otherwise only noticed per-lane
+        // at save time, and the failure has to be traceable back to the bad `state_dir`.
+        if let Err(err) = fs::create_dir_all(&dir) {
+            eprintln!(
+                "mingyue: failed to create memory dir {}: {err}",
+                dir.display()
+            );
+        }
         Self {
             dir,
             cache: Mutex::new(BTreeMap::new()),
