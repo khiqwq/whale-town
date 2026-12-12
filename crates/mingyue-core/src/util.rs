@@ -242,16 +242,33 @@ pub fn read_json_file(path: &Path) -> Option<Value> {
 }
 
 /// Tail-read at most `tail_bytes` from a `.jsonl` file and parse up to the last `max_lines` valid JSON values.
+///
+/// Convenience wrapper over [`read_tail_jsonl_result`] for startup paths that treat a read
+/// failure as "no data"; the failure is logged so it is not silently swallowed.
 pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Value> {
-    if tail_bytes == 0 || max_lines == 0 {
-        return Vec::new();
+    match read_tail_jsonl_result(path, tail_bytes, max_lines) {
+        Ok(vals) => vals,
+        Err(err) => {
+            eprintln!("[util] read_tail_jsonl failed path={} err={err}", path.display());
+            Vec::new()
+        }
     }
-    let Ok(mut file) = File::open(path) else {
-        return Vec::new();
-    };
-    let size = file.metadata().map(|m| m.len()).unwrap_or(0);
+}
+
+/// Tail-read at most `tail_bytes` from a `.jsonl` file, propagating I/O errors so callers can
+/// distinguish "no data" (`Ok(empty)`) from "read failed" (`Err`).
+pub fn read_tail_jsonl_result(
+    path: &Path,
+    tail_bytes: u64,
+    max_lines: usize,
+) -> std::io::Result<Vec<Value>> {
+    if tail_bytes == 0 || max_lines == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(path)?;
+    let size = file.metadata()?.len();
     if size == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut discard_partial = false;
     if size > tail_bytes {
@@ -259,29 +276,22 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
         if start > 0 {
             // Peek the byte just before the window. If it is a newline, `start` is an
             // exact record boundary and the first line must NOT be discarded.
-            if file.seek(SeekFrom::Start(start - 1)).is_err() {
-                return Vec::new();
-            }
+            file.seek(SeekFrom::Start(start - 1))?;
             let mut prev = [0u8; 1];
-            if file.read_exact(&mut prev).is_err() {
-                return Vec::new();
-            }
+            file.read_exact(&mut prev)?;
             discard_partial = prev[0] != b'\n';
         }
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            return Vec::new();
-        }
+        file.seek(SeekFrom::Start(start))?;
     }
     let mut reader = BufReader::new(file);
     if discard_partial {
-        // Discard only the truncated first line.
+        // Discard only the truncated first line. Hitting EOF here is benign (the window
+        // held no complete record), so only real I/O errors propagate.
         let mut discard = Vec::new();
-        let _ = reader.read_until(b'\n', &mut discard);
+        reader.read_until(b'\n', &mut discard)?;
     }
     let mut buf = Vec::new();
-    if reader.read_to_end(&mut buf).is_err() {
-        return Vec::new();
-    }
+    reader.read_to_end(&mut buf)?;
     let text = String::from_utf8_lossy(&buf);
     // Walk backwards and parse only the newest `max_lines` non-empty lines. This avoids
     // allocating a `Vec<&str>` for the whole 4 MB tail during bus startup.
@@ -300,7 +310,7 @@ pub fn read_tail_jsonl(path: &Path, tail_bytes: u64, max_lines: usize) -> Vec<Va
         }
     }
     out.reverse();
-    out
+    Ok(out)
 }
 
 /// Current epoch time in fractional seconds.
@@ -444,6 +454,21 @@ mod tests {
         assert!(read_tail_jsonl(&path, 4096, 0).is_empty());
 
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
+    }
+
+    #[test]
+    fn read_tail_jsonl_result_distinguishes_missing_from_empty() {
+        let dir = temp_jsonl("result-err", "").parent().expect("parent").to_path_buf();
+        let missing = dir.join("missing.jsonl");
+        assert!(read_tail_jsonl_result(&missing, 4096, 10).is_err());
+        // The logging wrapper still degrades to "no data" for existing callers.
+        assert!(read_tail_jsonl(&missing, 4096, 10).is_empty());
+
+        let empty = dir.join("empty.jsonl");
+        std::fs::write(&empty, "").expect("write empty");
+        assert_eq!(read_tail_jsonl_result(&empty, 4096, 10).expect("empty file is Ok").len(), 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
