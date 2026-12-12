@@ -411,6 +411,11 @@ fn test_ast_parser_and_all_namespaces_including_subusers_and_custom() {
         .contains("前置断言里不能用"));
     assert!(CompiledAssertion::compile("10 < me.hunger < 500", false).is_err());
     assert!(CompiledAssertion::compile("unknown_ns.foo == 1", false).is_err());
+    // Empty subscript gets its own message instead of the generic "only string/int" one.
+    assert!(CompiledAssertion::compile("me[] == 1", false)
+        .unwrap_err()
+        .to_string()
+        .contains("下标不能为空"));
 }
 
 /// `ListingSnapshot::gone_default` must only set `status = "GONE"`; every other field stays
