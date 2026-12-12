@@ -285,6 +285,11 @@ mod tests {
         assert!(is_live(&live, 100));
         assert!(!is_live(&expired, 100));
         assert!(is_live(&no_exp, 100), "no expiry means still answerable");
+        // Boundary: the snapshot expires *at* `expires_at` (`exp > now`, i.e.
+        // not-live for `exp == now`), matching `expired_unfinished_is_counted_not_marked`.
+        let at_boundary = sample(Some(100));
+        assert!(!is_live(&at_boundary, 100), "expires_at == now is expired");
+        assert!(is_live(&at_boundary, 99));
         assert!(is_unfinished(&live));
         let mut answered = live.clone();
         answered.insert(STATE_KEY.into(), json!(STATE_ANSWERED));
