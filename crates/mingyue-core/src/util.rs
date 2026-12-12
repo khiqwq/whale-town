@@ -96,6 +96,11 @@ pub fn resolve_writable_data_dir(candidate: PathBuf, override_dir: Option<PathBu
             let _ = std::fs::remove_file(&probe_file);
             return candidate;
         }
+        // Not silent: no tracing subscriber is installed in this workspace, so `eprintln!` is the
+        // only sink that actually reaches the operator when the preferred data dir is read-only.
+        eprintln!(
+            "mingyue: write probe failed for data dir {probe_dir:?}; falling back to an alternate location"
+        );
     }
 
     #[cfg(target_os = "windows")]
