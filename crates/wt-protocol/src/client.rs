@@ -719,10 +719,12 @@ impl WhaleClient {
         } else {
             format!("/{path}")
         };
-        let url = format!("{}{}", self.live_base_url.read(), norm_path);
 
         for attempt in 0..max_attempts {
             let tries = attempt + 1;
+            // Read the live base URL per attempt and release the guard immediately,
+            // so a base-URL update is never blocked by an in-flight request.
+            let url = format!("{}{}", self.live_base_url.read(), norm_path);
             let mut req = self.http.request(method.clone(), &url);
 
             if let Some(q) = query {
