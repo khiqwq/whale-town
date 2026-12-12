@@ -155,10 +155,37 @@ whale_load_env() {
   local _had_u=0
   [[ -o nounset ]] && _had_u=1
 
-  _whale_source_env_file "$RUNTIME/env"
-
-  # A failed default is reported (and counted) but never aborts the caller.
-  _whale_apply_defaults || true
+  # Serialise concurrent loaders against a writer that replaces "$RUNTIME/env"
+  # mid-read.  The lock MUST be taken in this shell (fd 9): a `flock ... source`
+  # subshell would only export the variables into that subshell.  Bounded wait;
+  # a missing flock or a timed-out lock just proceeds unlocked.
+  local _locked=0
+  if command -v flock >/dev/null 2>&1 && mkdir -p "$RUNTIME" 2>/dev/null &&
+    : >>"$RUNTIME/env.lock" 2>/dev/null; then
+    exec 9>>"$RUNTIME/env.lock"
+    if flock -w 2 9; then _locked=1; fi
+  fi
+  # Load in a subshell (flock inherits fd 9, so it holds the lock) that prints
+  # `KEY=%q` for every exported variable.  A plain `( source ... )` subshell
+  # would lose the variables; an in-process `source` is unsafe because the real
+  # "$RUNTIME/env" may legitimately carry `set +e`, which would make the
+  # release below fail and the `set -e` caller skip everything after it.
+  local _env_dump=""
+  _env_dump=$(
+    set +u +e
+    _whale_source_env_file "$RUNTIME/env"
+    # A failed default is reported (and counted) but never aborts the caller.
+    _whale_apply_defaults || true
+    local _v
+    for _v in $(compgen -e); do
+      printf '%s=%q\n' "$_v" "${!_v}"
+    done
+  ) || _env_dump=""
+  if (( _locked )); then flock -u 9; fi
+  exec 9>&- 2>/dev/null || true
+  if [[ -n "$_env_dump" ]]; then
+    eval "$_env_dump"
+  fi
 
   # --- reasoning waste guard -----------------------------------------------
   # CodeFlow DeepSeek-V4.1-Flash treats an omitted reasoning_effort (and
