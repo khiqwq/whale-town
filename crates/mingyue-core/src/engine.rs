@@ -2378,4 +2378,23 @@ mod verb_label_tests {
     fn unknown_verb_falls_back_to_itself() {
         assert_eq!(verb_label("no_such_verb"), "no_such_verb");
     }
+
+    #[test]
+    fn describe_steps_qty_only_counts_json_integers() {
+        // `qty` is validated as an integer by the verb registry (`ParamType::IntRange`
+        // / `IntPos` reject `"3"` and `3.5` at lint time), so only `as_i64` values
+        // can reach a linted order. Non-integer payloads would come from an
+        // un-linted path; the summary then simply omits the multiplier instead of
+        // inventing a rounded number. Pin that contract.
+        let int = describe_steps(&[json!({"harvest": {"grid": 12, "qty": 3}})]);
+        assert!(int.contains("×3"), "integer qty should render: {int}");
+
+        for bad in [json!(3.5), json!("3")] {
+            let out = describe_steps(&[json!({"harvest": {"grid": 12, "qty": bad}})]);
+            assert!(
+                !out.contains('×'),
+                "non-integer qty must not render a multiplier: {out}"
+            );
+        }
+    }
 }
