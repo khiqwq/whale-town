@@ -84,6 +84,7 @@ status_json() {
     if (( timed_out )); then
       log "tailscale status timed out"
     fi
+    TS_JSON=""
     return 1
   fi
   TS_JSON="$out"
@@ -91,7 +92,11 @@ status_json() {
 }
 
 parse_status() {
-  printf '%s' "$TS_JSON" | python3 -c '
+  # Take a local handle and drop the global immediately so the (potentially
+  # large) status JSON is not retained across loop iterations.
+  local j="${TS_JSON:-}"
+  TS_JSON=""
+  printf '%s' "$j" | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
@@ -103,6 +108,7 @@ online = state == "Running" or bool(self_.get("Online"))
 print("online" if online else "offline")
 print(state)
 ' 2>/dev/null
+  unset j
 }
 
 serve_present() {
