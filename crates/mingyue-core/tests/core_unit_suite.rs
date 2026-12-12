@@ -741,3 +741,19 @@ async fn test_v151_rubber_guardrails_crowding_hint_and_expedition_specs() {
 
     app.shutdown();
 }
+
+#[test]
+fn test_dedup_listings_first_wins_and_keeps_idless() {
+    let rows = vec![
+        json!({"id": "L1", "src": "mine"}),
+        json!({"id": "L2", "src": "mine"}),
+        json!({"id": "L1", "src": "scan"}),
+        json!({"id": null, "src": "anon"}),
+        json!({"id": null, "src": "anon2"}),
+    ];
+    let out = mingyue_core::context::dedup_listings(rows);
+    assert_eq!(out.len(), 4);
+    assert_eq!(out[0]["src"], json!("mine"));
+    assert_eq!(out[2]["src"], json!("anon"));
+    assert_eq!(out[3]["src"], json!("anon2"));
+}

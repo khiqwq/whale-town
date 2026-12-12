@@ -1022,16 +1022,7 @@ impl HubContext {
             .filter_map(|r| r.rid)
             .collect();
 
-        let mut seen_ls_ids = HashSet::new();
-        let compacted: Vec<Value> = listings
-            .iter()
-            .map(compact_listing)
-            .filter(|x| {
-                x.get("id")
-                    .and_then(Value::as_str)
-                    .map_or(true, |id| seen_ls_ids.insert(id.to_string()))
-            })
-            .collect();
+        let compacted: Vec<Value> = dedup_listings(listings.iter().map(compact_listing));
 
         // Guard against race where `slug` moved to another block between `scan_block` and `/trade-post/listings`!
         let inferred_block = compacted.iter().find_map(|x| {
@@ -1048,38 +1039,31 @@ impl HubContext {
             self.world.sweep_soon(&slug, false);
         }
 
-        let mut ours_seen: HashSet<String> = HashSet::new();
-        let mut ours_ls: Vec<Value> = Vec::new();
-        for x in mine_compacted {
-            let is_new = x
-                .get("id")
-                .and_then(Value::as_str)
-                .map_or(true, |id| ours_seen.insert(id.to_string()));
-            if is_new {
-                ours_ls.push(x);
-            }
+        // Track our sellers as active in this block (idempotent: `HashSet` insert under one write lock).
+        let ours_slugs: Vec<String> = compacted
+            .iter()
+            .filter_map(|x| x.get("seller_id").and_then(Value::as_str))
+            .filter(|sid| ours_rids.contains(*sid))
+            .filter_map(|sid| self.cred_store.slug_of_rid(sid))
+            .collect();
+        if !ours_slugs.is_empty() {
+            self.world
+                .active_sellers_by_block
+                .write()
+                .entry(effective_block.to_string())
+                .or_default()
+                .extend(ours_slugs);
         }
-        for x in &compacted {
-            if let Some(sid) = x.get("seller_id").and_then(Value::as_str) {
-                if ours_rids.contains(sid) {
-                    if let Some(sl) = self.cred_store.slug_of_rid(sid) {
-                        self.world
-                            .active_sellers_by_block
-                            .write()
-                            .entry(effective_block.to_string())
-                            .or_default()
-                            .insert(sl);
-                    }
-                    let is_new = x
-                        .get("id")
+        let ours_ls: Vec<Value> = dedup_listings(
+            mine_compacted
+                .iter()
+                .chain(compacted.iter().filter(|x| {
+                    x.get("seller_id")
                         .and_then(Value::as_str)
-                        .map_or(true, |id| ours_seen.insert(id.to_string()));
-                    if is_new {
-                        ours_ls.push(x.clone());
-                    }
-                }
-            }
-        }
+                        .map_or(false, |sid| ours_rids.contains(sid))
+                }))
+                .cloned(),
+        );
         // Always pin ALL `our_listings` at the very top so large central hubs (`3,3` 900+ listings)
         // never truncate our team's active orders, then append up to 250 external listings!
         let mut kept: Vec<Value> = ours_ls.clone();
@@ -1960,6 +1944,18 @@ pub fn compact_listing(x: &Value) -> Value {
         }
     }
     out
+}
+
+/// Order-preserving first-wins dedup of compacted listings by listing `id` (id-less rows kept).
+pub fn dedup_listings(rows: impl IntoIterator<Item = Value>) -> Vec<Value> {
+    let mut seen: HashSet<String> = HashSet::new();
+    rows.into_iter()
+        .filter(|x| {
+            x.get("id")
+                .and_then(Value::as_str)
+                .map_or(true, |id| seen.insert(id.to_string()))
+        })
+        .collect()
 }
 
 pub fn compact_merchant(m: &Value) -> Value {
