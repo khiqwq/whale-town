@@ -335,12 +335,21 @@ def load_advisories(now: float) -> list[dict[str, Any]]:
     """
     if not env_flag("RPM_CONSUMER_ADVISORIES", True):
         return []
+    # Read under a shared flock: the hammer's rotate rewrites this file in
+    # place via os.replace, so an unlocked read can race a half-written tail.
+    # FileNotFoundError is an OSError and stays handled below.
     try:
-        age = file_age_sec(ADVISORIES_PATH)
-        if age is None or age > MAX_AGE_SEC:
-            return []
         fh = open(ADVISORIES_PATH, encoding="utf-8", errors="replace")
     except OSError:
+        return []
+    try:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+        age = file_age_sec(ADVISORIES_PATH)
+        if age is None or age > MAX_AGE_SEC:
+            fh.close()
+            return []
+    except OSError:
+        fh.close()
         return []
     items: list[dict[str, Any]] = []
     seen: set[str] = set()
