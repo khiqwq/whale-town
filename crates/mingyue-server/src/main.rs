@@ -147,13 +147,78 @@ enum WoSubcommand {
     },
 }
 
-fn to_launch_opts(a: ServeArgs) -> ServeLaunchOptions {
-    let repo_root = a
-        .repo_root
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-    ServeLaunchOptions {
+impl Cli {
+    /// Top-level serve flags, or the `serve` subcommand's flags when present.
+    fn serve_flags_ref(&self) -> &ServeArgs {
+        match &self.command {
+            Some(Commands::Serve(args)) => args,
+            _ => &self.serve_flags,
+        }
+    }
+}
+
+/// Reject contradictory serve flags before any business logic runs.
+fn validate_serve_args(a: &ServeArgs) -> Result<(), String> {
+    if a.demo && a.live {
+        return Err("--demo 与 --live 互斥，不能同时指定".into());
+    }
+    if a.demo_speed.is_nan() {
+        return Err("--demo-speed 不能为 NaN".into());
+    }
+    // Resolve paths up front so a bad `--data-dir` / `--repo-root` surfaces here with the flag name,
+    // instead of as an opaque I/O error deep inside `MingyueApp::start`.
+    resolve_repo_root(a.repo_root.as_ref())?;
+    if let Some(d) = &a.data_dir {
+        resolve_data_dir(d)?;
+    }
+    Ok(())
+}
+
+/// Current dir when `--repo-root` is absent, otherwise the given path; must exist and be a directory.
+fn resolve_repo_root(arg: Option<&PathBuf>) -> Result<PathBuf, String> {
+    match arg {
+        Some(p) => {
+            if !p.exists() {
+                return Err(format!("--repo-root 不存在: {}", p.display()));
+            }
+            if !p.is_dir() {
+                return Err(format!("--repo-root 不是目录: {}", p.display()));
+            }
+            Ok(p.clone())
+        }
+        None => std::env::current_dir().map_err(|e| format!("无法获取当前工作目录: {e}")),
+    }
+}
+
+/// Normalize `--data-dir`: a relative path is anchored to the current dir and must point at an
+/// existing directory or a not-yet-existing path whose parent exists.
+fn resolve_data_dir(p: &std::path::Path) -> Result<PathBuf, String> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("无法解析 --data-dir 的相对路径: {e}"))?
+            .join(p)
+    };
+    if abs.exists() {
+        if !abs.is_dir() {
+            return Err(format!("--data-dir 已存在但不是目录: {}", abs.display()));
+        }
+    } else if !abs.parent().map_or(false, |parent| parent.is_dir()) {
+        return Err(format!(
+            "--data-dir 的父目录不存在，无法创建: {}",
+            abs.display()
+        ));
+    }
+    Ok(abs)
+}
+
+fn to_launch_opts(a: ServeArgs) -> Result<ServeLaunchOptions, String> {
+    let repo_root = resolve_repo_root(a.repo_root.as_ref())?;
+    let data_dir = a.data_dir.as_ref().map(|d| resolve_data_dir(d)).transpose()?;
+    Ok(ServeLaunchOptions {
         repo_root,
-        data_dir: a.data_dir,
+        data_dir,
         host: a.host,
         port: a.port,
         demo: a.demo,
@@ -163,25 +228,41 @@ fn to_launch_opts(a: ServeArgs) -> ServeLaunchOptions {
         no_llm: a.no_llm,
         app_window: a.app,
         quiet: false,
-    }
+    })
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
+    if let Err(e) = validate_serve_args(cli.serve_flags_ref()) {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
     let code = match cli.command {
-        None => match launch_and_run_server(to_launch_opts(cli.serve_flags)).await {
-            Ok(()) => 0,
+        None => match to_launch_opts(cli.serve_flags) {
+            Ok(opts) => match launch_and_run_server(opts).await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            },
             Err(e) => {
                 eprintln!("error: {e}");
-                1
+                2
             }
         },
-        Some(Commands::Serve(args)) => match launch_and_run_server(to_launch_opts(args)).await {
-            Ok(()) => 0,
+        Some(Commands::Serve(args)) => match to_launch_opts(args) {
+            Ok(opts) => match launch_and_run_server(opts).await {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
+            },
             Err(e) => {
                 eprintln!("error: {e}");
-                1
+                2
             }
         },
         Some(Commands::Wo { sub }) => {

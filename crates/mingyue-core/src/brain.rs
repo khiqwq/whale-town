@@ -547,6 +547,10 @@ impl Brains {
     pub fn spawn_scheduler(self: &Arc<Self>, mut shutdown: watch::Receiver<bool>) {
         // 1. Hot-watch `magpie.json` every 3s via lightweight metadata `(mtime, len)`
         if !self.ctx.demo {
+            // First pass runs immediately: `magpie_sig` is seeded from the on-disk file at
+            // construction, so without this the 3s poller would treat the startup state as
+            // unchanged and `settings.gen.js` would stay stale for up to one poll interval.
+            self.check_magpie_hot_reload();
             let slf = self.clone();
             let mut rx = shutdown.clone();
             tokio::spawn(async move {
