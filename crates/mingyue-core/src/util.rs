@@ -466,4 +466,96 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(path.parent().expect("parent"));
     }
+
+    // `home_dir()` reads process-wide env vars, so the env-mutating tests below
+    // must not run concurrently with each other.
+    static HOME_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Run `f` with HOME/USERPROFILE/MINGYUE_DATA_DIR set to `vars` (None = unset),
+    /// restoring the original values afterwards even if the body panics.
+    fn with_home_env<R>(
+        vars: [(&str, Option<&str>); 3],
+        f: impl FnOnce() -> R + std::panic::UnwindSafe,
+    ) -> R {
+        let _guard = HOME_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let keys = vars.map(|(k, _)| k);
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = keys
+            .iter()
+            .map(|k| (*k, std::env::var_os(k)))
+            .collect();
+        for (k, v) in vars {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+        for (k, v) in saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        match result {
+            Ok(r) => r,
+            Err(p) => std::panic::resume_unwind(p),
+        }
+    }
+
+    #[test]
+    fn home_dir_prefers_home_over_other_vars() {
+        let got = with_home_env(
+            [
+                ("HOME", Some("/tmp/mingyue_home")),
+                ("USERPROFILE", Some("/tmp/mingyue_profile")),
+                ("MINGYUE_DATA_DIR", Some("/tmp/mingyue_data")),
+            ],
+            home_dir,
+        );
+        assert_eq!(got, PathBuf::from("/tmp/mingyue_home"));
+    }
+
+    #[test]
+    fn home_dir_falls_back_to_userprofile_then_data_dir() {
+        let got = with_home_env(
+            [
+                ("HOME", None),
+                ("USERPROFILE", Some("/tmp/mingyue_profile")),
+                ("MINGYUE_DATA_DIR", Some("/tmp/mingyue_data")),
+            ],
+            home_dir,
+        );
+        assert_eq!(got, PathBuf::from("/tmp/mingyue_profile"));
+
+        let got = with_home_env(
+            [
+                ("HOME", None),
+                ("USERPROFILE", None),
+                ("MINGYUE_DATA_DIR", Some("/tmp/mingyue_data")),
+            ],
+            home_dir,
+        );
+        assert_eq!(got, PathBuf::from("/tmp/mingyue_data"));
+    }
+
+    #[test]
+    fn home_dir_ignores_empty_values_and_defaults_to_dot() {
+        // Empty strings are filtered out, so the next candidate wins.
+        let got = with_home_env(
+            [
+                ("HOME", Some("")),
+                ("USERPROFILE", Some("/tmp/mingyue_profile")),
+                ("MINGYUE_DATA_DIR", Some("/tmp/mingyue_data")),
+            ],
+            home_dir,
+        );
+        assert_eq!(got, PathBuf::from("/tmp/mingyue_profile"));
+
+        // All three unset: fall back to the current directory.
+        let got = with_home_env(
+            [("HOME", None), ("USERPROFILE", None), ("MINGYUE_DATA_DIR", None)],
+            home_dir,
+        );
+        assert_eq!(got, PathBuf::from("."));
+    }
 }
