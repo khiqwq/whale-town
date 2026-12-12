@@ -232,14 +232,7 @@ impl Inbox {
                     .collect();
 
                 msgs.sort_by_key(|x| x.get("created_at").and_then(Value::as_i64).unwrap_or(0));
-                let mut streak = 0usize;
-                for m in msgs.iter().rev() {
-                    if m.get("mine").and_then(Value::as_bool) == Some(true) {
-                        streak += 1;
-                    } else {
-                        break;
-                    }
-                }
+                let streak = trailing_mine_streak(&msgs);
                 let out = json!({
                     "ok": true,
                     "slug": slug,
@@ -274,5 +267,55 @@ impl Inbox {
                 }
             }
         }
+    }
+}
+
+/// 从最新往回数连续「我方」消息的条数；遇到第一条非我方即归零。
+/// `msgs` 必须已按时间升序排好（最新在尾部）。
+fn trailing_mine_streak(msgs: &[Value]) -> usize {
+    let mut streak = 0usize;
+    for m in msgs.iter().rev() {
+        if m.get("mine").and_then(Value::as_bool) == Some(true) {
+            streak += 1;
+        } else {
+            break;
+        }
+    }
+    streak
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m(mine: bool) -> Value {
+        json!({"mine": mine})
+    }
+
+    #[test]
+    fn streak_hits_dm_limit_at_three() {
+        let msgs = vec![m(false), m(true), m(true), m(true)];
+        let streak = trailing_mine_streak(&msgs);
+        assert_eq!(streak, 3);
+        assert!(streak >= 3, "3 条尾部连续我方应触发 dm_limit_blocked");
+    }
+
+    #[test]
+    fn trailing_peer_message_resets_streak() {
+        let msgs = vec![m(true), m(true), m(true), m(false)];
+        let streak = trailing_mine_streak(&msgs);
+        assert_eq!(streak, 0);
+        assert!(streak < 3, "末尾一条非我方应使 streak 归零、不触发 dm_limit_blocked");
+    }
+
+    #[test]
+    fn streak_counts_only_contiguous_tail() {
+        let msgs = vec![m(true), m(false), m(true), m(true)];
+        assert_eq!(trailing_mine_streak(&msgs), 2);
+    }
+
+    #[test]
+    fn empty_thread_has_zero_streak() {
+        assert_eq!(trailing_mine_streak(&[]), 0);
     }
 }
