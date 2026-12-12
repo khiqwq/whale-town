@@ -36,4 +36,22 @@ check "offline when neither" \
   "$(run_parse '{"BackendState":"NeedsLogin"}')"
 check "empty output -> no lines" "" "$(run_parse '')"
 check "malformed json -> no lines" "" "$(run_parse 'not json{')"
+
+# rotate_log: >2MB log is truncated to its last 1MB and no .tmp.$$ is left.
+run_rotate() { # $1 = log path; LOG is re-derived at source time, so pass WHALE_ROOT
+  WHALE_ROOT="$1" bash -c 'source /dev/stdin; rotate_log' \
+    < <(head -n "$PREFIX_END" "$SCRIPT") 2>/dev/null
+}
+ROT_ROOT="$TMP/rot"
+ROT_LOG="$ROT_ROOT/.runtime/logs/tailscale-keepalive.log"
+mkdir -p "$(dirname "$ROT_LOG")"
+head -c 3000000 /dev/zero | tr '\0' 'x' >"$ROT_LOG"
+run_rotate "$ROT_ROOT"
+size=$(stat -c %s "$ROT_LOG" 2>/dev/null || echo 0)
+if (( size > 0 && size <= 1048576 )); then echo "ok   rotate >2MB -> <=1MB ($size)"; else echo "FAIL rotate size: $size"; fail=1; fi
+if compgen -G "$ROT_LOG.tmp.*" >/dev/null; then echo "FAIL rotate left tmp files"; fail=1; else echo "ok   rotate tmp cleaned"; fi
+# small log is left untouched
+printf 'keep-me\n' >"$ROT_LOG"
+run_rotate "$ROT_ROOT"
+check "small log untouched" "keep-me" "$(cat "$ROT_LOG")"
 exit "$fail"
