@@ -176,6 +176,10 @@ impl WorldCache {
 
     /// Synchronize live road tolls from executed `move` and `repair` receipt steps.
     pub fn ingest_receipt_steps(&self, slug: &str, cur_block_init: &str, steps: &[wt_wo::StepExecRecord]) {
+        // Nothing to ingest: skip the blocks write lock and downstream market dirty-marking entirely.
+        if steps.is_empty() {
+            return;
+        }
         let mut dirty = false;
         let mut cur_blk = cur_block_init.to_string();
         let now = now_sec();
