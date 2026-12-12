@@ -235,6 +235,13 @@ merged_tree_safe() {
     case "$f" in
       .runtime/*|credentials/*|mingyue.secrets.json|mingyue.json|state/*|*.env|*/env)
         echo "merged tree touches protected path $f"
+        local m="$RUNTIME/metrics/merge_blocked_total"
+        if mkdir -p "$(dirname "$m")" 2>/dev/null \
+          && { flock 9; n=$(cat "$m" 2>/dev/null || echo 0); echo $((n + 1)) >"$m"; } 9>>"$m.lock" 2>/dev/null; then
+          :
+        else
+          echo "warn: could not update $m" >&2
+        fi
         return 1 ;;
     esac
   done <<<"$changed"
