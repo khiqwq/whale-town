@@ -114,6 +114,24 @@ impl Policy {
                         .collect();
                     data.insert(k, Value::Array(clean));
                 } else if defaults.contains_key(&k) {
+                    let v = if matches!(defaults.get(&k), Some(Value::Number(_))) {
+                        // An out-of-range int on disk (e.g. `account_gap_min: 0` or a negative
+                        // value) would mean "no backpressure"; `update()` already clamps, so fall
+                        // back to the default here too instead of trusting the file.
+                        let raw = v
+                            .as_i64()
+                            .or_else(|| v.as_f64().map(|f| f as i64))
+                            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+                        match raw {
+                            Some(n) => {
+                                let (lo, hi) = int_limits(&k);
+                                json!(n.clamp(lo, hi))
+                            }
+                            None => defaults.get(&k).cloned().unwrap_or(Value::Null),
+                        }
+                    } else {
+                        v
+                    };
                     data.insert(k, v);
                 } else if k == "updated_at" {
                     // Only accept an integer timestamp; a corrupted value must not be carried over.
@@ -403,6 +421,19 @@ mod tests {
         let dir = write_policy(r#"{"reserved_grids": "A:0,0:1,1"}"#);
         let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
         assert!(p.reserved_grids().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_clamps_out_of_range_ints() {
+        let dir = write_policy(
+            r#"{"account_gap_min": 0, "max_agents": -3, "accounts_per_day": 99999, "idle_sleep_min": "abc"}"#,
+        );
+        let p = Policy::new(&dir, Arc::new(DirtyTracker::new()));
+        assert_eq!(p.get_i64("account_gap_min"), 5);
+        assert_eq!(p.get_i64("max_agents"), 0);
+        assert_eq!(p.get_i64("accounts_per_day"), 500);
+        assert_eq!(p.get_i64("idle_sleep_min"), 25);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
