@@ -112,17 +112,36 @@ _whale_source_env_file() {
 }
 
 _whale_apply_defaults() {
-  local pair key val
+  local pair key val fails=0
   while IFS= read -r pair; do
     # The defaults block may carry `#` comments; they are not KEY=VALUE lines.
     [[ "$pair" == *=* && "$pair" != \#* ]] || continue
     key="${pair%%=*}"
     val="${pair#*=}"
-    if [[ -z "${!key:-}" ]]; then
-      printf -v "$key" '%s' "$val" 2>/dev/null || continue
+    if [[ ! "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+      echo "env-lib: ${BASH_SOURCE[0]}:$LINENO: invalid default key '$key' (not an identifier)" >&2
+      fails=$((fails + 1))
+      continue
     fi
-    export "$key" 2>/dev/null || true
+    # A bad key name (not an identifier) makes both builtins fail; report it
+    # instead of silently dropping the default, and fail the caller at the end.
+    if [[ -z "${!key:-}" ]]; then
+      if ! printf -v "$key" '%s' "$val" 2>/dev/null; then
+        echo "env-lib: ${BASH_SOURCE[0]}:$LINENO: cannot set default '$key' (printf -v failed)" >&2
+        fails=$((fails + 1))
+        continue
+      fi
+    fi
+    if ! export "$key" 2>/dev/null; then
+      echo "env-lib: ${BASH_SOURCE[0]}:$LINENO: cannot export default '$key'" >&2
+      fails=$((fails + 1))
+    fi
   done <<<"$_WHALE_ENV_DEFAULTS"
+  if (( fails > 0 )); then
+    echo "env-lib: ${BASH_SOURCE[0]}:$LINENO: ${fails} default(s) not applied" >&2
+    return 1
+  fi
+  return 0
 }
 
 whale_load_env() {
@@ -138,7 +157,8 @@ whale_load_env() {
 
   _whale_source_env_file "$RUNTIME/env"
 
-  _whale_apply_defaults
+  # A failed default is reported (and counted) but never aborts the caller.
+  _whale_apply_defaults || true
 
   # --- reasoning waste guard -----------------------------------------------
   # CodeFlow DeepSeek-V4.1-Flash treats an omitted reasoning_effort (and
