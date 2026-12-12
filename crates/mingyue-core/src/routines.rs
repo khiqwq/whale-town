@@ -2,7 +2,7 @@
 //! implementing all 15 Mingyue background automation routines with zero busy-polling.
 
 use crate::context::HubContext;
-use crate::roster::{is_edible_code, EDIBLE_CODES, Resident};
+use crate::roster::{is_edible_code, Resident, EDIBLE_CODES};
 use crate::util::{now_sec, read_json_file};
 use parking_lot::{Mutex, RwLock};
 use serde_json::{json, Map, Value};
@@ -125,7 +125,8 @@ impl RoutineRunner {
             tokio::spawn(async move {
                 // Wait briefly for initial sweep to populate snapshots (up to 4s)
                 let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(4);
-                while !runner.is_initial_sweep_done() && tokio::time::Instant::now() < wait_deadline {
+                while !runner.is_initial_sweep_done() && tokio::time::Instant::now() < wait_deadline
+                {
                     tokio::select! {
                         _ = rx.changed() => if *rx.borrow() { return; },
                         _ = tokio::time::sleep(Duration::from_millis(100)) => {}
@@ -288,10 +289,7 @@ fn resident_busy(ctx: &HubContext, r: &Resident) -> bool {
     if r.current_op.is_some() || r.queued > 0 {
         return true;
     }
-    ctx.engine
-        .pending_list()
-        .iter()
-        .any(|p| p.acct == r.slug)
+    ctx.engine.pending_list().iter().any(|p| p.acct == r.slug)
 }
 
 fn team_total_edible_food(ctx: &HubContext) -> i64 {
@@ -748,7 +746,8 @@ impl RoutineTask for ResidentTickRoutine {
                                     || (choice.repeats == 0 && choice.code != "FRUIT")
                                 {
                                     let eat_qty = if choice.code == "FRUIT" {
-                                        let avail = if let Some(ref wh_gid) = choice.from_warehouse {
+                                        let avail = if let Some(ref wh_gid) = choice.from_warehouse
+                                        {
                                             local_whs
                                                 .iter()
                                                 .find(|(g, _)| g == wh_gid)
@@ -835,10 +834,9 @@ impl RoutineTask for ResidentTickRoutine {
                                 let nm = it.get("name").and_then(Value::as_str).unwrap_or("");
                                 let wh = it.get("where").and_then(Value::as_str).unwrap_or("");
                                 let dur = it.get("durability").and_then(Value::as_i64).unwrap_or(0);
-                                let carried = wh == "CARRIED" || (wh.is_empty() && wh != "WAREHOUSE" && wh != "STRANDED");
-                                if (rec == "large_backpack" || nm == "大背包")
-                                    && carried
-                                    && dur > 5
+                                let carried = wh == "CARRIED"
+                                    || (wh.is_empty() && wh != "WAREHOUSE" && wh != "STRANDED");
+                                if (rec == "large_backpack" || nm == "大背包") && carried && dur > 5
                                 {
                                     it.get("item_id")
                                         .and_then(Value::as_str)
@@ -856,7 +854,9 @@ impl RoutineTask for ResidentTickRoutine {
                                 ctx,
                                 r,
                                 "穿背包",
-                                &format!("例行穿戴随身完好大背包 {bp_id}（耐久 {bp_dur}）tape:equip"),
+                                &format!(
+                                    "例行穿戴随身完好大背包 {bp_id}（耐久 {bp_dur}）tape:equip"
+                                ),
                                 steps,
                             ) {
                                 ctx.set_cooldown(&r.slug, "equip_bp", 60.0);
@@ -921,8 +921,13 @@ impl RoutineTask for ResidentTickRoutine {
                 }
 
                 // (H) Dynamic `policy.warehouse_products` consolidation & specialty idle gathering (with v1.5.1 crowding diversion)
-                if r.lane != "park" && !ctx.possess.is_possessed(&r.lane) && !ctx.is_cooling(&r.slug, "work_idle") {
-                    if try_dynamic_warehouse_work(ctx, r, blk, &residents, &wh_products, &freshest).await {
+                if r.lane != "park"
+                    && !ctx.possess.is_possessed(&r.lane)
+                    && !ctx.is_cooling(&r.slug, "work_idle")
+                {
+                    if try_dynamic_warehouse_work(ctx, r, blk, &residents, &wh_products, &freshest)
+                        .await
+                    {
                         ctx.set_cooldown(&r.slug, "work_idle", 25.0);
                         continue;
                     }
@@ -1087,12 +1092,12 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
         if let Some(res_key) = base_res {
             for sd in &r.seeds {
                 let qty = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
-                let rem_uses = sd.get("remaining_uses").and_then(Value::as_i64).unwrap_or(0);
+                let rem_uses = sd
+                    .get("remaining_uses")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
                 let crop = sd.get("crop").and_then(Value::as_str).unwrap_or("");
-                let sp_id = sd
-                    .get("species_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let sp_id = sd.get("species_id").and_then(Value::as_str).unwrap_or("");
                 if (1..3).contains(&qty) && rem_uses > 0 && sp_id.starts_with("spd_") {
                     return submit_routine_wo_with_post(
                         ctx,
@@ -1152,10 +1157,7 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
 
             if let Some(sd) = best_seed {
                 let crop = sd.get("crop").and_then(Value::as_str).unwrap_or("");
-                let sp_id = sd
-                    .get("species_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let sp_id = sd.get("species_id").and_then(Value::as_str).unwrap_or("");
                 if sp_id.starts_with("spd_") {
                     return submit_routine_wo_with_post(
                         ctx,
@@ -1168,7 +1170,9 @@ fn try_auto_propagate_or_plant(ctx: &Arc<HubContext>, r: &Resident, blk: &str) -
                                 "species": sp_id,
                             }
                         })],
-                        Some(vec![json!(format!("delta(seeds[\"{sp_id}\"].quantity) == -1"))]),
+                        Some(vec![json!(format!(
+                            "delta(seeds[\"{sp_id}\"].quantity) == -1"
+                        ))]),
                     );
                 }
             }
@@ -1201,7 +1205,8 @@ fn team_staple_dish_stocks(
         if let Some(gd) = gw.get("goods").and_then(Value::as_object) {
             for &d in &STAPLES {
                 if let Some(qm) = gd.get(d).and_then(Value::as_object) {
-                    *map.entry(d).or_insert(0) += qm.values().filter_map(Value::as_i64).sum::<i64>();
+                    *map.entry(d).or_insert(0) +=
+                        qm.values().filter_map(Value::as_i64).sum::<i64>();
                 }
             }
         }
@@ -1476,9 +1481,17 @@ fn resolve_welcome_quest_npc(wq: &Value, cur_blk: &str) -> Option<(String, Strin
         .find(|coord| clue.contains(coord.as_str()));
 
     let npc_table: &[(&[&str], &str, &str)] = &[
-        (&["老船长", "码头", "港", "captain"], "3,3", "npc_old_captain"),
+        (
+            &["老船长", "码头", "港", "captain"],
+            "3,3",
+            "npc_old_captain",
+        ),
         (&["面包", "烘焙", "厨", "baker"], "3,3", "npc_baker"),
-        (&["仓管", "储物", "仓库", "keeper"], "3,3", "npc_warehouse_keeper"),
+        (
+            &["仓管", "储物", "仓库", "keeper"],
+            "3,3",
+            "npc_warehouse_keeper",
+        ),
         (&["镇长", "广场", "市政", "mayor"], "3,3", "npc_mayor"),
         (&["矿工", "矿山", "铁匠", "miner"], "3,4", "npc_miner"),
         (&["果农", "果园", "orchard"], "3,2", "npc_orchardist"),
@@ -1500,7 +1513,12 @@ fn resolve_welcome_quest_npc(wq: &Value, cur_blk: &str) -> Option<(String, Strin
         _ => None,
     };
     let _ = cur_blk;
-    fallback_npc.map(|(b, n)| (coord_in_clue.unwrap_or_else(|| b.to_string()), n.to_string()))
+    fallback_npc.map(|(b, n)| {
+        (
+            coord_in_clue.unwrap_or_else(|| b.to_string()),
+            n.to_string(),
+        )
+    })
 }
 
 fn try_orchard_and_tc(
@@ -1636,7 +1654,10 @@ fn try_orchard_and_tc(
             let starter_gid = format!("starter:{rid}");
             let free = freshest
                 .get(&starter_gid)
-                .map(|g| g.get("capacity").and_then(Value::as_i64).unwrap_or(200) - warehouse_total_stored(g))
+                .map(|g| {
+                    g.get("capacity").and_then(Value::as_i64).unwrap_or(200)
+                        - warehouse_total_stored(g)
+                })
                 .unwrap_or(100);
             let dep = (fruit - 3).min(free);
             if dep >= 15 {
@@ -1833,7 +1854,10 @@ fn try_idle_sleep(
         ctx,
         r,
         "闲置休眠",
-        &format!("例行闲置休眠：已闲置 {:.0} 分钟且饱食 ≥200", awake_for / 60.0),
+        &format!(
+            "例行闲置休眠：已闲置 {:.0} 分钟且饱食 ≥200",
+            awake_for / 60.0
+        ),
         vec![json!({ "sleep": {} })],
     ) {
         if blk == spawn_block && *awake_in_spawn > 0 {
@@ -2013,7 +2037,11 @@ fn check_block_crowding_diversion(
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
                 if c_miners < miners_here {
-                    Some((c_ex, -c_miners, format!("{cb_name}(豁免{c_ex}%/在采{c_miners})")))
+                    Some((
+                        c_ex,
+                        -c_miners,
+                        format!("{cb_name}(豁免{c_ex}%/在采{c_miners})"),
+                    ))
                 } else {
                     None
                 }
@@ -2082,7 +2110,10 @@ fn check_critical_seed_shortage(ctx: &HubContext, residents: &[Resident]) {
             for sd in &r.seeds {
                 if sd.get("crop").and_then(Value::as_str) == Some(crop) {
                     let q = sd.get("quantity").and_then(Value::as_i64).unwrap_or(0);
-                    let rem = sd.get("remaining_uses").and_then(Value::as_i64).unwrap_or(0);
+                    let rem = sd
+                        .get("remaining_uses")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
                     total_qty += q;
                     if q >= 2 || (q == 1 && rem > 0) {
                         viable_entries += 1;
@@ -2433,9 +2464,19 @@ impl RoutineTask for RoadSniperRoutine {
                             let ore = probe.inv.get("ore").copied().unwrap_or(0);
                             let wood = probe.inv.get("wood").copied().unwrap_or(0);
                             let salt = probe.inv.get("salt").copied().unwrap_or(0);
-                            let tier = if toll >= 15 && claimable >= 15 && ore >= 200 && wood >= 150 && salt >= 50 {
+                            let tier = if toll >= 15
+                                && claimable >= 15
+                                && ore >= 200
+                                && wood >= 150
+                                && salt >= 50
+                            {
                                 "large"
-                            } else if toll >= 8 && claimable >= 8 && ore >= 120 && wood >= 90 && salt >= 30 {
+                            } else if toll >= 8
+                                && claimable >= 8
+                                && ore >= 120
+                                && wood >= 90
+                                && salt >= 30
+                            {
                                 "medium"
                             } else {
                                 "small"

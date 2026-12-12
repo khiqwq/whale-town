@@ -35,7 +35,9 @@ pub use brain::Brains;
 pub use bus::Bus;
 pub use context::HubContext;
 pub use engine::Engine;
-pub use mcp::{default_mcp_token_file, ensure_mcp_token, verify_bearer_token, McpHttpOutcome, McpServer};
+pub use mcp::{
+    default_mcp_token_file, ensure_mcp_token, verify_bearer_token, McpHttpOutcome, McpServer,
+};
 pub use mock_game::{MockServer, MockWorld};
 pub use policy::Policy;
 pub use possess::{LeaseHolder, PersistedMcpSession, Possession};

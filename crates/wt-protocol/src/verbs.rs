@@ -353,10 +353,20 @@ impl VerbSpec {
     /// Useful for `LocatedRule::IfGrid` / `LocatedRule::Always` block checks and starter-locker ownership checks.
     pub fn referenced_grids(&self, args: &Map<String, Value>) -> Vec<String> {
         let mut out = Vec::new();
+        if !self
+            .params
+            .iter()
+            .any(|p| matches!(p.param_type, ParamType::Grid | ParamType::GridList))
+        {
+            return out;
+        }
         for (k, v) in args {
             let Some(ps) = self.find_param(k) else {
                 continue;
             };
+            if !matches!(ps.param_type, ParamType::Grid | ParamType::GridList) {
+                continue;
+            }
             match ps.param_type {
                 ParamType::Grid => {
                     if let Some(s) = v.as_str() {
@@ -1019,7 +1029,18 @@ where
                 .filter(|p| canonical.contains_key(*p))
                 .collect();
             if !present.is_empty() {
-                if grp.mode == OneOfMode::Any || present.len() == grp.params.len() {
+                // `Any` groups are mutually exclusive: more than one member is a conflict.
+                if grp.mode == OneOfMode::Any && present.len() > 1 {
+                    errors.push(format!(
+                        "{} 只能提供其中一个，当前提供了 {}",
+                        grp.params.join("/"),
+                        present
+                            .iter()
+                            .map(|s| s.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                } else if grp.mode == OneOfMode::Any || present.len() == grp.params.len() {
                     hit_count += 1;
                 } else {
                     let missing: Vec<&str> = grp
