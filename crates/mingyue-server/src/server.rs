@@ -10,7 +10,7 @@ use axum::extract::{ConnectInfo, State};
 use axum::http::header::{
     ACCEPT_ENCODING, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
     CONTENT_SECURITY_POLICY, CONTENT_TYPE, ETAG, HOST, IF_NONE_MATCH, ORIGIN, REFERRER_POLICY,
-    VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+    RETRY_AFTER, VARY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, Uri};
 use axum::response::Response;
@@ -22,6 +22,7 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures::stream;
 use mingyue_core::util::{configure_no_window_std, now_sec, weak_etag, which_bin, DirtyVersions};
+use mingyue_core::mcp::McpHttpOutcome;
 use mingyue_core::MingyueApp;
 use parking_lot::{Mutex, RwLock};
 use regex::Regex;
@@ -1105,6 +1106,16 @@ fn handle_bus_recv(
 // POST & DELETE (`/team/control`, `/mcp`)
 // ============================================================================
 
+/// Upper bound on one `/mcp` JSON-RPC dispatch (tool calls may wait on upstream I/O).
+const MCP_HANDLER_TIMEOUT: Duration = Duration::from_secs(120);
+/// In-flight `/mcp` request cap; excess requests get `503` + `Retry-After` (backpressure).
+const MCP_MAX_INFLIGHT: usize = 32;
+/// Process-wide limiter shared by every `/mcp` POST.
+fn mcp_backpressure() -> &'static tokio::sync::Semaphore {
+    static SEM: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(MCP_MAX_INFLIGHT))
+}
+
 fn check_mcp_access(
     srv: &ServerShared,
     peer: SocketAddr,
@@ -1225,11 +1236,52 @@ async fn handle_post(
                 .filter(|s| !s.is_empty())
         };
         let full_tools = raw_query.split('&').any(|kv| kv == "tools=full");
-        let outcome = srv.app.mcp.handle_post(payload, sid_hdr, full_tools).await;
+        let (outcome, overflow) = match mcp_backpressure().try_acquire() {
+            Ok(_permit) => {
+                let r = tokio::time::timeout(
+                    MCP_HANDLER_TIMEOUT,
+                    srv.app.mcp.handle_post(payload, sid_hdr, full_tools),
+                )
+                .await;
+                match r {
+                    Ok(o) => (o, false),
+                    Err(_) => (
+                        McpHttpOutcome {
+                            status: 504,
+                            session_id: sid_hdr.map(str::to_string),
+                            body: Some(json!({
+                                "jsonrpc": "2.0",
+                                "id": null,
+                                "error": { "code": -32002, "message": "MCP handler timed out" }
+                            })),
+                        },
+                        false,
+                    ),
+                }
+            }
+            Err(_) => (
+                McpHttpOutcome {
+                    status: 503,
+                    session_id: sid_hdr.map(str::to_string),
+                    body: Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": { "code": -32003, "message": "MCP server busy, retry later" }
+                    })),
+                },
+                true,
+            ),
+        };
         if has_tool_call {
             srv.app.ctx.dirty.bump_state();
         }
-        return build_mcp_response(outcome.status, outcome.body, outcome.session_id.as_deref());
+        let mut resp =
+            build_mcp_response(outcome.status, outcome.body, outcome.session_id.as_deref());
+        if overflow {
+            resp.headers_mut()
+                .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        return resp;
     }
 
     // Dashboard `/team/control`
