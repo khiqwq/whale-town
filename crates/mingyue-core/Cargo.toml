@@ -26,3 +26,4 @@ anyhow.workspace = true
 subtle.workspace = true
 axum.workspace = true
 urlencoding.workspace = true
+tracing.workspace = true

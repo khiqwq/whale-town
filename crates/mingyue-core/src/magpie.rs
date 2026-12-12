@@ -395,6 +395,12 @@ pub(crate) fn sync_magpie_settings_with_target(
     let active = in_use(&plugin_dir);
 
     if !active && explicit_file.is_none() {
+        tracing::debug!(
+            active,
+            has_explicit_file = explicit_file.is_some(),
+            settings = settings.len(),
+            "magpie settings write skipped"
+        );
         return json!({
             "written": false,
             "reloaded": false,
