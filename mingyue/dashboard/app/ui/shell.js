@@ -631,6 +631,18 @@ export function initWorkbenchShell(engine) {
     }
   }
 
+  // 全队快扫防重入：按钮连点 / 命令面板与按钮同时触发时只下发一次
+  let sweepAllInFlight = false;
+  async function runSweepAll(successMsg) {
+    if (sweepAllInFlight) return undefined;
+    sweepAllInFlight = true;
+    try {
+      return await runControl(controlActions.sweep(), successMsg);
+    } finally {
+      sweepAllInFlight = false;
+    }
+  }
+
   async function requestModeSwitch(targetMode) {
     if (!canOperate() || !store.team || store.team.demo) return;
     if (targetMode === 'observe') {
@@ -782,7 +794,7 @@ export function initWorkbenchShell(engine) {
       else if (act === 'install-pwa') triggerPwaInstall();
       else if (act === 'open-oobe') oobe.open(1);
       else if (act === 'pause-all' || act === 'resume-all') toggleEmergencyPause();
-      else if (act === 'sweep-all') runControl(controlActions.sweep(), '已下发全队状态快扫');
+      else if (act === 'sweep-all') runSweepAll('已下发全队状态快扫');
       else if (act === 'mode-observe') requestModeSwitch('observe');
       else if (act === 'mode-live') requestModeSwitch('live');
       else if (act === 'focus-lane') {
@@ -1026,7 +1038,7 @@ export function initWorkbenchShell(engine) {
       return;
     }
     if (target.closest('[data-sweep-all]')) {
-      await runControl(controlActions.sweep(), '已触发全队状态快扫');
+      await runSweepAll('已触发全队状态快扫');
       return;
     }
     const sweepSlugBtn = target.closest('[data-sweep-slug]');

@@ -16,12 +16,12 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex as AsyncMutex;
 
-struct BridgeState {
+pub(crate) struct BridgeState {
     mcp_file: PathBuf,
     url_override: Option<String>,
     full_tools: bool,
     http: Client,
-    session_id: RwLock<Option<String>>,
+    pub(crate) session_id: RwLock<Option<String>>,
     cached_init_params: RwLock<Value>,
     rehandshaking: AsyncMutex<()>,
     stdout_lock: parking_lot::Mutex<()>,
@@ -112,7 +112,7 @@ impl BridgeState {
         Ok((status, new_sid, text))
     }
 
-    async fn rehandshake(
+    pub(crate) async fn rehandshake(
         &self,
         url: &str,
         token: &str,
@@ -281,4 +281,90 @@ pub async fn run_mcp_stdio(url_override: Option<String>, full_tools: bool) -> i3
         let _ = h.await;
     }
     0
+}
+
+#[cfg(test)]
+mod rehandshake_concurrency {
+    //! 两个线程拿着同一个 stale_sid 同时调用 `rehandshake`：只允许一次 initialize 握手，
+    //! 后到线程看到 `session_id` 已变，直接返回新会话而不重复握手。
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn bridge(url: String, session: Option<&str>) -> Arc<BridgeState> {
+        Arc::new(BridgeState {
+            mcp_file: PathBuf::new(),
+            url_override: Some(url),
+            full_tools: false,
+            http: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("build http client"),
+            session_id: RwLock::new(session.map(str::to_string)),
+            cached_init_params: RwLock::new(json!({"protocolVersion": "2025-03-26"})),
+            rehandshaking: AsyncMutex::new(()),
+            stdout_lock: parking_lot::Mutex::new(()),
+        })
+    }
+
+    #[tokio::test]
+    async fn concurrent_rehandshake_with_same_stale_sid_initializes_once() {
+        let inits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let inits = inits.clone();
+                let seen = seen.clone();
+                move |body: String| {
+                    let inits = inits.clone();
+                    let seen = seen.clone();
+                    async move {
+                        let v: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        let method = v.get("method").and_then(Value::as_str).unwrap_or("");
+                        seen.lock().await.push(method.to_string());
+                        if method == "initialize" {
+                            // 第一个握手放慢一点，保证第二个线程落在锁上而不是先跑完
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            inits.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::OK,
+                                [("mcp-session-id", "fresh-sid")],
+                                "{}",
+                            )
+                        } else {
+                            (axum::http::StatusCode::ACCEPTED, [("mcp-session-id", "")], "")
+                        }
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let url = format!("http://{addr}/mcp");
+        let st = bridge(url.clone(), Some("stale-sid"));
+        let (a, b) = (st.clone(), st.clone());
+        let (ra, rb) = tokio::join!(
+            a.rehandshake(&url, "tok", Some("stale-sid")),
+            b.rehandshake(&url, "tok", Some("stale-sid")),
+        );
+
+        assert_eq!(ra.expect("first rehandshake"), "fresh-sid");
+        assert_eq!(rb.expect("second rehandshake"), "fresh-sid");
+        assert_eq!(
+            inits.load(Ordering::SeqCst),
+            1,
+            "只允许一次 initialize 握手，实际: {}",
+            inits.load(Ordering::SeqCst)
+        );
+        assert_eq!(
+            st.session_id.read().as_deref(),
+            Some("fresh-sid"),
+            "session 应只被清空/重建一次并落在新 sid 上"
+        );
+        let methods = seen.lock().await.clone();
+        assert_eq!(methods.iter().filter(|m| *m == "initialize").count(), 1);
+    }
 }
