@@ -110,6 +110,10 @@ impl WorldCache {
 
     /// Look up known adjacent road toll between `a_blk` and `b_blk`.
     pub fn known_road_toll(&self, a_blk: &str, b_blk: &str) -> Option<i64> {
+        // Same-block self-loop would match the (src, dst) swap and return a bogus toll.
+        if a_blk == b_blk {
+            return None;
+        }
         let blocks = self.blocks.read();
         for (src_b, dst_b) in [(a_blk, b_blk), (b_blk, a_blk)] {
             let Some(info) = blocks.get(src_b).and_then(Value::as_object) else {

@@ -84,6 +84,25 @@ async fn test_sweep_notify_is_not_lost_before_waiter_polls() {
         .expect("sweep notification was lost before the waiter registered");
 }
 
+#[test]
+fn test_known_road_toll_rejects_same_block_self_loop() {
+    let tmp = TempCoreDir::new("road_toll_self_loop");
+    let cache = WorldCache::new(&tmp.path.join("state"), Arc::new(DirtyTracker::new()));
+    cache.blocks.write().insert(
+        "A".into(),
+        json!({
+            "adjacent_roads": [
+                { "to": "B", "toll": 7 },
+                { "road_id": "A__A", "toll": 99 },
+            ]
+        }),
+    );
+
+    assert_eq!(cache.known_road_toll("A", "B"), Some(7));
+    assert_eq!(cache.known_road_toll("B", "A"), Some(7));
+    assert_eq!(cache.known_road_toll("A", "A"), None);
+}
+
 struct TimedReadOnlyTool {
     name: &'static str,
     delay_ms: u64,
