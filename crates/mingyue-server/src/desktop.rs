@@ -100,6 +100,8 @@ async fn main() {
         no_llm,
         app_window: true,
         quiet: true,
+        request_timeout: None,
+        max_inflight: None,
     })
     .await;
 }

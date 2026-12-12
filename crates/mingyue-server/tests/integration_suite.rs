@@ -96,6 +96,8 @@ async fn boot_demo_server(
             admins,
             extra_hosts: Vec::new(),
             gzip_enabled: true,
+            request_timeout: None,
+            max_inflight: None,
         },
     )
     .await
@@ -1010,6 +1012,8 @@ async fn test_demo_brain_scheduler_no_deadlock_under_concurrent_http() {
             admins: None,
             extra_hosts: Vec::new(),
             gzip_enabled: true,
+            request_timeout: None,
+            max_inflight: None,
         },
     )
     .await
