@@ -537,6 +537,11 @@ pub fn solve_truth(prompt: &str) -> Option<String> {
         if let Some(ans) = solve_self_referential_conditional(&body) {
             return Some(ans);
         }
+        truth_miss(
+            prompt,
+            "self_referential",
+            "conditional phrasing did not parse",
+        );
     }
 
     // Family 2: WhaleTown Port Captain Interrogation (`诚实船长` / `说谎卧底` — 136 live exams!)
@@ -544,6 +549,11 @@ pub fn solve_truth(prompt: &str) -> Option<String> {
         if let Some(ans) = solve_captain_truth(&body) {
             return Some(ans);
         }
+        truth_miss(
+            prompt,
+            "captain",
+            "captain statements did not parse to a unique answer",
+        );
     }
 
     // Family 3: General Knights/Knaves & Classic `甲乙丙丁` Truth/Liar Statements
@@ -558,6 +568,11 @@ pub fn solve_truth(prompt: &str) -> Option<String> {
         if let Some(ans) = solve_general_truth_table(&body) {
             return Some(ans);
         }
+        truth_miss(
+            prompt,
+            "general_table",
+            "truth table had no unique solution",
+        );
     }
 
     // Family 4: Propositional Implication / Suspect / Task Selection
@@ -565,9 +580,27 @@ pub fn solve_truth(prompt: &str) -> Option<String> {
         if let Some(ans) = solve_propositional_implication(&body) {
             return Some(ans);
         }
+        truth_miss(
+            prompt,
+            "propositional",
+            "propositional phrasing did not parse",
+        );
     }
 
     None
+}
+
+/// Diagnostic for a `solve_truth` family miss. The registry treats `None` as "fall through to
+/// the next solver / the LLM", so a miss is not an error. This crate has no `tracing` dependency,
+/// so `eprintln!` (the style already used in `lib.rs` for registry diagnostics) stands in for
+/// `tracing::warn!`; the echoed input is bounded so a long prompt cannot flood the log.
+fn truth_miss(prompt: &str, family: &str, why: &str) {
+    const MAX_ECHO_CHARS: usize = 80;
+    let mut head: String = prompt.chars().take(MAX_ECHO_CHARS).collect();
+    if head.chars().count() >= MAX_ECHO_CHARS {
+        head.push('…');
+    }
+    eprintln!("wt-qbank: solve_truth miss [{family}]: {why} | input={head:?}");
 }
 
 fn solve_self_referential_conditional(body: &str) -> Option<String> {
