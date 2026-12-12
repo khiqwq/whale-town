@@ -769,8 +769,8 @@ impl Brains {
             .max()
             .unwrap_or(0);
 
-        let cycle_res = if let Some(llm) = llm_opt {
-            self.run_llm_turn(lane, &lname, &reason_str, &llm, effort.as_deref())
+        let cycle_res = if let Some(ref llm) = llm_opt {
+            self.run_llm_turn(lane, &lname, &reason_str, llm, effort.as_deref())
                 .await
         } else if self.use_demo_script(lane) {
             Ok(self.run_demo_script_turn(lane, &lname, &reason_str).await)
@@ -860,8 +860,10 @@ impl Brains {
                         .memory
                         .push_conclusion_check_compress(lane, &clipped)
                     {
-                        let compressed = if let Some(llm) = self.llm_for(lane) {
-                            compress_journal_with_llm(&llm, &lname, &old_sum, &lines).await
+                        // Reuse this cycle's client instead of rebuilding it via `llm_for`
+                        // (which re-reads config and constructs a fresh reqwest pool).
+                        let compressed = if let Some(llm) = llm_opt.as_ref() {
+                            compress_journal_with_llm(llm, &lname, &old_sum, &lines).await
                         } else {
                             None
                         };

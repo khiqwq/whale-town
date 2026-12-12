@@ -233,6 +233,7 @@ impl WoExecutor {
         executor_authorized: Option<bool>,
         on_event: Option<WoEventCallback>,
     ) -> WoRunResult {
+        let started = std::time::Instant::now();
         let _ = self.cred_store.refresh_if_changed();
         let lint = lint_with_registry(
             &wo_val,
@@ -509,6 +510,22 @@ impl WoExecutor {
             .run_locked(&lint, &cred, &mut rc, dry_run, &api_calls, &emit)
             .await;
         rc.api_calls = Some(api_calls.load(Ordering::Relaxed));
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let ok = run_outcome.0 == Verdict::Ok;
+        tracing::info!(
+            target: "wt_wo::execute",
+            wo_id = wo_id,
+            acct = lint.acct.as_deref().unwrap_or(""),
+            dry_run = dry_run,
+            verdict = %run_outcome.0,
+            ok = ok,
+            wo_sha256 = %sha,
+            steps = rc.steps.len(),
+            api_calls = api_calls.load(Ordering::Relaxed),
+            elapsed_ms,
+            "wo executed"
+        );
 
         finalize(rc, run_outcome.0, run_outcome.1, true, true)
     }
