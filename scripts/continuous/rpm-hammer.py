@@ -152,6 +152,9 @@ REASK_PER_PROMPT = max(1, _env_int("RPM_REASK_PER_PROMPT", 2))
 REQUEST_TIMEOUT = max(1.0, _env_float("RPM_REQUEST_TIMEOUT_SEC", 90.0))
 MAX_ATTEMPTS = 4
 MAX_RETRY_AFTER = 10.0
+# JSONL append retries: one attempt per entry, sleeping before each retry; the
+# trailing None marks the final attempt so the caller sees the real OSError.
+APPEND_RETRY_DELAYS = (1.0, 2.0, 4.0, None)
 REPORT_INTERVAL = 2.0
 INSIGHTS_INTERVAL = 5.0
 MAX_INSIGHTS = 2048
@@ -1059,6 +1062,29 @@ class InsightStore:
             }
 
 
+def append_jsonl_row(store, row: dict) -> None:
+    """Append one JSONL row to ``store.path``, retrying a transient OSError.
+
+    A failed append used to drop the answer for good: ``ResponseStore.record``
+    returns "error" and the caller never hands it to ``ADVISORIES.add()``.
+    Raises the last OSError so callers keep counting a real failure.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(store.path)), exist_ok=True)
+    store._rotate_if_needed()
+    for delay in APPEND_RETRY_DELAYS:
+        try:
+            with open(store.path, "a", encoding="utf-8") as handle:
+                handle.write(
+                    json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+                )
+                handle.write("\n")
+            return
+        except OSError:
+            if delay is None:
+                raise
+            time.sleep(delay)
+
+
 class ResponseStore:
     """Durable, deduplicated JSONL sink for useful chat responses.
 
@@ -1223,15 +1249,7 @@ class ResponseStore:
                 "model": MODEL,
             }
             try:
-                os.makedirs(
-                    os.path.dirname(os.path.abspath(self.path)), exist_ok=True
-                )
-                self._rotate_if_needed()
-                with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-                    )
-                    handle.write("\n")
+                append_jsonl_row(self, row)
             except OSError as exc:
                 log_rare(f"responses append failed: {exc}")
                 return "error"
@@ -1385,15 +1403,7 @@ class AdvisoryQueue:
             if crate:
                 row["crate"] = str(crate)[:40]
             try:
-                os.makedirs(
-                    os.path.dirname(os.path.abspath(self.path)), exist_ok=True
-                )
-                self._rotate_if_needed()
-                with open(self.path, "a", encoding="utf-8") as handle:
-                    handle.write(
-                        json.dumps(row, ensure_ascii=False, separators=(",", ":"))
-                    )
-                    handle.write("\n")
+                append_jsonl_row(self, row)
             except OSError as exc:
                 log_rare(f"advisories append failed: {exc}")
                 self.errors += 1

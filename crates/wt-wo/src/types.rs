@@ -831,6 +831,18 @@ impl WoConfig {
         self.lint_options = self.lint_options.with_spawn_block(spawn_block);
         self
     }
+
+    /// Hard wall-clock bound for one `wo run` execution. Defaults to `WO_RUN_TIMEOUT_SECS`
+    /// (seconds, `0` disables) and otherwise scales from the client HTTP timeout (`WT_TIMEOUT`),
+    /// leaving room for the retry/backoff budget. Guards against unbounded waits.
+    pub fn run_timeout(&self) -> Option<std::time::Duration> {
+        if let Ok(raw) = std::env::var("WO_RUN_TIMEOUT_SECS") {
+            let secs = raw.trim().parse::<u64>().unwrap_or(0);
+            return (secs > 0).then(|| std::time::Duration::from_secs(secs));
+        }
+        let base = self.client_config.timeout.as_secs_f64();
+        (base > 0.0).then(|| std::time::Duration::from_secs_f64(base * 10.0))
+    }
 }
 
 // ============================================================================
