@@ -337,14 +337,21 @@ impl WorldCache {
                 .iter()
                 .any(|s| s.ok && matches!(s.verb.as_str(), "list" | "fill" | "cancel_listing"))
             {
-                if let Some(m_entry) = self
+                // Read-modify-write outside the lock: copy under a read lock, patch, then hold the
+                // write lock only for the insertion so concurrent market reads aren't blocked.
+                let patched = self
                     .market
-                    .write()
-                    .get_mut(&cur_blk)
-                    .and_then(Value::as_object_mut)
-                {
-                    m_entry.insert("updated_at".into(), json!(0.0));
-                    m_entry.insert("as_of".into(), json!(0.0));
+                    .read()
+                    .get(&cur_blk)
+                    .and_then(Value::as_object)
+                    .map(|m| {
+                        let mut m = m.clone();
+                        m.insert("updated_at".into(), json!(0.0));
+                        m.insert("as_of".into(), json!(0.0));
+                        Value::Object(m)
+                    });
+                if let Some(m_entry) = patched {
+                    self.market.write().insert(cur_blk.clone(), m_entry);
                 }
             }
         }

@@ -113,7 +113,12 @@ pub fn acquire_account_lock(
 
     let mut last_holder: Option<LockInfo> = None;
 
-    for _attempt in 0..3 {
+    for attempt in 0..ACQUIRE_MAX_ATTEMPTS {
+        // Jittered backoff on retries to de-synchronise concurrent contenders instead of
+        // failing immediately; attempt 0 stays non-blocking.
+        if attempt > 0 {
+            backoff_sleep(attempt);
+        }
         let now = now_epoch_f64();
         let my_info = LockInfo {
             pid: my_pid,
@@ -222,6 +227,25 @@ pub fn acquire_account_lock(
             by: ENGINE_VERSION.to_string(),
         }),
     })
+}
+
+/// Total `create_new` attempts in [`acquire_account_lock`] (1 immediate + 4 retries).
+const ACQUIRE_MAX_ATTEMPTS: u32 = 5;
+/// Cap of the whole acquire retry budget (exponential backoff + jitter stays well below).
+const ACQUIRE_RETRY_BUDGET: Duration = Duration::from_millis(400);
+
+/// Exponential backoff with bounded random jitter: attempt 1 → 10–30 ms, 2 → 20–60 ms,
+/// 3 → 40–120 ms, 4 → 80–240 ms.
+fn backoff_sleep(attempt: u32) {
+    let base_ms = 10u64 << (attempt - 1).min(4);
+    let jitter_ms = {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::from(d.subsec_nanos()))
+            .unwrap_or(0);
+        nanos % (base_ms * 2)
+    };
+    std::thread::sleep(Duration::from_millis(base_ms + jitter_ms).min(ACQUIRE_RETRY_BUDGET));
 }
 
 fn read_lock_info_with_retry(path: &Path) -> Option<LockInfo> {
