@@ -818,12 +818,25 @@ impl MingyueApp {
             return json!({"ok": false, "error": format!("退役箱中未找到 {clean_slug}.json")});
         }
         let dst = cred_dir.join(format!("{clean_slug}.json"));
-        if let Err(e) = fs::rename(&src, &dst) {
-            return json!({"ok": false, "error": format!("恢复凭证失败：{e}")});
+        // Move the credential back only after the resident is restored, so a failure here
+        // cannot leave the file out of the retired box while the resident stays missing.
+        // Validate JSON first; the final rename inside `cred_dir` is atomic on the same FS.
+        let bytes = match fs::read(&src) {
+            Ok(b) => b,
+            Err(e) => return json!({"ok": false, "error": format!("读取退役凭证失败：{e}")}),
+        };
+        if let Err(e) = serde_json::from_slice::<Value>(&bytes) {
+            return json!({"ok": false, "error": format!("退役凭证不是合法 JSON：{e}")});
         }
         let _ = self.ctx.cred_store.force_reload();
         let target_lane = if lane.is_empty() { "park" } else { lane };
         self.ctx.roster.add_new_resident(clean_slug, target_lane);
+        if let Err(e) = fs::rename(&src, &dst) {
+            self.ctx.roster.remove_resident(clean_slug);
+            let _ = self.ctx.cred_store.force_reload();
+            return json!({"ok": false, "error": format!("恢复凭证失败（已回滚居民）：{e}")});
+        }
+        let _ = self.ctx.cred_store.force_reload();
         self.ctx.world.sweep_soon(clean_slug, true);
         self.ctx.bus.emit(
             "control",
