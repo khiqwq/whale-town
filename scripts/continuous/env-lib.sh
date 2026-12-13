@@ -257,7 +257,9 @@ _whale_repair_credentials() {
     case "$val" in \"*\") val="${val#\"}"; val="${val%\"}" ;; \'*\') val="${val#\'}"; val="${val%\'}" ;; esac
     [[ -n "$val" ]] || continue
     if [[ -z "${!key:-}" ]]; then printf -v "$key" '%s' "$val"; export "$key"; fi
-    [[ -z "$first" ]] && first="$val"
+    # Only API-key keys may seed CODEFLOW_API_KEY below: a BASE_URL/MODEL line
+    # that happens to come first must never become the key.
+    case "$key" in *_API_KEY) [[ -z "$first" ]] && first="$val" ;; esac
   done <"$file"
   if [[ -z "${CODEFLOW_API_KEY:-}" && -n "$first" ]]; then
     CODEFLOW_API_KEY="$first"; export CODEFLOW_API_KEY
