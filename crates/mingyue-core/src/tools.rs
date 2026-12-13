@@ -144,7 +144,9 @@ impl ToolRegistry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        // Avoid re-entering `len()`'s read guard: `parking_lot::RwLock` is not
+        // read-recursive, so a nested read can deadlock against a queued writer.
+        self.tools.read().is_empty()
     }
 
     /// All registered tools in registration order (used by MCP `?tools=full`).
