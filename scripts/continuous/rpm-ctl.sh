@@ -35,7 +35,12 @@ case "$CMD" in
     # The pause value also lives in the protected .runtime/env, so removing the
     # file is not enough: the RESUME sentinel wins over both env and file and is
     # what start-all/supervisor/the hammer all check.
-    : >"$RUNTIME/RPM_RESUME"
+    # Publish RPM_RESUME atomically (tmp+rename) before dropping RPM_PAUSED so
+    # readers never see "not paused, not resumed" in between.  The sentinel wins
+    # over the file anyway; a failed tmp write still leaves the resume to fall
+    # back to removing RPM_PAUSED below (rm -f never leaves it half-written).
+    : >"$RUNTIME/RPM_RESUME.tmp" && mv -f "$RUNTIME/RPM_RESUME.tmp" "$RUNTIME/RPM_RESUME" \
+      || { rm -f "$RUNTIME/RPM_RESUME.tmp"; echo "[rpm-ctl] WARNING: could not write RPM_RESUME; falling back to RPM_PAUSED removal" >&2; }
     rm -f "$PAUSED_FILE"
     echo "[rpm-ctl] resumed (RPM_RESUME sentinel); supervisor starts the hammer within 20s"
     # Unconsumed answers -> no claimable job.  The supervisor's ingest gate then
