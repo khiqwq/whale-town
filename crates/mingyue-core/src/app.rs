@@ -861,6 +861,10 @@ impl MingyueApp {
     }
 
     pub fn resident_detail(&self, slug: &str) -> Option<Value> {
+        let slug = slug.trim();
+        if slug.is_empty() {
+            return None;
+        }
         self.ctx.roster.get_resident(slug).map(|r| r.public(true))
     }
 
